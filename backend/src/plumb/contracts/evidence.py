@@ -1,8 +1,8 @@
 """Evidence — the append-only seam object every conclusion must cite (docs/06 §4 P0).
 
 Seam contract: ``{id, task_id, kind, uri_or_blob_ref, created_at, simulation}``.
-``simulation`` defaults True because simulation-first is a product principle (docs/00 §2),
-not a flag callers remember to set. No sha256 / preview fields: the no-hash rule (docs/06 §7.3)
+``simulation`` defaults True so isolated-lab provenance is recorded automatically rather than
+relying on callers to pass a flag. No sha256 / preview fields: the no-hash rule (docs/06 §7.3)
 removes hash-for-validation, and P0 does not need redacted previews (YAGNI).
 """
 

@@ -24,8 +24,8 @@ class Authorization:
     """The authority under which one task may run, independent of usage accounting.
 
     ``scope`` is the authorized target description (what the operator sanctioned). ``mode`` is
-    fixed to ``simulation_only`` in v1 — the field exists so the marker travels with the contract
-    and onto every artifact, which is the point of a simulation-first tool (docs/00 §2).
+    fixed to ``simulation_only`` in v1 — the field exists so the isolated-lab marker travels
+    with the contract and onto every artifact for authorized private lab runs.
     """
 
     task_id: str

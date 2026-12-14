@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="Plumb Logo" width="120" />
+</p>
+
 # Plumb
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)

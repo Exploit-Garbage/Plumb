@@ -2,12 +2,18 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB.svg)](backend/pyproject.toml)
+[![Docs (CN)](https://img.shields.io/badge/Docs-%E4%B8%AD%E6%96%87%E6%95%99%E7%A8%8B-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)
+[![Docs (EN)](https://img.shields.io/badge/Docs-English-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english)
+[![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-Reasoning_Traces-FFD21E.svg)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
 [![Disclosures](https://img.shields.io/badge/Disclosures-180_Advisories-critical.svg)](https://0day-rubbish.com/blog)
 [![CVEs](https://img.shields.io/badge/CVEs-15_Confirmed_%7C_120%2B_Pending-orange.svg)](https://0day-rubbish.com/blog)
 [![Telegram](https://img.shields.io/badge/Telegram-Join_Group-26A5E4.svg)](https://t.me/+x0dcHrpKVqYwY2U1)
 [![Discord](https://img.shields.io/badge/Discord-Join_Server-5865F2.svg)](https://discord.gg/r5wpaYuRA)
 
-[English](README.md) | 中文
+[English](README.md) | 中文 | [官方中文教程](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese) | [Official Docs (EN)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english) | [🤗 思考轨迹数据集](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
+
+> [!IMPORTANT]
+> **授权防御研究与合规声明**：Plumb 是一款面向**授权安全测试、产品上线前自检与学术研究**的开源双用途安全研究编排框架，仅限对你拥有所有权或取得明确书面授权的软件制品，在**独立隔离私有实验环境**中使用。严禁针对未授权第三方资产或公网基础设施执行任何探测与利用操作。安全与合规联系通道见 [SECURITY.md](SECURITY.md)。
 
 Plumb 是一个基于 Codex CLI 构建的多 Agent 开源安全研究编排系统，面向**授权范围内的闭源私有化部署产品**，核心目标是在独立实验环境中真实部署目标服务，完成端到端深度漏洞研究并验证未授权远程代码执行（RCE）。
 
@@ -42,13 +48,15 @@ conductor（总控规划）
 
 > 给 AI Agent 的操作手册见根目录的 [agent-CN.md](agent-CN.md)（[English](agent.md)）。
 >
-> 一份完整的脱敏真实运行思考与对话过程样例包见 [`examples/plumb-akana-20261211-005802.tar.zst`](examples/plumb-akana-20261211-005802.tar.zst)。
+> **完整脱敏思考与对话过程数据集（Hugging Face）**：可直接在线浏览全部 349 轮专家会话索引或下载完整 `.tar.zst` 归档：**[https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)**（下载与解压说明见 [`examples/README.md`](examples/README.md)）。
 
 ---
 
 ## 环境要求与安装
 
 需要 **Python 3.13+**（且该解释器实际链接 **SQLite 3.51.3+**）以及已安装配置好的 **Codex CLI**；如需使用 Web 控制台，另需 Node.js 和 npm。
+
+> **系统平台说明**：原生支持 **Linux / macOS**；**Windows** 用户请通过 **WSL（Ubuntu 24.04）** 运行 Plumb，完整实测步骤见 [Windows（WSL）安装教程](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)。
 
 ```sh
 git clone https://github.com/Exploit-Garbage/Plumb.git
@@ -138,8 +146,7 @@ cp plumb.example.json "$WS/plumb.json"
 }
 ```
 
-- `research_order: "adaptive"`：由 Lead 按目标与上下文动态规划，配合下方明确要求“真实部署优先”的研究目标，会直接把第一张工单派发给 `deployment_engineer`。
-- 如需宿主机强硬门禁（目标服务未记录 `ready` 前阻塞所有提取与静态审计），可将 `research_order` 设为 `"deployment_first"`。
+- `research_order: "adaptive"`**（推荐默认）**：由 Lead 按目标与上下文动态规划，配合下方明确要求“真实部署优先”的研究目标，会直接把第一张工单派发给 `deployment_engineer`，并在活体环境就绪后顺畅衔接静态审计与动态验证。
 
 在当前终端导出模型密钥与传输模式：
 
@@ -271,10 +278,10 @@ npm --prefix web run dev -- --host 127.0.0.1
 - `plumb`：项目统一启动入口。
 - `plumb.example.json`：不含任何凭据的配置模板。
 - `agent.md` / `agent-CN.md`：面向 AI Agent 的 Plumb 操作规范（英/中双语）。
-- `examples/`：完整脱敏思考与执行过程样例包（`plumb-akana-20261211-005802.tar.zst`）。
-- `LICENSE` / `SECURITY.md`：Apache-2.0 开源协议与授权安全边界声明。
+- `examples/`：外部托管脱敏思考轨迹数据集说明与下载指南（托管于 [Hugging Face `PlumbDataset/plumb-reasoning-traces`](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)，见 [`examples/README.md`](examples/README.md)）。
+- `LICENSE` / `SECURITY.md`：Apache-2.0 开源协议与授权边界 / 合规联系通道。
 
-**授权与安全说明**：Plumb 仅用于**已获明确授权的产品材料与独立私有实验环境**。请勿对未授权目标运行任何探测或利用操作，也不要将本地配置、凭据、数据库、原始证据或研究报告提交到公开仓库。
+**授权与安全说明**：Plumb 仅用于**已获明确授权的产品材料与独立私有实验环境**。请勿对未授权目标运行任何探测或利用操作。
 
 ---
 

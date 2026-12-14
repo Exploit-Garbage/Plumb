@@ -2,12 +2,18 @@
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB.svg)](backend/pyproject.toml)
+[![Docs (EN)](https://img.shields.io/badge/Docs-English-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english)
+[![Docs (CN)](https://img.shields.io/badge/Docs-%E4%B8%AD%E6%96%87%E6%95%99%E7%A8%8B-0A66C2.svg)](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)
+[![Hugging Face Dataset](https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-Reasoning_Traces-FFD21E.svg)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
 [![Disclosures](https://img.shields.io/badge/Disclosures-180_Advisories-critical.svg)](https://0day-rubbish.com/blog)
 [![CVEs](https://img.shields.io/badge/CVEs-15_Confirmed_%7C_120%2B_Pending-orange.svg)](https://0day-rubbish.com/blog)
 [![Telegram](https://img.shields.io/badge/Telegram-Join_Group-26A5E4.svg)](https://t.me/+x0dcHrpKVqYwY2U1)
 [![Discord](https://img.shields.io/badge/Discord-Join_Server-5865F2.svg)](https://discord.gg/r5wpaYuRA)
 
-English | [中文](README-CN.md)
+English | [中文](README-CN.md) | [Official Docs (EN)](https://docs.superhuman.com/@plumb/plumb-official-documentation-english) | [官方中文文档](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese) | [🤗 Reasoning Traces Dataset](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)
+
+> [!IMPORTANT]
+> **Authorized Defensive Research & Compliance Notice**: Plumb is a dual-use security research orchestration framework intended strictly for **authorized security testing, pre-release auditing, and academic research** on software you own or have explicit written permission to evaluate, running inside **isolated private lab environments**. Never target unauthorized third-party systems or public infrastructure. See [SECURITY.md](SECURITY.md) for security and compliance contacts.
 
 Plumb is an open-source multi-agent security research orchestration system built on top of Codex CLI. It targets **authorized closed-source, privately deployed products**, deploying the real target service inside an isolated lab environment and driving end-to-end vulnerability research through to verified unauthenticated remote code execution (RCE).
 
@@ -42,13 +48,15 @@ conductor (orchestration & planning)
 
 > For AI coding agents operating Plumb autonomously, see [agent.md](agent.md) ([中文](agent-CN.md)).
 >
-> A complete, sanitized end-to-end thinking & dialogue trace archive from a real run is included in [`examples/plumb-akana-20261211-005802.tar.zst`](examples/plumb-akana-20261211-005802.tar.zst).
+> **Full Sanitized Reasoning & Dialogue Traces (Hugging Face Dataset)**: Browse all 349 sessions interactively or download the complete `.tar.zst` archives from **[https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces)** (see [`examples/README.md`](examples/README.md) for download & extraction instructions).
 
 ---
 
 ## Requirements & Installation
 
 Requires **Python 3.13+** linked against **SQLite 3.51.3 or newer**, plus a configured **Codex CLI**. Node.js and npm are optional and only needed for the local Web console.
+
+> **Platform Support**: Native **Linux / macOS** control plane; on **Windows**, run Plumb inside **WSL (Ubuntu 24.04)** — see the step-by-step [Windows (WSL) Installation Guide](https://docs.superhuman.com/@plumb/plumb-official-documentation-english).
 
 ```sh
 git clone https://github.com/Exploit-Garbage/Plumb.git
@@ -138,8 +146,7 @@ Edit `$WS/plumb.json` and review the four sections below (keep passwords, API ke
 }
 ```
 
-- `research_order: "adaptive"`: The Lead plans dynamically; paired with a goal that explicitly prioritizes real deployment, `wo-1` routes directly to `deployment_engineer`.
-- If you want a host-enforced hard gate that blocks extraction and static auditing until the target service records `ready`, set `research_order` to `"deployment_first"`.
+- `research_order: "adaptive"` **(Recommended)**: The Lead plans dynamically; paired with a goal that explicitly prioritizes real deployment, `wo-1` routes directly to `deployment_engineer` while smoothly transitioning into static auditing and dynamic probing once the live lab is ready.
 
 Export your model API key and transport mode in the same shell:
 
@@ -271,10 +278,10 @@ Open `http://127.0.0.1:5173` (OpenAPI docs at `http://127.0.0.1:8000/docs`). Bui
 - `plumb`: Unified CLI launcher.
 - `plumb.example.json`: Credential-free configuration template.
 - `agent.md` / `agent-CN.md`: Operational guides for AI agents running Plumb.
-- `examples/`: Sanitized end-to-end thinking & execution trace sample (`plumb-akana-20261211-005802.tar.zst`).
-- `LICENSE` / `SECURITY.md`: Apache-2.0 license and authorized-use security policy.
+- `examples/`: Guide & links to the externally hosted sanitized reasoning trace archives on [Hugging Face (`PlumbDataset/plumb-reasoning-traces`)](https://huggingface.co/datasets/PlumbDataset/plumb-reasoning-traces) ([`examples/README.md`](examples/README.md)).
+- `LICENSE` / `SECURITY.md`: Apache-2.0 license and authorized-use / compliance contact policy.
 
-**Authorization & Safety Notice**: Plumb is strictly intended for **explicitly authorized software artifacts and isolated private lab environments**. Never run probes or exploit validation against unauthorized targets, and never commit local configs, credentials, databases, raw evidence, or research reports to public repositories.
+**Authorization & Safety Notice**: Plumb is strictly intended for **explicitly authorized software artifacts and isolated private lab environments**. Never run probes or exploit validation against unauthorized targets.
 
 ---
 

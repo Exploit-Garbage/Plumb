@@ -6,8 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "plumb"
 version = "1.0.0"
 description = "Authorized-scope, real-deployment-verified, evidence-anchored multi-agent security research orchestration."
-readme = "../README.md"
-license = {text = "Apache-2.0"}
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.13"
 keywords = ["security", "vulnerability-research", "multi-agent", "codex", "rce"]
 dependencies = []

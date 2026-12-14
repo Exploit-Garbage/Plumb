@@ -50,6 +50,8 @@ conductor (orchestration & planning)
 
 Requires **Python 3.13+** linked against **SQLite 3.51.3 or newer**, plus a configured **Codex CLI**. Node.js and npm are optional and only needed for the local Web console.
 
+The Python service uses POSIX APIs such as `fcntl` and `pwd`. On Windows, run it in a Linux environment; the Docker Desktop path below provides one.
+
 ```sh
 git clone https://github.com/Exploit-Garbage/Plumb.git
 cd Plumb
@@ -259,6 +261,28 @@ npm --prefix web run dev -- --host 127.0.0.1
 ```
 
 Open `http://127.0.0.1:5173` (OpenAPI docs at `http://127.0.0.1:8000/docs`). Build for production with `npm --prefix web run build`.
+
+### Docker Desktop local deployment
+
+This path also works from a Windows host with Docker Desktop running Linux containers. Compose publishes the Web console and API **only on host loopback** and keeps the two containers on separate networks. A container-local relay connects to the API on `127.0.0.1`, preserving its loopback peer check.
+
+```sh
+mkdir -p .plumb-local
+cp plumb.example.json .plumb-local/plumb.json
+docker compose up --build -d
+docker compose ps
+```
+
+On Windows PowerShell, create the workspace with `New-Item -ItemType Directory -Force .plumb-local` and `Copy-Item plumb.example.json .plumb-local\plumb.json` before `docker compose up --build -d`.
+
+Open `http://127.0.0.1:5173` and `http://127.0.0.1:8000/docs`. Edit `.plumb-local/plumb.json` for your authorized product and model provider. The container sets `PLUMB_CODEX_EXECUTABLE` to the native Codex binary; pass `PLUMB_MODEL_API_KEY` from your shell when using the example's custom provider. The Web console can start before a provider or lab host is configured, but research execution requires the normal preflight:
+
+```sh
+docker compose exec api plumb --workspace /workspace --product example-product \
+  executor check --transport app-server --profile all
+```
+
+Keep `.plumb-local/` private; it contains configuration and generated research data and is ignored by Git and the Docker build context. Stop this deployment with `docker compose down`.
 
 ---
 

@@ -1,0 +1,9 @@
+.venv/
+.plumb-*/
+.pytest_cache/
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/
+web/node_modules/
+web/dist/
+.env

@@ -1,0 +1,29 @@
+services:
+  api:
+    build:
+      context: .
+      target: api
+    environment:
+      PLUMB_PRODUCT: ${PLUMB_PRODUCT:-example-product}
+      PLUMB_MODEL_API_KEY: ${PLUMB_MODEL_API_KEY:-}
+    volumes:
+      - ${PLUMB_WORKSPACE:-./.plumb-local}:/workspace
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks:
+      - api_network
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      target: web
+    ports:
+      - "127.0.0.1:5173:80"
+    networks:
+      - web_network
+    restart: unless-stopped
+
+networks:
+  api_network:
+  web_network:

@@ -50,6 +50,8 @@ conductor（总控规划）
 
 需要 **Python 3.13+**（且该解释器实际链接 **SQLite 3.51.3+**）以及已安装配置好的 **Codex CLI**；如需使用 Web 控制台，另需 Node.js 和 npm。
 
+Python 服务使用 `fcntl`、`pwd` 等 POSIX 接口。Windows 主机请在 Linux 环境运行；下方提供 Docker Desktop 的本机部署方式。
+
 ```sh
 git clone https://github.com/Exploit-Garbage/Plumb.git
 cd Plumb
@@ -259,6 +261,28 @@ npm --prefix web run dev -- --host 127.0.0.1
 ```
 
 访问 `http://127.0.0.1:5173`（API 文档见 `http://127.0.0.1:8000/docs`）。生产构建使用 `npm --prefix web run build`。
+
+### Docker Desktop 本机部署
+
+Windows 主机可使用 Docker Desktop 的 Linux 容器。Compose 只把 Web 控制台和 API 发布到**宿主机回环地址**，两个容器使用独立网络。容器内的转发进程通过 `127.0.0.1` 连接 API，使其回环地址检查继续生效。
+
+```sh
+mkdir -p .plumb-local
+cp plumb.example.json .plumb-local/plumb.json
+docker compose up --build -d
+docker compose ps
+```
+
+在 Windows PowerShell 中，先运行 `New-Item -ItemType Directory -Force .plumb-local` 和 `Copy-Item plumb.example.json .plumb-local\plumb.json` 创建工作区，再运行 `docker compose up --build -d`。
+
+打开 `http://127.0.0.1:5173` 和 `http://127.0.0.1:8000/docs`。按授权产品和模型服务修改 `.plumb-local/plumb.json`。容器已将 `PLUMB_CODEX_EXECUTABLE` 指向 Codex 原生程序；使用示例中的自定义服务商时，从当前 shell 传入 `PLUMB_MODEL_API_KEY`。控制台可先启动，但执行研究前仍须完成自检：
+
+```sh
+docker compose exec api plumb --workspace /workspace --product example-product \
+  executor check --transport app-server --profile all
+```
+
+`.plumb-local/` 包含配置和研究产物，应保持私有；Git 与 Docker 构建上下文均已忽略它。使用 `docker compose down` 停止本机部署。
 
 ---
 

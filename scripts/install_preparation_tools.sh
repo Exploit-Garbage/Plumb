@@ -63,11 +63,19 @@ if [ "$MODE" != cfr ] && [ "$MODE" != ilspy ] && [ "$MODE" != all ]; then
   exit 2
 fi
 
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 run_remote() {
+  remote_cmd="sh -s --"
+  for arg in "$@"; do
+    remote_cmd="$remote_cmd $(shell_quote "$arg")"
+  done
   if [ -n "${SSHPASS:-}" ]; then
-    sshpass -e ssh -p "$PORT" -o StrictHostKeyChecking=no "$TARGET" "sh -s" "$@"
+    sshpass -e ssh -p "$PORT" -o StrictHostKeyChecking=no "$TARGET" "$remote_cmd"
   else
-    ssh -p "$PORT" -o StrictHostKeyChecking=no "$TARGET" "sh -s" "$@"
+    ssh -p "$PORT" -o StrictHostKeyChecking=no "$TARGET" "$remote_cmd"
   fi
 }
 
@@ -77,7 +85,7 @@ set -eu
 MODE=$1
 BASE=$2
 CFR_VERSION=$3
-CFR_SHA256=f686e8f3ded377d7bc87d216a90e9e9512df4156e75b06c655a16648ae8765b2
+CFR_SHA256=$4
 CFR_URLS=$5
 ILSPY_VERSION=$6
 ILSPY_SHA256=$7

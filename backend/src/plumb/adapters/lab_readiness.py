@@ -278,13 +278,25 @@ def _container_listeners(container_pid, ports, allowed_ips, deadline=None):
     return found
 
 
+def _published(service_details):
+    """Docker reports published host ports as strings; compare them as integers."""
+    raw = service_details.get('published_ports') or {}
+    published = {}
+    for key, value in raw.items():
+        try:
+            published[int(key)] = value
+        except (TypeError, ValueError):
+            continue
+    return published
+
+
 def _ownership(connection, processes, deadline=None, *, service_details=None, requested_port=None):
     host, peer_port = connection.getpeername()[:2]
     port = requested_port if requested_port is not None else peer_port
     network_mode = (service_details or {}).get('network_mode')
     if service_details and 'container' in service_details and network_mode not in (None, '', 'host'):
         container_pid = service_details['pid']
-        published = service_details.get('published_ports') or {}
+        published = _published(service_details)
         container_ips = service_details.get('container_ips') or []
         if port in published:
             target_ports = [row['container_port'] for row in published[port]]
@@ -313,7 +325,7 @@ def _local_socket(host, port, timeout, deadline=None, *, service_details=None):
     addresses = list(('127.0.0.1', '::1') if host == 'localhost' else (host,))
     if (service_details and 'container' in service_details
             and service_details.get('network_mode') not in (None, '', 'host')):
-        published = service_details.get('published_ports') or {}
+        published = _published(service_details)
         container_ips = service_details.get('container_ips') or []
         if port not in published and container_ips:
             addresses = [*container_ips, *addresses]

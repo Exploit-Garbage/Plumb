@@ -19,7 +19,10 @@ def environment_basis(store, task_id):
 def unit_basis(store, task_id, unit, results):
     from plumb.kernel.port_bus import proposal_port_problems
 
-    return {'results': result_basis(store, task_id, results, unit['work_ids']),
+    # Whole-plan units without specific related work orders must track the full results snapshot
+    # (work_ids=None) so completing new work orders resets/invalidates stale plan rejections.
+    work_ids = unit['work_ids'] if unit.get('work_ids') else None
+    return {'results': result_basis(store, task_id, results, work_ids),
             'environment': environment_basis(store, task_id) if unit['environment'] else None,
             'port_inputs': [proposal_port_problems(store, task_id, row['expert_id'], row['bindings'])
                             for row in unit['port_inputs']]}
@@ -38,9 +41,12 @@ def correction_units(store, task_id, errors, results, previous, *, reset, limit)
     for key, group in groups.items():
         old = units.get(key, {})
         ids = {identifier for row in group for identifier in row.get('related_work_order_ids', ())}
-        unit = {'work_ids': sorted(ids), 'port_inputs': [item for row in group for item in row.get('port_inputs', ())],
+        unit = {'work_ids': sorted(ids) if ids else None,
+                'port_inputs': [item for row in group for item in row.get('port_inputs', ())],
                 'environment': key.startswith('gaps:') or any(
-                    'environment' in row['path'] or 'purpose' in row['path'] for row in group)}
+                    'environment' in row['path'] or 'purpose' in row['path']
+                    or 'repair_resolutions' in row['path'] or 'runtime_gap_resolutions' in row['path']
+                    for row in group)}
         basis = unit_basis(store, task_id, unit, results)
         attempts = old.get('attempts', 0) if old.get('basis') == basis else 0
         if not reset and not previous.get('units') and previous.get('results') == result_basis(store, task_id, results):

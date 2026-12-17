@@ -49,7 +49,21 @@ def bind_product_material_inputs(store, evidence, ids, stored):
 
 
 def _block_port_inputs(store, ids, stored, missing):
-    work = stored.record
+    from plumb.kernel.material_input_state import INFLIGHT_STATIC_WAIT
+
+    if len(missing) == 1 and missing[0].startswith(INFLIGHT_STATIC_WAIT + ':'):
+        reason = missing[0]
+        problem = MaterialInputProblem(
+            reason,
+            code=INFLIGHT_STATIC_WAIT,
+            condition_refs=[{'kind': 'inflight_static_audit', 'requirement': reason}],
+            resume_condition='Automatically resumes once all in-flight static audit work orders settle.',
+        )
+        block_material_input(
+            store, ids, stored, kind='port_inputs_blocked',
+            waiting_for=INFLIGHT_STATIC_WAIT, reason=reason, problem=problem, status='waiting',
+        )
+        return
     reason = 'PortBus required inputs are unavailable: ' + '; '.join(missing)
     problem = MaterialInputProblem(reason, code='required_port_input_unavailable',
         condition_refs=[{'kind': 'port_input', 'requirement': item} for item in missing],

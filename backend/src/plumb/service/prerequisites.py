@@ -62,13 +62,15 @@ class PrerequisiteService:
                 row.update(status='blocked', blocker_code=issue['code'], constraint_issue=issue,
                            resume_condition=issue['message'])
             elif issue := self._missing_trusted_tool(spec['action_kind'], self.trusted_tools(grant.node['node_id'])):
+                guidance = self._restored_tree_guidance(store, work, spec['action_kind'])
                 row.update(
                     status='blocked',
                     blocker_code='capability_missing',
                     blocker_scope='controller_config',
                     repairable_by_expert=False,
                     optional_for_degraded_progress=(spec['action_kind'] in ('cfr', 'cfr_batch', 'ilspy')),
-                    resume_condition=issue,
+                    resume_condition=(issue + (' ' + guidance if guidance else '')),
+                    **({'guidance': guidance} if guidance else {}),
                 )
             elif host_call is None:
                 self._create_worker(store, row, work)
@@ -274,6 +276,40 @@ class PrerequisiteService:
                 or not tool.get('path').strip() or tool.get('version') != version):
             return (f'管理员在 preparation_tools.{name} 配置受信任且已安装的固定版本 {version} 后显式重建请求。')
         return None
+
+    @staticmethod
+    def _restored_tree_guidance(store, work, action_kind):
+        if action_kind not in ('cfr', 'cfr_batch', 'ilspy'):
+            return ''
+        from plumb.contracts.io_registry import PortType
+        from plumb.kernel.port_bus import PACKET_ACCEPTED, list_packets
+
+        restored = [
+            pkt for pkt in list_packets(store, work.task_id, allow_provisional=False)
+            if pkt.port_type == PortType.RESTORED_SOURCE_TREE.value and pkt.status == PACKET_ACCEPTED
+        ]
+        prior_missing = sum(
+            1 for _id, row, _rev in store._repo.list_collection(COLLECTION, task_id=work.task_id)
+            if isinstance(row, dict)
+            and row.get('consumer_work_order_id') == work.work_order_id
+            and row.get('action_kind') == action_kind
+            and row.get('blocker_code') == 'capability_missing'
+        )
+        parts = []
+        if restored:
+            meta = restored[-1].summary_meta or {}
+            src_root = meta.get('source_root_abs') or ''
+            hint = f'（source_root_abs={src_root}）' if src_root else ''
+            parts.append(
+                f'本任务已有 accepted RestoredSourceTree{hint}，请直接读取已挂载的 inputs/restored_source/location.json '
+                f'或由 code_restorer 定向补齐，勿重复请求控制面 {action_kind}。'
+            )
+        if prior_missing >= 1:
+            parts.append(
+                f'已连续 {prior_missing + 1} 次命中 controller_config capability_missing（repairable_by_expert=false），'
+                f'请立即停止重复发起 {action_kind} prerequisite 请求。'
+            )
+        return ' '.join(parts)
 
     def _new_request(self, store, work, spec, grant, logical_id, signature):
         identifier = self.ids.mint('prereq')

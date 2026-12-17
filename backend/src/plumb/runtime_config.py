@@ -11,6 +11,7 @@ from plumb.contracts.app_server import APP_SERVER_ENV, AppServerPolicy
 from plumb.contracts.scheduling import SchedulingPolicy
 from plumb.contracts.web_origin import web_origin
 from plumb.contracts.deployment_policy import policy_from_config
+from plumb.executor.output_schema import OUTPUT_SCHEMA_MODE_ENV, normalize_output_schema_mode
 from plumb.provider_config import read_provider_config, resolve_env_updates
 from plumb.runtime_secrets import RuntimeConfigError, Secret
 
@@ -224,7 +225,8 @@ def _credential_variable(name):
     reserved = {'HOME', 'home', 'PATH', 'CODEX_HOME', 'PLUMB_WORKSPACE', 'PLUMB_PRODUCT',
                 'PYTHONPATH', 'PYTHONHOME', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES',
                 'PLUMB_CODEX_PROVIDER', 'PLUMB_CODEX_BASE_URL', 'PLUMB_CODEX_API_KEY_ENV',
-                'PLUMB_CODEX_MODEL', 'PLUMB_CODEX_MODEL_CATALOG', 'PLUMB_CODEX_EXECUTABLE'}
+                'PLUMB_CODEX_MODEL', 'PLUMB_CODEX_MODEL_CATALOG', 'PLUMB_CODEX_EXECUTABLE',
+                OUTPUT_SCHEMA_MODE_ENV}
     reserved.update(APP_SERVER_ENV.values())
     if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name) or name in reserved:
         raise RuntimeConfigError('Model api_key_env must name a dedicated credential variable.')
@@ -302,6 +304,11 @@ def _validate_models(models):
             Secret(spec['api_key'])
         if 'model_catalog' in spec and not Path(spec['model_catalog']).is_absolute():
             raise RuntimeConfigError('Model model_catalog must be an absolute file path.')
+        if 'output_schema_mode' in spec:
+            try:
+                normalize_output_schema_mode(spec['output_schema_mode'])
+            except ValueError as error:
+                raise RuntimeConfigError(str(error)) from None
 
 
 def _validate_research(research):

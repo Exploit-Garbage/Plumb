@@ -236,6 +236,7 @@ class OutputSlot:
     allow_empty_denominator: bool = True
     checker_script: str = ''
     emits_capabilities: tuple[str, ...] = ()
+    review_required: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,6 +478,7 @@ def _build_registry() -> dict[str, ExpertContract]:
             summary='Inventory 5-layer software supply chain versions and component vulnerability mappings.',
             inputs=(
                 InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='required'),
+                InputSlot('route_registry', PortType.ROUTE_REGISTRY, requirement='optional'),
                 InputSlot('historical_vulns', PortType.HISTORICAL_VULN_CATALOG, requirement='optional'),
                 _NOTES_OPT,
             ),
@@ -490,7 +492,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 ),
             ),),
             review=MACHINE_ONLY_REVIEW,
-            dag_role=DAG_ROLE_ENRICHMENT,
+            dag_role=DAG_ROLE_SPECIALIST,
         ),
         ExpertContract(
             expert_id='cred_config_hunter',
@@ -500,6 +502,7 @@ def _build_registry() -> dict[str, ExpertContract]:
             inputs=(
                 InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='required'),
                 InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
+                InputSlot('route_registry', PortType.ROUTE_REGISTRY, requirement='optional'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='optional'),
                 _NOTES_OPT,
             ),
@@ -512,7 +515,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 ),
             ),),
             review=MACHINE_ONLY_REVIEW,
-            dag_role=DAG_ROLE_ENRICHMENT,
+            dag_role=DAG_ROLE_SPECIALIST,
         ),
         ExpertContract(
             expert_id='api_extractor',
@@ -747,6 +750,8 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='required', cardinality='many'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
                           required_capabilities=('http_reachable',)),
+                InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
+                InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
                 InputSlot('runtime_surface', PortType.RUNTIME_SURFACE_MAP, requirement='optional'),
                 InputSlot('credentials', PortType.CREDENTIAL_INVENTORY, requirement='optional',
                           cardinality='many'),
@@ -919,6 +924,8 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('validated_vulns', PortType.VALIDATED_VULN_REGISTRY, requirement='required'),
                 InputSlot('dynamic_results', PortType.DYNAMIC_VERIFICATION_SET,
                           required=False, many=True),
+                InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
+                InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='optional'),
                 InputSlot('verified_bypasses', PortType.VERIFIED_BYPASS_SET,
                           requirement='optional', cardinality='many'),
@@ -957,6 +964,9 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='optional', cardinality='many'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
                           required_capabilities=('http_reachable',)),
+                InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
+                InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
+                InputSlot('route_registry', PortType.ROUTE_REGISTRY, requirement='optional'),
             ),
             outputs=(
                 OutputSlot(
@@ -975,6 +985,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                     port_type=PortType.CREDENTIAL_INVENTORY,
                     files=(FileRule('evidence.json', format='json', required=True),),
                     emits_capabilities=('auth_ready',),
+                    review_required=False,
                 ),
             ),
             review=REPLAY_VALIDATOR_REVIEW,
@@ -990,6 +1001,8 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='required', cardinality='many'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
                           required_capabilities=('auth_ready',)),
+                InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
+                InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
                 InputSlot('credentials', PortType.CREDENTIAL_INVENTORY,
                           requirement='optional', cardinality='many'),
             ),
@@ -1024,6 +1037,8 @@ def _build_registry() -> dict[str, ExpertContract]:
                     FileRule('analysis_report.md', format='markdown', required=True),
                     FileRule('poc_index.csv', format='csv', required=True, allow_empty_rows=True),
                     FileRule('poc/*/*/poc.py', format='python', required=False, is_glob=True),
+                    FileRule('poc/*/*/repro.md', format='markdown', required=False, is_glob=True),
+                    FileRule('poc/*/*/evidence.json', format='json', required=False, is_glob=True),
                 ),
                 allow_empty_denominator=True,
             ),),
@@ -1042,6 +1057,9 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='conditional', cardinality='many',
                           synthesize_fan_in_index=True, exclude_globs=('*.md', '**/*.md')),
                 InputSlot('attack_chains', PortType.ATTACK_CHAIN_SET,
+                          requirement='conditional', cardinality='many',
+                          exclude_globs=('*.md', '**/*.md')),
+                InputSlot('binary_exploit_artifacts', PortType.BINARY_EXPLOIT_ARTIFACT_SET,
                           requirement='conditional', cardinality='many',
                           exclude_globs=('*.md', '**/*.md')),
                 InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
@@ -1071,7 +1089,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional',
                           exclude_globs=('*.md', '**/*.md')),
                 InputSlot('bypass_plans', PortType.HARDENING_BYPASS_PLAN_SET,
-                          requirement='optional', cardinality='many',
+                          requirement='conditional', cardinality='many',
                           exclude_globs=('*.md', '**/*.md')),
             ),
             outputs=(OutputSlot(
@@ -1099,6 +1117,12 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='conditional', cardinality='many',
                           exclude_globs=('*.md', '**/*.md')),
                 InputSlot('verified_exploits', PortType.VERIFIED_EXPLOIT_SET,
+                          requirement='conditional', cardinality='many',
+                          exclude_globs=('*.md', '**/*.md')),
+                InputSlot('verified_bypasses', PortType.VERIFIED_BYPASS_SET,
+                          requirement='conditional', cardinality='many',
+                          exclude_globs=('*.md', '**/*.md')),
+                InputSlot('harvested_identities', PortType.HARVESTED_IDENTITY_SET,
                           requirement='conditional', cardinality='many',
                           exclude_globs=('*.md', '**/*.md')),
                 InputSlot('cleanup_receipt', PortType.ENV_CLEANUP_RECEIPT, requirement='optional'),
@@ -1198,6 +1222,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                     FileRule('analysis_report.md', format='markdown', required=True),
                     FileRule('report.json', format='json', required=False),
                     FileRule('coverage_limits.csv', format='csv', required=False),
+                    FileRule('reports/*/*/*/analysis_report.md', format='markdown', required=False, is_glob=True),
                 ),
                 allow_empty_denominator=True,
             ),),

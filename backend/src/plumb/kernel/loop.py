@@ -551,6 +551,16 @@ class KernelLoop:
                              raw_output=raw_output)
                 self._settle_research_reviews(store, task_id)
                 finish_stopped_task(store, task_id)
+        from plumb.persistence.agent_runtime_gc import (
+            prune_settled_work_order_runtime,
+            prune_task_runtimes_on_settle,
+        )
+
+        prune_settled_work_order_runtime(
+            self._store, self._evidence, task_id, work_order.record.work_order_id,
+            session_id=session.record.session_id,
+        )
+        prune_task_runtimes_on_settle(self._store, self._evidence, task_id)
         return outcome
 
     def _settle_research_reviews(self, store, task_id):
@@ -619,10 +629,22 @@ class KernelLoop:
             and not outcome.format_state
             and outcome.disposition == gates.REVIEW_REQUIRED
         )
+        waiting_dynamic = (
+            not stale
+            and not paused
+            and not interrupted
+            and not outcome.format_state
+            and bool(
+                outcome.runtime_prerequisite_gaps
+                or outcome.external_input_requests
+                or outcome.host_control_waits
+            )
+        )
         if (work_order.record.expert_id == 'dynamic_prober'
                 and not stale
                 and not settled_dynamic
                 and not pending_dynamic_review
+                and not waiting_dynamic
                 and outcome.format_state != 'pending'):
             rollback_reason = (
                 result.stop_reason
@@ -660,6 +682,17 @@ class KernelLoop:
             )
 
     def _settle_work_order(self, store, work_order, outcome, output, session_id) -> None:
+        self._settle_work_order_state(store, work_order, outcome, output, session_id)
+        settled = store.load_work_order(work_order.record.work_order_id)
+        if settled is not None:
+            from plumb.kernel.material_input_state import reconcile_on_static_producer_exit
+
+            reconcile_on_static_producer_exit(
+                store, self._evidence, self._ids, settled.record,
+                reason=f'Static producer {settled.record.work_order_id} settled to {settled.record.status}.',
+            )
+
+    def _settle_work_order_state(self, store, work_order, outcome, output, session_id) -> None:
         fresh = store.load_work_order(work_order.record.work_order_id)
         task = store.load_task(fresh.record.task_id).record
         rollback_needed = False
@@ -677,10 +710,10 @@ class KernelLoop:
                 )
             return
         elif outcome.runtime_prerequisite_gaps or outcome.external_input_requests or outcome.host_control_waits:
+            # Non-terminal WAITING dynamic_prober orders retain ownership of their VERIFYING
+            # ledger entries so streaming auto-dispatch cannot clone and settle the same keys
+            # behind the waiting order's back.
             settle_wait_request(store, fresh, outcome)
-            self._rollback_dynamic_prober_verifying(
-                store, fresh.record, reason=outcome.reason or 'dynamic_prober entered wait state',
-            )
             return
         elif outcome.prerequisite_terminal:
             settle_terminal_prerequisite(store, fresh, outcome)
@@ -910,6 +943,15 @@ class KernelLoop:
             session = store.load_session(session_id)
             failure = record_failure(store, session.record, error, self._clock.now())
             settle_failed_session(store, session, error, failure)
+            if session.record.work_order_id:
+                settled_wo = store.load_work_order(session.record.work_order_id)
+                if settled_wo is not None:
+                    from plumb.kernel.material_input_state import reconcile_on_static_producer_exit
+
+                    reconcile_on_static_producer_exit(
+                        store, self._evidence, self._ids, settled_wo.record,
+                        reason=f'Static producer {settled_wo.record.work_order_id} exited on session failure ({settled_wo.record.status}).',
+                    )
             rearm_format_after_cleanup(store, session.record, cleanup_confirmed=error.cleanup_confirmed,
                                       diagnostics=error.diagnostics, evidence=self._evidence)
             store.append_decision(self._ids.mint('dec'), {

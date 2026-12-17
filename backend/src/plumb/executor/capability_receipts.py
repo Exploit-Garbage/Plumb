@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import tempfile
 
+from plumb.executor.output_schema import DEFAULT_OUTPUT_SCHEMA_MODE
+
 
 @dataclass(frozen=True)
 class ReceiptSnapshot:
@@ -32,6 +34,8 @@ def read_snapshot(path):
 
 
 def identity_value(receipt, key):
+    if key == 'output_schema_mode':
+        return receipt.get(key) or DEFAULT_OUTPUT_SCHEMA_MODE
     return receipt.get(key, False if key in ('network_access', 'lab_observation_mode') else None)
 
 
@@ -60,7 +64,8 @@ def save_receipt(output, result):
 
 def _same_contract(row, result):
     keys = ('profile', 'transport', 'documentation_search', 'provider_id', 'provider_base_url',
-            'model', 'provider_catalog', 'declared_tool_shapes', 'network_access', 'lab_observation_mode')
+            'model', 'provider_catalog', 'declared_tool_shapes', 'network_access',
+            'lab_observation_mode', 'output_schema_mode')
     native = lambda value: value.get('native_subagents', 'subagents' in value.get('features', ()))
     return (all(identity_value(row, key) == identity_value(result, key) for key in keys)
             and native(row) == native(result))

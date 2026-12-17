@@ -216,7 +216,9 @@ class ExpertReworkKnowledgeTest(unittest.TestCase):
             body = (root / expert / 'AGENTS.md').read_text(encoding='utf-8')
             self.assertIn('## 返工与受限补交纪律', body)
             self.assertIn('context/rework/summary.json', body)
-            self.assertIn('不得以 `{}`、空对象、进度说明、staged 文件数量或阶段报告替代', body)
+            self.assertIn('Delivery JSON', body)
+            self.assertIn('`{}`', body)
+            self.assertIn('achieved', body)
             section = body.split('## 返工与受限补交纪律', 1)[1]
             self.assertNotIn('Akana', section)
             self.assertNotIn('execute_in_target', section)

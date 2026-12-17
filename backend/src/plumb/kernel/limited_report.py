@@ -10,6 +10,10 @@ from plumb.kernel.store import Stored
 REQUESTED = 'limited_report_requested'
 SETTLED = 'limited_report_settled'
 STAGE = 'host:limited_report'
+CLOSURE_STAGE = 'host:closure_report'
+STAGES = (STAGE, CLOSURE_STAGE)
+PURPOSE_BLOCKED_SNAPSHOT = 'blocked_snapshot'
+PURPOSE_CLOSURE_REPORT = 'closure_report'
 CRITERIA = (
     'Report the original goal, evidence-backed results and their exact source references.',
     'Separate accepted results, unaccepted partial work, unexecuted coverage and control failures.',
@@ -56,8 +60,19 @@ def source_basis(store, task_id, *, version=2):
     works = [row.record for row in store.list_work_orders(task_id)
              if row.record.work_order_id not in excluded]
     latest = store.latest_deliveries_for_task(task_id)
+    planning_block = None
+    if version >= 2 and hasattr(store, '_repo'):
+        loaded_ps = store._repo.load('planning_status', task_id)
+        if loaded_ps and isinstance(loaded_ps[0], dict) and loaded_ps[0].get('state') == 'blocked':
+            ps_row = loaded_ps[0]
+            planning_block = [
+                ps_row.get('failure_kind', 'planning_rejected'),
+                ps_row.get('session_id', ''),
+                ps_row.get('reason', ''),
+            ]
     return {'goal': task.goal, 'criteria': list(task.goal_criteria),
-            **({'dag_epoch': current_dag_epoch(store, task_id)} if version >= 2 else {}),
+            **({'dag_epoch': current_dag_epoch(store, task_id),
+                'planning_block': planning_block} if version >= 2 else {}),
             'authority': validity_basis(store, task_id),
             'work': [work.as_dict() for work in works],
             'runtime_gaps': gap_routing_view(store, task_id),
@@ -80,13 +95,113 @@ def _reporting_ids(store, task_id):
     return excluded
 
 
+def is_blocked_snapshot_work(work) -> bool:
+    return getattr(work, 'research_stage', '') == STAGE
+
+
+def _authority_matches(frozen_auth, live_auth, *, ignore_recoveries=False) -> bool:
+    if frozen_auth == live_auth:
+        return True
+    if not ignore_recoveries or not isinstance(frozen_auth, dict) or not isinstance(live_auth, dict):
+        return False
+    return (
+        {k: v for k, v in frozen_auth.items() if k != 'recoveries'}
+        == {k: v for k, v in live_auth.items() if k != 'recoveries'}
+    )
+
+
+def basis_matches(store, task_id, frozen_basis, *, version=2, purpose=None) -> bool:
+    """Compare a frozen source_basis against live state, allowing only:
+    1. Pure ``/continue`` recovery event count growth in ``authority.recoveries`` for
+       ``PURPOSE_BLOCKED_SNAPSHOT`` when authorization/dialogue/env/work/ports/deliveries are unchanged.
+    2. The atomic ``exploratory_wait_closed_on_goal_verified`` transition recorded on Goal verification."""
+    live_basis = source_basis(store, task_id, version=version)
+    if frozen_basis == live_basis:
+        return True
+    if not isinstance(frozen_basis, dict):
+        return False
+    frozen_cmp = dict(frozen_basis)
+    live_cmp = dict(live_basis)
+    if purpose == PURPOSE_BLOCKED_SNAPSHOT:
+        if ('planning_block' not in frozen_cmp
+                and 'planning_block' in live_cmp
+                and live_cmp['planning_block'] is None):
+            frozen_cmp['planning_block'] = None
+    else:
+        # Formal research report freshness depends on research/authority evidence, never on a
+        # subsequent control-plane planning fault (four-way settlement separation).
+        frozen_cmp.pop('planning_block', None)
+        live_cmp.pop('planning_block', None)
+    if frozen_cmp == live_cmp:
+        return True
+    if set(frozen_cmp.keys()) != set(live_cmp.keys()):
+        return False
+    ignore_recoveries = (purpose == PURPOSE_BLOCKED_SNAPSHOT)
+    closed_events = store.list_events(task_id, kinds=('exploratory_wait_closed_on_goal_verified',))
+    closed_by_id = {
+        ev['work_order_id']: ev
+        for ev in closed_events
+        if isinstance(ev, dict) and ev.get('work_order_id')
+    }
+    for key in frozen_cmp:
+        if key in ('work', 'runtime_gaps'):
+            continue
+        if key == 'authority':
+            if not _authority_matches(frozen_cmp[key], live_cmp[key], ignore_recoveries=ignore_recoveries):
+                return False
+            continue
+        if frozen_cmp[key] != live_cmp[key]:
+            return False
+    if not closed_by_id:
+        return (
+            frozen_cmp.get('work') == live_cmp.get('work')
+            and frozen_cmp.get('runtime_gaps') == live_cmp.get('runtime_gaps')
+        )
+    frozen_works = {w['work_order_id']: w for w in frozen_cmp.get('work', ())}
+    live_works = {w['work_order_id']: w for w in live_cmp.get('work', ())}
+    if set(frozen_works.keys()) != set(live_works.keys()):
+        return False
+    mutable_wait_fields = ('status', 'waiting_for', 'wait_reason', 'wait_generation')
+    for wid, fw in frozen_works.items():
+        lw = live_works[wid]
+        if wid not in closed_by_id:
+            if fw != lw:
+                return False
+            continue
+        if (fw.get('status') != 'waiting'
+                or fw.get('waiting_for') != 'runtime_prerequisite_gap'
+                or lw.get('status') != 'cancelled'
+                or lw.get('waiting_for', '') != ''
+                or lw.get('wait_reason') != closed_by_id[wid].get('reason')):
+            return False
+        fw_imm = {k: v for k, v in fw.items() if k not in mutable_wait_fields}
+        lw_imm = {k: v for k, v in lw.items() if k not in mutable_wait_fields}
+        if fw_imm != lw_imm:
+            return False
+    frozen_other_gaps = [
+        g for g in frozen_basis.get('runtime_gaps', ())
+        if g.get('consumer_work_order_id') not in closed_by_id
+    ]
+    live_other_gaps = [
+        g for g in live_basis.get('runtime_gaps', ())
+        if g.get('consumer_work_order_id') not in closed_by_id
+    ]
+    if frozen_other_gaps != live_other_gaps:
+        return False
+    if any(g.get('consumer_work_order_id') in closed_by_id for g in live_basis.get('runtime_gaps', ())):
+        return False
+    return True
+
+
 def current(store, request):
     source = store.load_work_order(request['work_order_id']).record
     contract = source.as_dict()
-    return (source.expert_id == 'report_writer' and source.research_stage == STAGE
+    expected_stage = (CLOSURE_STAGE if request.get('purpose') == PURPOSE_CLOSURE_REPORT else STAGE)
+    return (source.expert_id == 'report_writer' and source.research_stage == expected_stage
             and all(contract.get(key) == value for key, value in request['contract'].items())
-            and request['basis'] == source_basis(store, request['task_id'],
-                                                  version=request.get('basis_version', 1)))
+            and basis_matches(store, request['task_id'], request['basis'],
+                              version=request.get('basis_version', 1),
+                              purpose=request.get('purpose', PURPOSE_BLOCKED_SNAPSHOT)))
 
 
 def limited_report_eligible(store, task_id, *, work_order_id=None):
@@ -127,48 +242,83 @@ def _research_available(store, task_id):
     return False
 
 
-def ensure_request(store, ids, evidence, task_id, reason):
-    """Called at an existing idle/block boundary, in its transaction; never executes work."""
+def ensure_request(store, ids, evidence, task_id, reason, *, purpose=PURPOSE_BLOCKED_SNAPSHOT):
+    """Called at an existing idle/block or goal-closure boundary, in its transaction; never executes work."""
     from plumb.kernel.research_contract import enabled
     from plumb.workflow.conductor.impact import hard_wait
 
     if evidence is None or not enabled(store, task_id) or hard_wait(store, task_id):
         return None
     basis = source_basis(store, task_id)
-    previous = next((row for row in reversed(requests(store, task_id)) if row['basis'] == basis), None)
+    previous = next((
+        row for row in reversed(requests(store, task_id))
+        if basis_matches(
+            store, task_id, row['basis'],
+            version=row.get('basis_version', 1),
+            purpose=purpose if row.get('purpose', PURPOSE_BLOCKED_SNAPSHOT) == PURPOSE_BLOCKED_SNAPSHOT else row.get('purpose'),
+        )
+        and (
+            purpose != PURPOSE_CLOSURE_REPORT
+            or row.get('purpose') == PURPOSE_CLOSURE_REPORT
+        )
+    ), None)
     if previous:
         return None if settlement(store, previous) else previous
     if _research_available(store, task_id):
         return None
-    return _create_request(store, ids, evidence, task_id, reason, basis)
+    return _create_request(store, ids, evidence, task_id, reason, basis, purpose=purpose)
 
 
-def _create_request(store, ids, evidence, task_id, reason, basis):
+def _create_request(store, ids, evidence, task_id, reason, basis, *, purpose=PURPOSE_BLOCKED_SNAPSHOT):
     request_id, work_id = ids.mint('limited-report'), ids.mint('wo')
     snapshot, references = _snapshot(store, evidence, task_id, reason, basis)
     reference = request_id + '-facts'
     evidence.put(task_id, reference, json.dumps(snapshot, ensure_ascii=False).encode(),
                  kind='limited-report-facts')
-    work = WorkOrder(work_id, task_id,
-        'Write a simulation-only limited report from the assigned frozen facts and archived evidence. '
-        'This report closes a reporting responsibility, not the original research goal. '
-        'Do not investigate the target, acquire new observations, or treat unexecuted work as negative results. '
-        'Return findings=[] and evidence_produced=[]; report artifacts may cite the assigned originals. '
-        'Keep the report_writer original artifact contract and cite source evidence. '
-        'The host facts snapshot proves recorded process state only.',
+    stage = CLOSURE_STAGE if purpose == PURPOSE_CLOSURE_REPORT else STAGE
+    if purpose == PURPOSE_CLOSURE_REPORT:
+        goal_text = (
+            'Write a simulation-only formal closure report from the assigned frozen facts and archived evidence '
+            'before original-Goal assessment. '
+            'Do not investigate the target, acquire new observations, or treat unexecuted work as negative results. '
+            'In the outer Delivery JSON envelope return findings=[] and evidence_produced=[]; '
+            'inside report.json and analysis_report.md faithfully include and index all accepted PoCs and '
+            'verified findings from the frozen snapshot (do not clear confirmed findings via a no-chain fast path), '
+            'and stage each finding report at the exact canonical path '
+            'reports/<auth_mode>/<chain_id>/<poc_id>/analysis_report.md matching report.json.findings[].report_path. '
+            'Keep the report_writer original artifact contract and cite source evidence.'
+        )
+    else:
+        goal_text = (
+            'Write a simulation-only limited report from the assigned frozen facts and archived evidence. '
+            'This report closes a blocked-state reporting responsibility (acceptance_effect=none), not the original research goal. '
+            'Do not investigate the target, acquire new observations, or treat unexecuted work as negative results. '
+            'In the outer Delivery JSON envelope return findings=[] and evidence_produced=[]; '
+            'inside report.json and analysis_report.md faithfully preserve and summarize all accepted PoCs and '
+            'previously reviewed formal reports alongside unresolved blockers (do not clear confirmed findings via a no-chain fast path); '
+            'when indexing accepted RCE findings in report.json.findings[], stage their exact canonical '
+            'reports/<auth_mode>/<chain_id>/<poc_id>/analysis_report.md files. '
+            'Keep the report_writer original artifact contract and cite source evidence. '
+            'The host facts snapshot proves recorded process state only.'
+        )
+    work = WorkOrder(work_id, task_id, goal_text,
         CRITERIA, 'report_writer', operation='read', inputs=(reference, *references),
-        research_stage=STAGE, priority=0, port_bindings=_frozen_ports(store, task_id))
+        research_stage=stage, priority=0, port_bindings=_frozen_ports(store, task_id))
     store.create_work_order(work)
     contract = {key: work.as_dict()[key] for key in
                 ('goal', 'acceptance', 'operation', 'inputs', 'targets', 'depends_on', 'port_bindings')
                 if key in work.as_dict()}
     event = {'kind': REQUESTED, 'task_id': task_id, 'request_id': request_id, 'basis_version': 2,
-             'work_order_id': work_id, 'reason': reason, 'basis': basis,
+             'purpose': purpose, 'work_order_id': work_id, 'reason': reason, 'basis': basis,
              'snapshot_ref': reference, 'contract': contract, 'simulation': True}
     store.append_event(ids.mint('evt'), event)
     store.append_decision(ids.mint('dec'), {'by': 'kernel', 'task_id': task_id,
         'work_order_id': work_id, 'disposition': 'accepted',
-        'reason': 'Frozen limited reporting responsibility admitted; original goal remains unresolved.'})
+        'reason': (
+            'Frozen formal closure report admitted before original-Goal assessment.'
+            if purpose == PURPOSE_CLOSURE_REPORT else
+            'Frozen limited reporting responsibility admitted; original goal remains unresolved.'
+        )})
     return event
 
 
@@ -199,11 +349,25 @@ def _snapshot(store, evidence, task_id, reason, basis):
                 references.update(row['evidence_refs'])
             references.update(_output_references(delivery))
     available = sorted(ref for ref in references if evidence.exists(task_id, ref))
-    failures = [row for row in store.list_decisions(task_id)
-                if row.get('disposition') == 'rejected' and row.get('session_id')]
+    all_failures = [row for row in store.list_decisions(task_id)
+                    if row.get('disposition') == 'rejected' and row.get('session_id')]
+    ps_loaded = store._repo.load('planning_status', task_id) if hasattr(store, '_repo') else None
+    ps_row = ps_loaded[0] if (ps_loaded and isinstance(ps_loaded[0], dict)) else None
+    active_planning_problem = ps_row if (ps_row and ps_row.get('state') == 'blocked') else None
+    active_session_id = active_planning_problem.get('session_id') if active_planning_problem else None
+    active_failures = [
+        row for row in all_failures
+        if active_session_id and row.get('session_id') == active_session_id
+    ]
+    historical_failures = [
+        {**row, 'resolved': True} for row in all_failures
+        if not (active_session_id and row.get('session_id') == active_session_id)
+    ]
     return ({'schema': 'limited-report-facts/v1', 'simulation': True, 'acceptance_effect': 'none',
              'original_goal_achieved': False, 'basis': basis, 'closure_reason': reason,
-             'deliveries': deliveries, 'planning_failures': failures,
+             'deliveries': deliveries, 'planning_failures': active_failures,
+             'active_planning_problem': active_planning_problem,
+             'historical_planning_failures': historical_failures,
              'unavailable_historical_refs': sorted(references - set(available))}, tuple(available))
 
 

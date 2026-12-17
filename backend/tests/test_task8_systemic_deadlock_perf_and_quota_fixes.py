@@ -1245,7 +1245,9 @@ class TestGroup3CancellingReapStopLabBlockersAndReadOnlyCancel(unittest.TestCase
             failure = record_failure(tx, stored_sess.record, err, self.clock.now())
             settle_failed_session(tx, stored_sess, err, failure)
 
-        self.assertEqual(self.store.load_task('task-1').record.status, statuses.CANCELLING)
+        # Remote-lab-only unconfirmed cleanup fences the task via PAUSING (blocking new lab ops
+        # while allowing healthy concurrent siblings to pause cleanly instead of permanent CANCELLED).
+        self.assertEqual(self.store.load_task('task-1').record.status, statuses.PAUSING)
         sess_after = self.store.load_session('sess-1').record
         self.assertEqual(sess_after.status, statuses.SESSION_BLOCKED)
         self.assertIsNone(sess_after.lease_owner)

@@ -1,6 +1,7 @@
 """Citable host process facts, separate from the research originals they describe."""
 
 from plumb.kernel.goal_review import is_goal_review
+from plumb.kernel.publication_status import publication_status
 from plumb.kernel.report_closure import report_state, review_facts
 
 
@@ -18,8 +19,37 @@ def process_facts(store, task_id):
                        'A successful read records its selection, not complete semantic coverage. '
                        'Recorded cleanup covers registered resources only, not untracked remote applications.',
             'report': report, 'report_reviews': review_facts(store, task_id, report),
-            'sources': sources, 'reads': source_reads(store, task_id, work_ids),
+            'publication': publication_status(store, task_id),
+            'sources': sources, 'unresolved_waits': _unresolved_waits(store, task_id, works),
+            'reads': source_reads(store, task_id, work_ids),
             'cleanup': _cleanup(store, task_id, work_ids)}
+
+
+def _unresolved_waits(store, task_id, works):
+    """Transparently expose unresolved waiting/blocked branches for read-only Goal arbitration."""
+    from plumb.kernel.runtime_prerequisites import pending_gap_requests
+    from plumb.kernel.work_replacement import replacements
+
+    replaced = replacements(store, task_id)
+    gaps = pending_gap_requests(store, task_id)
+    rows = []
+    for work in works:
+        if (work.exit_review_for or work.work_order_id in replaced
+                or work.research_stage == 'host:limited_report'
+                or work.status not in ('waiting', 'blocked')):
+            continue
+        gap_req = gaps.get(work.work_order_id) or {}
+        rows.append({
+            'work_order_id': work.work_order_id,
+            'expert_id': work.expert_id,
+            'status': work.status,
+            'waiting_for': work.waiting_for,
+            'wait_reason': work.wait_reason,
+            'acceptance': list(work.acceptance),
+            'gap_ids': [g.get('gap_id') for g in (gap_req.get('gaps') or ())
+                        if isinstance(g, dict) and g.get('gap_id')],
+        })
+    return rows
 
 
 def _source(store, work):

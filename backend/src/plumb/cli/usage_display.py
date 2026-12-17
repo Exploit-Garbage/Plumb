@@ -20,6 +20,8 @@ _REASON_LABELS = {
 def usage_text(usage: dict | None, *, unit='会话') -> str:
     usage = usage or {}
     lines = [_token_text(usage, unit)]
+    if role_line := _role_text(usage, unit):
+        lines.append(role_line)
     if usage.get('cached_input_sessions'):
         lines.append(f'缓存输入：{usage["cached_input_tokens"]:,} token（包含在输入中，不重复加计）。')
     if missing := usage.get('missing_receipt_sessions'):
@@ -27,6 +29,20 @@ def usage_text(usage: dict | None, *, unit='会话') -> str:
     lines.append(_cost_text(usage))
     lines.extend(_diagnostic_lines(usage, unit))
     return '\n'.join(lines)
+
+
+def _role_text(usage, unit):
+    by_role = usage.get('by_role')
+    if not isinstance(by_role, dict):
+        return ''
+    parts = []
+    for key, label in (('lead', 'Leader'), ('expert', '专家与复核')):
+        bucket = by_role.get(key)
+        if not isinstance(bucket, dict) or not bucket.get('sessions'):
+            continue
+        prefix = 'token ' if bucket.get('complete') else 'token 下界 '
+        parts.append(f'{label} {bucket["sessions"]} 个{unit}（{prefix}{bucket.get("observed_total_tokens", 0):,}）')
+    return ('角色拆分：' + ' · '.join(parts) + '。') if parts else ''
 
 
 def dialogue_usage_text(usage: dict) -> str:

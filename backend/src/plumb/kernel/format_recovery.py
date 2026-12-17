@@ -8,6 +8,7 @@ import re
 
 from plumb.contracts.executor import CapabilityRequest
 from plumb.executor.structured_output import reject_constant, unique_object
+from plumb.kernel.delivery_identity import _is_deployment_author
 from plumb.kernel.delivery_validation import delivery_problems
 from plumb.kernel.artifact_staging import staged_delivery_inventory
 from plumb.kernel.format_fields import diagnosed_wire_fields
@@ -1133,7 +1134,7 @@ def repair_content_problem(evidence, session, result, *, store=None, allow_empty
         if allow_empty_artifacts and session.delivery_contract_version >= 2:
             original = _normalized_wire_output(original)
             original = _strip_exempted_exit_gate_refs(original, work, session=session)
-            _allow_empty_contract_defaults(original, result.output, session.delivery_contract_version)
+            _allow_empty_contract_defaults(original, result.output, session.delivery_contract_version, work=work)
         return correction_content_problem(original, result.output, state['correction_fields'],
                                           state.get('citation_choices'), state.get('request_choices'),
                                           state.get('artifact_choices'), state.get('artifact_reference_choices'),
@@ -1154,7 +1155,7 @@ def repair_content_problem(evidence, session, result, *, store=None, allow_empty
                 # otherwise harmless wire noise becomes an apparent content edit.
                 original = _normalized_wire_output(original)
                 original = _strip_exempted_exit_gate_refs(original, work, session=session)
-                _allow_empty_contract_defaults(original, result.output, session.delivery_contract_version)
+                _allow_empty_contract_defaults(original, result.output, session.delivery_contract_version, work=work)
             _allow_diagnosed_exit_gate_id_repairs(original, result.output, source_diagnostics)
             _allow_diagnosed_enum_repairs(original, result.output, source_diagnostics)
             _allow_diagnosed_empty_exit_gate_refs_repairs(original, result.output, source_diagnostics)
@@ -1240,7 +1241,7 @@ def _allow_diagnosed_enum_repairs(original, candidate, diagnostics):
             orig_rows[idx] = {**orig_rows[idx], field: cand_rows[idx][field]}
 
 
-def _allow_empty_contract_defaults(original, candidate, version):
+def _allow_empty_contract_defaults(original, candidate, version, *, work=None):
     # A v2 repair can spell out an empty schema field, but cannot supply substantive
     # content for an empty original or replace an existing value, including null.
     if version < 2 or not isinstance(original, dict) or not original or not isinstance(candidate, dict):
@@ -1248,6 +1249,8 @@ def _allow_empty_contract_defaults(original, candidate, version):
     fields = ('artifacts', 'evidence_produced', 'runtime_prerequisite_gaps', 'external_input_requests')
     if version >= 3:
         fields += ('host_control_waits',)
+        if work is not None and _is_deployment_author(work):
+            fields += ('findings', 'open_items', 'material_dependencies', 'exit_gate_coverage')
     for name in fields:
         if candidate.get(name) == []:
             original.setdefault(name, [])

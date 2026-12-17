@@ -257,8 +257,6 @@ def publish_delivery_ports_and_ledger(
     ):
         return []
     if getattr(work, 'exit_review_for', ''):
-        if not provisional:
-            _schedule_zero_day_export(store, evidence, ids, work)
         return []
     contract = EXPERT_IO_REGISTRY.get(work.expert_id)
     if contract is None:
@@ -270,8 +268,14 @@ def publish_delivery_ports_and_ledger(
     pkt_status = PACKET_PROVISIONAL if provisional else PACKET_ACCEPTED
 
     published_packets: list[dict] = []
+    # Blocked-state host:limited_report snapshots (acceptance_effect=none) must never write or
+    # supersede the formal singleton PortType.PRODUCT_REPORT_BUNDLE slot; they are tracked solely
+    # via limited_report_settled and stage_deliveries limited permissions.
+    skip_report_bundle = getattr(work, 'research_stage', '') == 'host:limited_report'
     if artifacts and contract.outputs:
         for slot in contract.outputs:
+            if skip_report_bundle and slot.port_type == PortType.PRODUCT_REPORT_BUNDLE:
+                continue
             caps, meta = extract_packet_capabilities_and_meta(
                 work.expert_id, slot.name, artifacts, evidence, work.task_id,
             )
@@ -294,7 +298,7 @@ def publish_delivery_ports_and_ledger(
             )
             published_packets.append(pkt)
 
-    if not provisional and artifacts:
+    if not provisional and artifacts and not skip_report_bundle:
         VulnLedgerReducer.ingest_delivery(
             store,
             evidence,
@@ -304,12 +308,16 @@ def publish_delivery_ports_and_ledger(
             artifacts=artifacts,
             product_id=product_id,
         )
+        from plumb.kernel.work_replacement import reconcile_settled_prober_micro_batches
+
+        reconcile_settled_prober_micro_batches(store, ids, work.task_id)
         if work.expert_id in _REGISTRY_PRODUCER_EXPERTS and product_id:
             _schedule_vuln_registry(
                 store, evidence, ids, work, product_id=product_id, epoch=epoch,
             )
     if not provisional:
-        _schedule_zero_day_export(store, evidence, ids, work)
+        if not skip_report_bundle:
+            _schedule_zero_day_export(store, evidence, ids, work)
         from plumb.kernel.material_input_state import reconcile_material_inputs
 
         reconcile_material_inputs(store, evidence, ids, work.task_id,
@@ -379,7 +387,8 @@ def promote_provisional_packets(store, evidence, ids, source_work, delivery_id: 
             provisional=False,
         )
     else:
-        _schedule_zero_day_export(store, evidence, ids, source_work)
+        if getattr(source_work, 'research_stage', '') != 'host:limited_report':
+            _schedule_zero_day_export(store, evidence, ids, source_work)
 
 
 def _maybe_stream_export_zero_days(store, evidence, ids, work) -> None:

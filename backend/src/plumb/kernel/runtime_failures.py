@@ -327,15 +327,22 @@ def settle_failed_session(store, session, error, failure):
 
     task = store.load_task(session.record.task_id)
     if not error.cleanup_confirmed:
-        if task.record.status not in statuses.TERMINAL | {statuses.PAUSING, statuses.PAUSED}:
-            store.save_task(Stored(task.record.with_status(statuses.CANCELLING), task.revision))
         diagnostics = error.diagnostics or {}
         diag_kind = diagnostics.get('error_kind')
         fail_kind = failure.get('error_kind') if isinstance(failure, dict) else None
-        if (diagnostics.get('local_process_cleanup_confirmed') is True
-                and diag_kind != 'native_goal_cleanup'
-                and fail_kind != 'native_goal_cleanup'
-                and _has_uncleaned_external_resources(store, session.record.task_id, session.record.session_id)):
+        external_lab_cleanup_only = (
+            diagnostics.get('local_process_cleanup_confirmed') is True
+            and diag_kind != 'native_goal_cleanup'
+            and fail_kind != 'native_goal_cleanup'
+            and _has_uncleaned_external_resources(store, session.record.task_id, session.record.session_id)
+        )
+        if task.record.status not in statuses.TERMINAL | {statuses.PAUSING, statuses.PAUSED}:
+            # When the local process already exited cleanly and only a remote lab receipt is
+            # unconfirmed, pause rather than cancel so healthy concurrent sibling work orders
+            # settle cleanly to PAUSED (resumable after recovery) instead of permanent CANCELLED.
+            target_status = statuses.PAUSING if external_lab_cleanup_only else statuses.CANCELLING
+            store.save_task(Stored(task.record.with_status(target_status), task.revision))
+        if external_lab_cleanup_only:
             if session.record.status == statuses.SESSION_RUNNING:
                 store.save_session(Stored(
                     session.record.with_status(statuses.SESSION_BLOCKED).released(),

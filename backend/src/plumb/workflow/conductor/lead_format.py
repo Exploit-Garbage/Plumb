@@ -149,7 +149,8 @@ def compact_plan_diagnostics(problems):
     return compacted
 
 
-def judge_lead_format(store, evidence, session, result, *, note_count=0, input_ids=(), review_only=False):
+def judge_lead_format(store, evidence, session, result, *, note_count=0, input_ids=(), review_only=False,
+                      allow_block=True):
     if result.stop_reason:
         return None
     from plumb.contracts.planning_actions import action_defaults
@@ -173,29 +174,49 @@ def judge_lead_format(store, evidence, session, result, *, note_count=0, input_i
         state = record_format_failure(store, evidence, session, result, problems)
         _remember_input_snapshot(store, session, state, note_count, input_ids, review_only)
         if state['state'] in ('content_rejected', 'contract_rejected'):
+            is_unrecoverable = (
+                state['state'] == 'content_rejected'
+                and state['reason'].startswith('protocol_content_unrecoverable:')
+            )
+            reason = state['reason']
+            if is_unrecoverable and result.output_error and result.output_error not in reason:
+                reason = f'{reason} Parse error: {result.output_error}'
             if input_ids or review_only:
-                reason = _exhaust_input_review(store, session, state['reason'])
-                return {'reason': reason, 'format_error': False, 'state': 'exhausted'}
+                if is_unrecoverable and not allow_block:
+                    return {'reason': reason, 'format_error': False,
+                            'state': state['state'], 'malformed_model_output': True,
+                            'diagnostics': problems}
+                exhausted_reason = _exhaust_input_review(store, session, reason)
+                return {'reason': exhausted_reason, 'format_error': False, 'state': 'exhausted',
+                        **({'malformed_model_output': True} if is_unrecoverable else {})}
             # An unrecoverable original still contains planning effort, but its malformed syntax
-            # cannot be safely repaired without possibly changing values. For an ordinary plan this
-            # is bounded replanning feedback, not a terminal task failure.
-            if state['state'] == 'content_rejected' and state['reason'].startswith(
-                    'protocol_content_unrecoverable:'):
-                reason = state['reason']
-                if result.output_error and result.output_error not in reason:
-                    reason = f'{reason} Parse error: {result.output_error}'
+            # cannot be safely repaired without possibly changing values. Route to bounded
+            # clean-thread Lead execution retry rather than halting the task on a single turn.
+            if is_unrecoverable:
                 return {'reason': reason, 'format_error': False,
-                        'state': state['state'], 'replan': True,
+                        'state': state['state'], 'malformed_model_output': True,
                         'diagnostics': problems}
             return {'reason': state['reason'], 'format_error': False, 'state': state['state']}
+        if state['state'] == 'exhausted':
+            if not allow_block:
+                return {'reason': state['reason'], 'format_error': False,
+                        'state': 'exhausted', 'malformed_model_output': True,
+                        'diagnostics': problems}
+            return {'reason': state['reason'], 'format_error': True, 'state': 'exhausted',
+                    'malformed_model_output': True, 'diagnostics': problems}
         return {'reason': state['reason'], 'format_error': True, 'state': state['state']}
     problem = lead_repair_content_problem(evidence, session, result, store=store)
     finish_format(store, session, content_problem=problem)
     if problem:
         if input_ids or review_only:
+            if not allow_block:
+                return {'reason': problem, 'format_error': False, 'state': 'content_rejected',
+                        'malformed_model_output': True}
             problem = _exhaust_input_review(store, session, problem)
-            return {'reason': problem, 'format_error': False, 'state': 'exhausted'}
-        return {'reason': problem, 'format_error': False, 'state': 'content_rejected'}
+            return {'reason': problem, 'format_error': False, 'state': 'exhausted',
+                    'malformed_model_output': True}
+        return {'reason': problem, 'format_error': False, 'state': 'content_rejected',
+                'malformed_model_output': True}
     return None
 
 

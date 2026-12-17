@@ -42,7 +42,7 @@ STACK_SOURCE_PORTS = frozenset({
 DECOMPILE_REQUIRED_STACKS = frozenset({
     'jar', 'war', 'class', 'dotnet', 'apk', 'elf', 'pe', 'wasm',
 })
-_SOURCE_DEPENDENT_EXPERTS = frozenset({'api_extractor', 'free_auditor'})
+_SOURCE_DEPENDENT_EXPERTS = frozenset({'api_extractor', 'free_auditor', 'cred_config_hunter'})
 _REPORT_EVIDENCE_PORTS = (
     PortType.ATTACK_CHAIN_SET.value,
     PortType.VERIFIED_EXPLOIT_SET.value,
@@ -608,16 +608,22 @@ def resolve_inputs_for_expert(
     if (expert_id == 'report_writer' and not limited_report
             and not any(by_port.get(pt) for pt in _REPORT_EVIDENCE_PORTS)):
         has_dyn_set = bool(by_port.get(PortType.DYNAMIC_VERIFICATION_SET))
-        has_closed_zero_static = (
+        closed_zero_static = (
             bool(by_port.get(PortType.STATIC_CANDIDATE_BUNDLE))
             and _closed_static_candidates(store, task_id, bound_slots.get('static_candidates', ()))
-            and not _has_inflight_static_audit(store, task_id)
         )
-        if not has_dyn_set and not has_closed_zero_static:
-            missing_reasons.append(
-                'report_writer requires AttackChainSet, VerifiedExploitSet, ValidatedVulnRegistry, '
-                'DynamicVerificationSet, or completed zero-candidate StaticCandidateBundle'
-            )
+        inflight_static = inflight_static_audit_work_orders(store, task_id) if closed_zero_static else []
+        if not has_dyn_set and not (closed_zero_static and not inflight_static):
+            if closed_zero_static and inflight_static:
+                missing_reasons.append(
+                    'inflight_static_audit: report_writer is waiting for in-flight static audit work orders '
+                    f'to settle before zero-candidate closure: {", ".join(inflight_static)}'
+                )
+            else:
+                missing_reasons.append(
+                    'report_writer requires AttackChainSet, VerifiedExploitSet, ValidatedVulnRegistry, '
+                    'DynamicVerificationSet, or completed zero-candidate StaticCandidateBundle'
+                )
 
     if expert_id == 'dynamic_prober' and 'static_candidates' in bound_slots:
         missing_reasons.extend(_candidate_problems(
@@ -679,21 +685,31 @@ def proposal_port_problems(store, task_id, expert_id, bindings, *, existing_work
     return problems
 
 
-def _has_inflight_static_audit(store, task_id: str) -> bool:
-    """Return True when any static candidate producer is currently pending or running."""
+def is_static_candidate_producer(expert_id: str) -> bool:
+    contract = EXPERT_IO_REGISTRY.get(expert_id)
+    return bool(contract and any(s.port_type == PortType.STATIC_CANDIDATE_BUNDLE for s in contract.outputs))
+
+
+def inflight_static_audit_work_orders(store, task_id: str) -> list[str]:
+    """Return sorted work_order_ids of static candidate producers currently pending or running."""
     from plumb.kernel import statuses
 
     if not hasattr(store, 'list_work_orders'):
-        return False
+        return []
     active_statuses = {statuses.PENDING, statuses.RUNNING}
+    ids = []
     for row in store.list_work_orders(task_id):
         work = row.record
         if work.exit_review_for or work.status not in active_statuses:
             continue
-        contract = EXPERT_IO_REGISTRY.get(work.expert_id)
-        if contract and any(s.port_type == PortType.STATIC_CANDIDATE_BUNDLE for s in contract.outputs):
-            return True
-    return False
+        if is_static_candidate_producer(work.expert_id):
+            ids.append(work.work_order_id)
+    return sorted(ids)
+
+
+def _has_inflight_static_audit(store, task_id: str) -> bool:
+    """Return True when any static candidate producer is currently pending or running."""
+    return bool(inflight_static_audit_work_orders(store, task_id))
 
 
 def _compact_related(raw_related) -> list[dict]:
@@ -817,6 +833,7 @@ def _build_coverage_gaps(
     condition_blocked_board: Sequence[dict],
     *,
     restore_degradation: dict | None = None,
+    publication: dict | None = None,
 ) -> list[dict]:
     """Build a persistent, owner-attributed coverage gap tracker for Lead decision-making."""
     gaps: list[dict] = []
@@ -919,21 +936,150 @@ def _build_coverage_gaps(
             'close_evidence': 'fresh accepted deployment_result.json with instance/component identity',
         })
 
+    # 5. Zero-day publication blockers (packaging contract defect vs pending blind replay)
+    if isinstance(publication, dict) and publication.get('status') in ('blocked', 'failed', 'partial'):
+        from plumb.kernel.publication_status import (
+            blind_replay_pending_diagnostics,
+            blocking_packaging_diagnostics,
+            is_report_layer_packaging_diagnostic,
+        )
+
+        diags = publication.get('diagnostics') or ()
+        packaging_defects = blocking_packaging_diagnostics(diags)
+        blind_pending = blind_replay_pending_diagnostics(diags)
+        if publication.get('status') == 'failed' or packaging_defects:
+            reasons = '; '.join(
+                dict.fromkeys(str(d.get('reason') or '') for d in packaging_defects if d.get('reason'))
+            ) or str(publication.get('reason') or '0day publication blocked')
+            report_layer = any(is_report_layer_packaging_diagnostic(d) for d in packaging_defects)
+            gaps.append({
+                'type': 'zero_day_publication_blocked',
+                'summary': f'0day export {publication.get("status")}: {reasons}'[:160],
+                'owner': 'report_writer' if report_layer else 'report_writer|poc_author|chain_analyst',
+                'close_evidence': (
+                    'canonical reports/unauth_rce/<chain_id>/<poc_id>/analysis_report.md + report.json'
+                    if report_layer else 'repair upstream packaging contract mismatch and re-export'
+                ),
+            })
+        elif blind_pending:
+            pocs = [str(d.get('poc_id') or d.get('chain_id') or '') for d in blind_pending[:3]]
+            gaps.append({
+                'type': 'zero_day_blind_replay_pending',
+                'summary': f'{len(blind_pending)} finding(s) awaiting independent blind replay: {pocs}'[:160],
+                'owner': 'review_attack_validator',
+                'close_evidence': 'accepted review_attack_validator trigger_verdicts.csv with yes_on_target',
+            })
+
     return gaps[:8]
 
 
 def _completed_audits_summary(active_packets: Sequence[PortPacket]) -> dict[str, int]:
-    """Summarize already-completed static audit experts and their emitted candidate counts."""
+    """Summarize already-completed static audit experts and their emitted candidate/finding counts."""
     audits: dict[str, int] = {}
     for pkt in active_packets:
-        if pkt.port_type != PortType.STATIC_CANDIDATE_BUNDLE.value:
-            continue
-        meta = pkt.summary_meta or {}
-        count = int(meta.get('candidate_point_count', meta.get('candidate_count', 0)) or 0)
-        if not count and isinstance(meta.get('point_ids'), list):
-            count = len(meta['point_ids'])
-        audits[pkt.producer_expert_id] = audits.get(pkt.producer_expert_id, 0) + count
+        if pkt.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value:
+            meta = pkt.summary_meta or {}
+            count = int(meta.get('candidate_point_count', meta.get('candidate_count', 0)) or 0)
+            if not count and isinstance(meta.get('point_ids'), list):
+                count = len(meta['point_ids'])
+            audits[pkt.producer_expert_id] = audits.get(pkt.producer_expert_id, 0) + count
+        elif pkt.port_type == PortType.CREDENTIAL_INVENTORY.value and pkt.producer_expert_id == 'cred_config_hunter':
+            meta = pkt.summary_meta or {}
+            count = int(meta.get('credential_count', meta.get('row_count', meta.get('candidate_count', 0))) or 0)
+            audits[pkt.producer_expert_id] = audits.get(pkt.producer_expert_id, 0) + count
     return dict(sorted(audits.items()))
+
+
+_TRANSIENT_CB_CONDITION_KINDS = frozenset({'missing_lifecycle_input', 'missing_listener'})
+
+
+def _seq_num(identifier: str) -> int:
+    tail = str(identifier or '').rsplit('-', 1)[-1]
+    return int(tail) if tail.isdigit() else 0
+
+
+def _recoverable_condition_blocked_keys(
+    store,
+    task_id: str,
+    active_packets: Sequence[PortPacket],
+) -> list[str]:
+    """Identify STATE_CONDITION_BLOCKED entries eligible for a bounded 1-shot post-recovery re-probe.
+
+    Strictly requires:
+    1. Entry is in ``CONDITION_BLOCKED`` with a recorded ``last_delivery_id`` whose source
+       delivery/work order carried a transient service-health disruption (``missing_lifecycle_input``
+       or ``missing_listener`` via ``runtime_prerequisite_advisory`` / ``runtime_prerequisite_gap_recorded``).
+    2. A strictly newer accepted ``RuntimeEnvState`` packet or completed ``deployment_engineer``
+       accepted delivery landed AFTER ``last_delivery_id``.
+    3. Strict 1-shot bound: ``last_delivery_id`` is strictly older than that recovery delivery, so
+       as soon as ``dynamic_prober`` re-tests the candidate once after recovery it drops out.
+    """
+    from plumb.kernel import statuses
+
+    repo = getattr(store, '_repo', None)
+    if repo is None:
+        return []
+    latest_recovery_seq = 0
+    for pkt in active_packets:
+        if pkt.status == PACKET_ACCEPTED and pkt.port_type == PortType.RUNTIME_ENV_STATE.value:
+            latest_recovery_seq = max(latest_recovery_seq, _seq_num(pkt.delivery_id))
+    for stored in store.list_work_orders(task_id):
+        work = stored.record
+        if work.expert_id == 'deployment_engineer' and work.status == statuses.COMPLETED:
+            for drow in store.list_deliveries_for_work_order(work.work_order_id):
+                if drow.get('disposition') == 'accepted':
+                    latest_recovery_seq = max(latest_recovery_seq, _seq_num(drow.get('delivery_id', '')))
+    if latest_recovery_seq <= 0:
+        return []
+
+    transient_dels: set[str] = set()
+    transient_wos: set[str] = set()
+    for ev in store.list_events(
+        task_id,
+        kinds=('runtime_prerequisite_advisory', 'runtime_prerequisite_gap_recorded'),
+    ):
+        gaps = ev.get('gaps') if isinstance(ev.get('gaps'), list) else ()
+        if any(
+            isinstance(g, dict) and str(g.get('condition_kind') or '') in _TRANSIENT_CB_CONDITION_KINDS
+            for g in gaps
+        ):
+            if ev.get('delivery_id'):
+                transient_dels.add(str(ev['delivery_id']))
+            if ev.get('work_order_id'):
+                transient_wos.add(str(ev['work_order_id']))
+
+    recoverable: list[str] = []
+    for _rec_id, row, _rev in repo.list_collection(VULN_LEDGER, task_id=task_id):
+        if not isinstance(row, dict) or row.get('state') != 'CONDITION_BLOCKED':
+            continue
+        del_id = str(row.get('last_delivery_id') or '').strip()
+        if not del_id:
+            continue
+        cb_seq = _seq_num(del_id)
+        if cb_seq <= 0 or cb_seq >= latest_recovery_seq:
+            continue
+        is_transient = del_id in transient_dels
+        if not is_transient:
+            loaded_del = repo.load('deliveries', del_id)
+            if loaded_del and isinstance(loaded_del[0], dict):
+                del_body = loaded_del[0]
+                is_transient = str(del_body.get('work_order_id') or '') in transient_wos
+                if not is_transient:
+                    checks = del_body.get('checks')
+                    if isinstance(checks, list):
+                        is_transient = any(
+                            isinstance(chk, dict)
+                            and chk.get('gate_id') == 'runtime_prerequisite_advisory'
+                            and isinstance(chk.get('gap'), dict)
+                            and str(chk['gap'].get('condition_kind') or '') in _TRANSIENT_CB_CONDITION_KINDS
+                            for chk in checks
+                        )
+        if not is_transient:
+            continue
+        vk = str(row.get('vuln_key') or f"{row.get('source_expert_id', '')}:{row.get('point_id', '')}").strip()
+        if vk and vk not in recoverable:
+            recoverable.append(vk)
+    return sorted(recoverable)
 
 
 def _compute_spine_next(
@@ -948,6 +1094,7 @@ def _compute_spine_next(
     total_exists: int = 0,
     total_chains: int = 0,
     condition_blocked_count: int = 0,
+    recoverable_condition_blocked_keys: Sequence[str] = (),
 ) -> list[str]:
     """Select the 1-2 highest-priority frontier spine experts for Spine-First scheduling."""
     has_env = PortType.RUNTIME_ENV_STATE.value in ports_summary
@@ -996,15 +1143,17 @@ def _compute_spine_next(
         elif not has_replay and has_dyn and 'review_attack_validator' in ready_spine:
             frontier.append('review_attack_validator')
     elif has_chains and total_chains == 0:
+        if recoverable_condition_blocked_keys and 'dynamic_prober' in ready_spine:
+            frontier.append('dynamic_prober')
         if not has_report and 'report_writer' in ready_spine:
             frontier.append('report_writer')
     elif has_validated and total_exists > 0:
         if 'chain_analyst' in ready_spine:
             frontier.append('chain_analyst')
-        if verification_queue and 'dynamic_prober' in ready_spine:
+        if (verification_queue or recoverable_condition_blocked_keys) and 'dynamic_prober' in ready_spine:
             frontier.append('dynamic_prober')
     elif (has_dyn or has_validated) and total_exists == 0:
-        if verification_queue and 'dynamic_prober' in ready_spine:
+        if (verification_queue or recoverable_condition_blocked_keys) and 'dynamic_prober' in ready_spine:
             frontier.append('dynamic_prober')
         if not stage5_audit_ran and 'free_auditor' in ready_spine:
             frontier.append('free_auditor')
@@ -1100,11 +1249,34 @@ def build_planner_view(
 
     verified_vuln_board, verification_queue = build_vuln_blackboard_boards(store, task_id, max_queue=16)
     condition_blocked_board = build_condition_blocked_board(store, task_id, max_items=12)
+    pub_state: dict | None = None
+    has_report_publication_defect = False
+    if hasattr(store, 'list_events') and hasattr(store, 'list_work_orders'):
+        from plumb.kernel.publication_status import (
+            is_report_layer_packaging_diagnostic,
+            publication_status,
+        )
+
+        try:
+            pub_state = publication_status(store, task_id, include_basis=False)
+            if pub_state.get('status') in ('blocked', 'partial', 'failed'):
+                has_report_publication_defect = any(
+                    is_report_layer_packaging_diagnostic(row)
+                    for row in (pub_state.get('diagnostics') or ())
+                )
+        except Exception:
+            pub_state = None
+            has_report_publication_defect = False
+
+    if has_report_publication_defect:
+        completed_singletons.pop(PortType.PRODUCT_REPORT_BUNDLE.value, None)
+
     coverage_gaps = _build_coverage_gaps(
         active_packets,
         stale_packets,
         condition_blocked_board,
         restore_degradation=restore_degradation,
+        publication=pub_state,
     )
     completed_audits = _completed_audits_summary(active_packets)
 
@@ -1228,6 +1400,11 @@ def build_planner_view(
             # Align with conductor gate: active runtime prerequisite gaps reopen
             # deployment_engineer so Lead can route target runtime repairs properly.
             retired = False
+        if retired and eid == 'report_writer' and has_report_publication_defect:
+            # A report-layer 0day packaging block (e.g. non-canonical report_path or missing
+            # report mapping) must keep report_writer reopenable for replacement instead of
+            # silently retiring the singleton slot.
+            retired = False
         degraded_restorer = bool(eid == 'code_restorer' and restore_degradation)
         expert_waits = waiting_by_expert.get(eid) or ()
         # Port readiness does not equal work-order claimability: an expert with an unresolved
@@ -1286,6 +1463,7 @@ def build_planner_view(
             else:
                 ready_experts_list.append(eid)
 
+    recoverable_cb_keys = _recoverable_condition_blocked_keys(store, task_id, active_packets)
     spine_next = _compute_spine_next(
         ready_spine=ready_spine,
         ports_summary=ports_summary,
@@ -1297,6 +1475,7 @@ def build_planner_view(
         total_exists=total_exists,
         total_chains=total_chains,
         condition_blocked_count=len(condition_blocked_board),
+        recoverable_condition_blocked_keys=recoverable_cb_keys,
     )
     recommended_rce = _compute_recommended_rce_specialists(
         ready_non_retired=ready_non_retired,
@@ -1316,6 +1495,42 @@ def build_planner_view(
         surface_cursor['runtime_instance'] = runtime_instance[:96]
     if condition_blocked_board:
         surface_cursor['condition_blocked'] = len(condition_blocked_board)
+    from plumb.contracts.environment import environment_for
+
+    env_state = environment_for(store, task_id) or {}
+    if env_state.get('needs_reverify') and env_state.get('status') != 'ready':
+        surface_cursor['env_needs_reverify'] = True
+        if env_state.get('invalidated_reason'):
+            surface_cursor['env_invalidated_reason'] = str(env_state['invalidated_reason'])[:96]
+
+    active_chains: list[dict] = []
+    active_pocs: list[dict] = []
+    active_reports: list[dict] = []
+    zero_static_counts: dict[str, int] = {}
+    zero_candidate_static_total = 0
+    for pkt in active_packets:
+        if pkt.status != PACKET_ACCEPTED:
+            continue
+        meta = pkt.summary_meta or {}
+        if pkt.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value:
+            if int(meta.get('candidate_count', 0) or 0) == 0 and not meta.get('point_ids'):
+                zero_candidate_static_total += 1
+                zero_static_counts[pkt.producer_expert_id] = zero_static_counts.get(pkt.producer_expert_id, 0) + 1
+        elif pkt.port_type == PortType.ATTACK_CHAIN_SET.value:
+            active_chains.append({
+                'wo': pkt.work_order_id, 'pkt': pkt.packet_id,
+                **({'chain_ids': list(meta.get('chain_ids') or ())[:6]} if meta.get('chain_ids') else {}),
+            })
+        elif pkt.port_type == PortType.VERIFIED_EXPLOIT_SET.value:
+            active_pocs.append({
+                'wo': pkt.work_order_id, 'pkt': pkt.packet_id,
+                **({'poc_ids': list(meta.get('poc_ids') or ())[:6]} if meta.get('poc_ids') else {}),
+                **({'chain_ids': list(meta.get('chain_ids') or ())[:6]} if meta.get('chain_ids') else {}),
+            })
+        elif pkt.port_type == PortType.PRODUCT_REPORT_BUNDLE.value:
+            active_reports.append({'wo': pkt.work_order_id, 'pkt': pkt.packet_id, 'del': pkt.delivery_id})
+    inflight_static_wos = inflight_static_audit_work_orders(store, task_id)
+    zero_candidate_streak = {eid: cnt for eid, cnt in sorted(zero_static_counts.items()) if cnt >= 2}
 
     view = {
         'schema': 'port_planner_view/v1',
@@ -1329,6 +1544,19 @@ def build_planner_view(
         },
         'completed_singleton_ports': completed_singletons,
         'completed_audits': completed_audits,
+        **({'zero_candidate_static_count': zero_candidate_static_total} if zero_candidate_static_total else {}),
+        **({'inflight_static_wos': inflight_static_wos[:8]} if inflight_static_wos else {}),
+        **({'zero_candidate_streak': zero_candidate_streak} if zero_candidate_streak else {}),
+        **({'active_chains': active_chains[:8]} if active_chains else {}),
+        **({'active_pocs': active_pocs[:8]} if active_pocs else {}),
+        **({'active_reports': active_reports[:4]} if active_reports else {}),
+        **({
+            'publication': {
+                'status': pub_state.get('status', ''),
+                'reason': str(pub_state.get('reason') or '')[:160],
+                'diagnostics_count': len(pub_state.get('diagnostics') or ()),
+            },
+        } if isinstance(pub_state, dict) and pub_state.get('status') not in (None, '', 'not_evaluated') else {}),
         'coverage_gaps': coverage_gaps,
         'ready_experts': ready_experts_list,
         **({'degraded_experts': degraded_experts_list} if degraded_experts_list else {}),
@@ -1337,6 +1565,7 @@ def build_planner_view(
         'verified_vuln_board': verified_vuln_board,
         'verification_queue': verification_queue,
         'condition_blocked_board': condition_blocked_board,
+        **({'recoverable_condition_blocked_keys': recoverable_cb_keys[:12]} if recoverable_cb_keys else {}),
         'ready_ports': ready_ports,
         'stale_packets': [
             {
@@ -1378,6 +1607,10 @@ def build_planner_view(
         view['verified_vuln_board'] = view['verified_vuln_board'][:8]
         view['condition_blocked_board'] = view['condition_blocked_board'][:2]
         view['coverage_gaps'] = view['coverage_gaps'][:3]
+        for key in ('active_chains', 'active_pocs', 'active_reports', 'inflight_static_wos'):
+            if key in view:
+                view[key] = view[key][:3]
+        view.pop('zero_candidate_streak', None)
         if 'waiting_experts' in view:
             view['waiting_experts'] = view['waiting_experts'][:6]
         for entry in view['experts']:

@@ -384,17 +384,37 @@ class EnvironmentService:
                                      'the responsible expert must record a revised specification first.')
             generation = state['generation'] + 1
             state_store.save(store, self.ids, {**state, 'stage': 'readiness', 'status': 'running',
-                                             'generation': generation, 'verification': None},
+                                             'generation': generation, 'verification': None,
+                                             'active_verify_work_order_id': work.work_order_id},
                              text='正在检查实际服务进程、监听端口和配置的健康接口。',
                              expert_id=work.expert_id, work_order_id=work.work_order_id, evidence_ids=[])
         node = grant_for(self.store, task_id)['node']
         from plumb.service.lab_effects import operation_effect
         readiness_effect = operation_effect('plumb_lab_verify', {'spec': spec})
-        result = self.lab.run(task_id, command(node['python'], spec, wait=wait), cwd='/',
-                              cancelled=cancelled, on_output=on_output, context=context,
-                              effect=readiness_effect)
-        checks = self._probe_result(result, spec)
-        return self._settle_verification(task_id, work, generation, spec, result, checks)
+        try:
+            result = self.lab.run(task_id, command(node['python'], spec, wait=wait), cwd='/',
+                                  cancelled=cancelled, on_output=on_output, context=context,
+                                  effect=readiness_effect)
+            checks = self._probe_result(result, spec)
+            return self._settle_verification(task_id, work, generation, spec, result, checks)
+        except BaseException:
+            # Crash/exception guard: never leave environment_state wedged in status='running';
+            # keep service_ready=False and needs_reverify=True until a real probe passes.
+            with self.store.transaction() as store:
+                cur = environment_for(store, task_id)
+                if cur is not None and cur.get('generation') == generation and cur.get('status') == 'running':
+                    rollback_status = 'observed' if lead_managed(cur) else 'planned'
+                    state_store.save(
+                        store, self.ids,
+                        {**cur, 'stage': 'readiness', 'status': rollback_status,
+                         'generation': generation + 1, 'verification': None,
+                         'needs_reverify': True,
+                         'invalidated_reason': cur.get('invalidated_reason') or 'readiness_probe_interrupted',
+                         'active_verify_work_order_id': None},
+                        text='服务就绪检查异常中断，环境状态保持未就绪并等待重新核验。',
+                        expert_id=work.expert_id, work_order_id=work.work_order_id, evidence_ids=[],
+                    )
+            raise
 
     @staticmethod
     def _probe_result(result, spec):
@@ -414,7 +434,8 @@ class EnvironmentService:
                 checks = readiness_result.rejected(checks, reason, stop_reason='not_accepted')
             ready = checks['ready']
             if lead_managed(state):
-                state = adaptive_environment.finish_probe(state, spec, checks, result, accepted=ready)
+                state = {**adaptive_environment.finish_probe(state, spec, checks, result, accepted=ready),
+                         'active_verify_work_order_id': None}
                 text = ('本次服务与端口探针通过；研究目标仍须独立验收。' if ready else
                         '本次服务探针未通过：' + checks['error'])
                 state_store.save(store, self.ids, state, text=text,
@@ -422,6 +443,7 @@ class EnvironmentService:
                                  evidence_ids=result.get('evidence_ids', []))
                 return readiness_result.tool_result(result, checks, state)
             state, text = self._verified_state(state, work, spec, checks, result)
+            state = {**state, 'active_verify_work_order_id': None}
             state_store.save(store, self.ids, state, text=text,
                              expert_id=work.expert_id, work_order_id=work.work_order_id,
                              evidence_ids=result.get('evidence_ids', []))
@@ -455,4 +477,6 @@ class EnvironmentService:
                                             'probe_assertion_failed': assertion_mismatch}}
         return {**state, 'stage': 'readiness', 'status': 'ready' if ready else 'blocked',
                 'verification': verification, 'blockers': [] if ready else [text],
+                **({'needs_reverify': False, 'invalidated_reason': None,
+                    'deployment_failure': None} if ready else {}),
                 'evidence_ids': list(dict.fromkeys([*state['evidence_ids'], *verification['evidence_ids']]))}, text

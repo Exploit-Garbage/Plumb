@@ -35,7 +35,10 @@ class Notification:
 
     @property
     def usage_turn_id(self):
-        return _value(self.params, 'usage_turn_id')
+        value = _value(self.params, 'usage_turn_id', _MISSING)
+        if value is not _MISSING:
+            return value
+        return _value(self.params, 'turn_id')
 
     @property
     def item_id(self):

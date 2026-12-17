@@ -34,6 +34,7 @@ from plumb.kernel.port_bus import (
 )
 from plumb.kernel.port_publication import has_port_bus
 from plumb.kernel.records import Session, Task, WorkOrder
+from plumb.kernel.report_closure import freeze_report_basis
 from plumb.kernel.research_admission import research_wait_refusal
 from plumb.kernel.research_contract import bind as bind_research_contract
 from plumb.kernel.session_requests import (
@@ -92,6 +93,49 @@ def _put_blob(evidence: EvidenceStore, task_id: str, ref: str, text: str) -> dic
     raw = text.encode('utf-8')
     evidence.put(task_id, ref, raw, kind='artifact')
     return {'relative_path': ref, 'artifact_ref': ref, 'bytes': len(raw)}
+
+
+def _publish_reviewed_report(store: KernelStore, ids: IdSequencer, task_id: str) -> None:
+    wo = WorkOrder(
+        'wo-report', task_id, 'Write formal report', ('report complete',), 'report_writer',
+        status=statuses.COMPLETED, attempts=1, research_stage='dag:1:report',
+    )
+    store.create_work_order(wo)
+    sess = Session('s-report', 'wo-report', task_id, 'expert', statuses.COMPLETED)
+    store.create_session(sess)
+    freeze_report_basis(store, ids, wo, sess)
+    delivery_id = 'del-990'
+    review_delivery_id = 'del-991'
+    store.append_delivery(delivery_id, {
+        'delivery_id': delivery_id, 'work_order_id': 'wo-report', 'session_id': 's-report', 'attempt': 1,
+        'disposition': ACCEPTED, 'reason': 'ok',
+        'output': {'artifact_refs': ['art-report-md'], 'goal_coverage': []},
+        'artifacts': [{'relative_path': 'analysis_report.md', 'artifact_ref': 'art-report-md'}],
+    })
+    publish_packet(
+        store, task_id=task_id, port_type=PortType.PRODUCT_REPORT_BUNDLE,
+        producer_expert_id='report_writer', work_order_id='wo-report',
+        delivery_id=delivery_id, session_id='s-report',
+        artifacts=[{'relative_path': 'analysis_report.md', 'artifact_ref': 'art-report-md'}],
+        status=PACKET_ACCEPTED,
+    )
+    review_wo = WorkOrder(
+        'wo-report-rev', task_id, 'Review formal report', ('review complete',), 'report_compliance',
+        status=statuses.COMPLETED, attempts=1, exit_review_for='wo-report',
+        exit_review_delivery=delivery_id, exit_review_attempt=1,
+    )
+    store.create_work_order(review_wo)
+    store.append_delivery(review_delivery_id, {
+        'delivery_id': review_delivery_id, 'work_order_id': 'wo-report-rev', 'session_id': 's-report-rev',
+        'attempt': 1, 'disposition': ACCEPTED, 'reason': 'Independent exit review passed.',
+        'output': {'goal_coverage': []}, 'artifacts': [],
+    })
+    store.append_event(ids.mint('evt'), {
+        'kind': 'expert_exit_review_settled', 'task_id': task_id,
+        'work_order_id': 'wo-report', 'source_delivery_id': delivery_id, 'attempt': 1,
+        'review_work_order_id': 'wo-report-rev', 'review_delivery_id': review_delivery_id,
+        'accepted': True, 'disposition': ACCEPTED, 'reason': 'Independent exit review passed.',
+    })
 
 
 class Sprint3GoalAndRosterTests(unittest.TestCase):
@@ -233,6 +277,7 @@ class Sprint3GoalAndRosterTests(unittest.TestCase):
                 artifacts=[{'relative_path': 'poc.py', 'artifact_ref': 'art-poc-py'}],
                 status=PACKET_ACCEPTED,
             )
+            _publish_reviewed_report(store, ids, 'task-dag-goal')
 
             self.assertTrue(goal_mode.request_verification(store, ids, 'task-dag-goal', report))
             req_events = [ev for ev in store.list_events('task-dag-goal') if ev.get('kind') == goal_mode.REQUESTED]
@@ -283,6 +328,7 @@ class Sprint3GoalAndRosterTests(unittest.TestCase):
             self.assertFalse(goal_mode._should_check_verification_before_plan(store, 'task-dag-stop'))
 
             # Once Lead observes results and recommends stop_recommendation=True, terminal gate fires!
+            _publish_reviewed_report(store, ids, 'task-dag-stop')
             store.append_event(ids.mint('plan'), {
                 'kind': 'plan', 'task_id': 'task-dag-stop', 'lead_session_id': 'lead-2',
                 'stop_recommendation': True, 'review_only': False, 'rejected': 0,

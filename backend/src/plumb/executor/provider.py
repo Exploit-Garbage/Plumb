@@ -10,6 +10,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from plumb.executor.base import ExecutorError
+from plumb.executor.output_schema import (
+    DEFAULT_OUTPUT_SCHEMA_MODE,
+    OUTPUT_SCHEMA_MODE_ENV,
+    normalize_output_schema_mode,
+)
 
 _PROVIDER_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,63}')
 _ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
@@ -24,6 +29,7 @@ class CodexProvider:
     base_url: str
     api_key_env: str
     model_catalog_json: str | None = None
+    output_schema_mode: str = DEFAULT_OUTPUT_SCHEMA_MODE
 
     def __post_init__(self):
         if (not isinstance(self.provider_id, str) or not _PROVIDER_ID.fullmatch(self.provider_id)
@@ -39,6 +45,7 @@ class CodexProvider:
             catalog = Path(self.model_catalog_json)
             if not catalog.is_absolute() or not catalog.is_file():
                 raise ValueError('Model catalog must be an existing absolute local file.')
+        normalize_output_schema_mode(self.output_schema_mode)
 
     @classmethod
     def from_env(cls, environ=None):
@@ -50,7 +57,9 @@ class CodexProvider:
         if not all((provider_id, base_url, api_key_env)):
             raise ValueError('Set PLUMB_CODEX_PROVIDER, PLUMB_CODEX_BASE_URL, and '
                              'PLUMB_CODEX_API_KEY_ENV together.')
-        return cls(provider_id, base_url, api_key_env, catalog or None)
+        output_schema_mode = normalize_output_schema_mode(environ.get(OUTPUT_SCHEMA_MODE_ENV))
+        return cls(provider_id, base_url, api_key_env, catalog or None,
+                   output_schema_mode=output_schema_mode)
 
     def validate_for_run(self, model, environ=None):
         if not isinstance(model, str) or not model.strip():

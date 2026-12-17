@@ -130,11 +130,12 @@ class Sprint3SpineFirstAndTokenControlTest(unittest.TestCase):
 
         for eid in (
             'predeploy_planner',
-            'sca_analyst',
-            'cred_config_hunter',
             'surface_mapper',
         ):
             self.assertEqual(get_expert_contract(eid).dag_role, DAG_ROLE_ENRICHMENT, eid)
+
+        for eid in ('cred_config_hunter', 'sca_analyst'):
+            self.assertEqual(get_expert_contract(eid).dag_role, DAG_ROLE_SPECIALIST, eid)
 
         for eid in (
             'review_falsifier',
@@ -336,10 +337,11 @@ class Sprint3SpineFirstAndTokenControlTest(unittest.TestCase):
         self.assertEqual(v_need_restore['spine_next'], ['code_restorer'])
         self.assertNotIn('api_extractor', v_need_restore['ready_experts'])
         self.assertNotIn('free_auditor', v_need_restore['ready_experts'])
+        self.assertNotIn('cred_config_hunter', v_need_restore['ready_experts'])
         self.assertEqual(v_need_restore['recommended_rce_specialists'], [])
         # Enrichment experts folded into on_demand_enrichment, NOT in ready_experts
-        self.assertIn('sca_analyst', v_need_restore['on_demand_enrichment']['experts'])
-        self.assertNotIn('sca_analyst', v_need_restore['ready_experts'])
+        self.assertNotIn('cred_config_hunter', v_need_restore['on_demand_enrichment']['experts'])
+        self.assertNotIn('sca_analyst', v_need_restore['on_demand_enrichment']['experts'])
         self.assertIn(PortType.EXTRACTED_TREE.value, v_need_restore['completed_singleton_ports'])
 
         # Step 3 -> RestoredSourceTree -> api_extractor unlocks as sole spine_next
@@ -363,10 +365,31 @@ class Sprint3SpineFirstAndTokenControlTest(unittest.TestCase):
             v_audit['recommended_rce_specialists'],
             ['vuln_code_exec', 'vuln_deserialization', 'vuln_route_bypass'],
         )
+        # cred_config_hunter & sca_analyst are first-class Stage-5 specialists (not gap_only enrichment)
+        self.assertIn('cred_config_hunter', v_audit['ready_experts'])
+        self.assertIn('sca_analyst', v_audit['ready_experts'])
+        self.assertNotIn('cred_config_hunter', v_audit['on_demand_enrichment']['experts'])
+        self.assertNotIn('sca_analyst', v_audit['on_demand_enrichment']['experts'])
         self.assertIn(PortType.ROUTE_REGISTRY.value, v_audit['completed_singleton_ports'])
         self.assertLess(len(json.dumps(v_audit, ensure_ascii=False).encode('utf-8')), MAX_PLANNER_VIEW_BYTES)
 
-        # Verify role_lines compact port_planner_view < 12 KiB & full 68-expert Lead prompt < 20 KiB
+        # Completing cred_config_hunter records it in completed_audits; completing sca_analyst retires SupplyChainInventory
+        publish_packet(
+            self.store, task_id='task-s3', port_type=PortType.CREDENTIAL_INVENTORY,
+            producer_expert_id='cred_config_hunter', work_order_id='wo-cred-1',
+            summary_meta={'credential_count': 5},
+        )
+        publish_packet(
+            self.store, task_id='task-s3', port_type=PortType.SUPPLY_CHAIN_INVENTORY,
+            producer_expert_id='sca_analyst', work_order_id='wo-sca-1',
+            summary_meta={'component_count': 18},
+        )
+        v_after_info = build_planner_view(self.store, 'task-s3', mount_report=mount_rep)
+        self.assertEqual(v_after_info['completed_audits'].get('cred_config_hunter'), 5)
+        self.assertIn(PortType.SUPPLY_CHAIN_INVENTORY.value, v_after_info['completed_singleton_ports'])
+        self.assertNotIn('sca_analyst', v_after_info['ready_experts'])
+
+        # Verify role_lines compact port_planner_view < 12 KiB & full 51-expert Lead prompt < 20 KiB
         bind_research_contract(self.store, self.task, 100.0)
         taskpack = build_lead_taskpack(
             mount_rep, task_id='task-s3', lead_session_id='lead-s3',

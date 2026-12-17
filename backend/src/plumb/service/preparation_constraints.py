@@ -1,7 +1,9 @@
 """Expose existing capture bounds and reject only sizes proved by cited host metadata."""
 
 from plumb.adapters.lab_material import ARCHIVE_BYTES, CAPTURE_BYTES
-from plumb.adapters.preparation_runner import MAX_FILE, MAX_TOTAL, MAX_DISK_FILE
+from plumb.adapters.preparation_runner import (
+    MAX_DISK_FILE, MAX_FILE, MAX_TOTAL, member_capture_limit_message,
+)
 
 
 def preparation_limits():
@@ -24,12 +26,8 @@ def archive_limit_issue(spec, snapshot):
             return {'code': 'member_disk_limit' if disk else 'member_capture_limit',
                     'member': name, 'bytes': sizes[name],
                     'limit_bytes': limit, 'evidence_ids': references[name],
-                    'message': f'Selected member {name!r} is at least {sizes[name]} bytes; '
-                               f'the fixed per-file limit for this action is {limit} bytes. '
-                               'Select a smaller evidenced member or report this capability blocker. '
-                               'Splitting requests or changing offsets cannot capture this oversized file. '
-                               + ('' if disk else 'For a file needed on disk, archive_extract_disk can stream '
-                                  'one evidenced member up to 64 MiB; read its output in pages.')}
+                    'message': member_capture_limit_message(
+                        name, sizes[name], limit, disk=disk, at_least=True)}
     total = sum(sizes[name] for name in selected)
     if not disk and total > MAX_TOTAL:
         return {'code': 'total_capture_limit', 'members': selected, 'known_total_bytes': total,

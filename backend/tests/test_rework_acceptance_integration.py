@@ -204,7 +204,9 @@ class StaticReworkAcceptanceIntegrationTest(unittest.TestCase):
 
                 agents = (agents_root / expert / 'AGENTS.md').read_text(encoding='utf-8')
                 self.assertIn('## 返工与受限补交纪律', agents)
-                self.assertIn('不得以 `{}`、空对象、进度说明、staged 文件数量或阶段报告替代', agents)
+                self.assertIn('Delivery JSON', agents)
+                self.assertIn('`{}`', agents)
+                self.assertIn('achieved', agents)
 
         self.assertTrue(True)
 

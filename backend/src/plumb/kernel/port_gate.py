@@ -66,6 +66,31 @@ _AUTH_AUDITOR_ALLOW_EMPTY_CSVS = frozenset({
     'bypass_plan_index.csv',
     'public_sources.csv',
 })
+_SAFE_FINDING_SEGMENT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$')
+_CANONICAL_RCE_AUTH_MODES = frozenset({'unauth_rce', 'auth_rce'})
+_RCE_AUTH_MODE_ALIASES = frozenset({
+    'unauth_rce',
+    'auth_rce',
+    'unauthenticated_rce',
+    'authenticated_rce',
+    'unauth',
+    'auth',
+    'rce',
+    'remote_code_execution',
+})
+_VALID_CHAIN_RCE_EFFECTS = frozenset({
+    'remote_code_execution',
+    'unauth_rce',
+    'auth_rce',
+    'rce',
+})
+_CHAIN_STATUS_COMPLETE_ALIASES = frozenset({'complete', 'verified', 'done', 'confirmed', 'completed'})
+
+
+def _normalize_auth_mode_token(value) -> str:
+    if not isinstance(value, str):
+        return ''
+    return re.sub(r'[\s-]+', '_', value.strip().lower())
 _EXT_TO_STACKS: dict[str, tuple[str, ...]] = {
     '.jar': ('java', 'jar'),
     '.war': ('java', 'jar', 'war'),
@@ -228,6 +253,9 @@ def validate_expert_outputs(
     evidence,
     task_id: str,
     kb_root: Path | str | None = None,
+    *,
+    store=None,
+    work=None,
 ) -> list[str]:
     """Run deterministic L0 Typed Port validation on an expert's submitted artifacts.
 
@@ -246,7 +274,17 @@ def validate_expert_outputs(
         if not isinstance(item, dict):
             errors.append('artifact entry must be a dict')
             continue
-        rel_path = str(item.get('relative_path', '') or '').strip().lstrip('/')
+        raw_rel = item.get('relative_path', '')
+        if not isinstance(raw_rel, str):
+            errors.append(f'invalid artifact relative_path: {raw_rel!r}')
+            continue
+        if raw_rel != raw_rel.strip() or raw_rel.startswith('/'):
+            errors.append(
+                f'invalid artifact relative_path {raw_rel!r}: must be a relative path '
+                f'without leading slash or surrounding whitespace'
+            )
+            continue
+        rel_path = raw_rel
         if not rel_path or '..' in PurePosixPath(rel_path).parts:
             errors.append(f'invalid artifact relative_path: {rel_path!r}')
             continue
@@ -262,7 +300,14 @@ def validate_expert_outputs(
         return errors
 
     for slot in contract.outputs:
-        slot_errors = _validate_slot_rules(slot, raw_by_path)
+        slot_errors = _validate_slot_rules(
+            slot,
+            raw_by_path,
+            store=store,
+            evidence=evidence,
+            task_id=task_id,
+            work=work,
+        )
         errors.extend(slot_errors)
         if slot.checker_script and not slot_errors:
             errors.extend(
@@ -274,6 +319,93 @@ def validate_expert_outputs(
                 )
             )
 
+    if not errors and store is not None and work is not None:
+        errors.extend(
+            _validate_cross_delivery_uniqueness(
+                store=store, evidence=evidence, task_id=task_id,
+                work=work, expert_id=expert_id, raw_by_path=raw_by_path,
+            )
+        )
+
+    return errors
+
+
+def _validate_cross_delivery_uniqueness(
+    *, store, evidence, task_id: str, work, expert_id: str, raw_by_path: dict[str, bytes],
+) -> list[str]:
+    """Fail-closed L0 guard blocking duplicate active chain_id / poc_id across unrelated deliveries."""
+    spec = {
+        'chain_analyst': (PortType.ATTACK_CHAIN_SET.value, 'chain_index.csv', 'chain_id'),
+        'poc_author': (PortType.VERIFIED_EXPLOIT_SET.value, 'poc_index.csv', 'poc_id'),
+    }.get(expert_id)
+    if spec is None or evidence is None or not hasattr(store, '_repo'):
+        return []
+    port_type_val, index_path, id_col = spec
+    raw_csv = raw_by_path.get(index_path)
+    if not raw_csv:
+        return []
+    try:
+        submitted_ids = {
+            str(row.get(id_col) or '').strip()
+            for row in csv.DictReader(io.StringIO(raw_csv.decode('utf-8-sig'), newline=''))
+            if str(row.get(id_col) or '').strip()
+        }
+    except Exception:
+        return []
+    if not submitted_ids:
+        return []
+
+    orders = [stored.record for stored in store.list_work_orders(task_id)] if hasattr(store, 'list_work_orders') else []
+    orders_by_id = {o.work_order_id: o for o in orders}
+    # Only completed replacements retire an old peer; failed/blocked/cancelled replacements never
+    # waive duplicate detection. Also walk this work order's own replacement_of ancestor chain.
+    replaced_wos = {
+        o.replacement_of for o in orders
+        if getattr(o, 'replacement_of', '') and getattr(o, 'status', '') == 'completed'
+    }
+    own_wo = getattr(work, 'work_order_id', '')
+    cur_rep = getattr(work, 'replacement_of', '')
+    seen_rep: set[str] = set()
+    while cur_rep and cur_rep not in seen_rep:
+        seen_rep.add(cur_rep)
+        replaced_wos.add(cur_rep)
+        parent = orders_by_id.get(cur_rep)
+        cur_rep = getattr(parent, 'replacement_of', '') if parent is not None else ''
+
+    errors: list[str] = []
+    for rec_id, body, _rev in store._repo.list_collection('port_packets', task_id=task_id):
+        if (body.get('port_type') != port_type_val
+                or body.get('producer_expert_id') != expert_id
+                or body.get('status') != 'accepted'):
+            continue
+        peer_wo = str(body.get('work_order_id') or '')
+        if not peer_wo or peer_wo == own_wo or peer_wo in replaced_wos:
+            continue
+        peer_art = next(
+            (art for art in (body.get('artifacts') or ())
+             if isinstance(art, dict) and art.get('relative_path') == index_path and art.get('artifact_ref')),
+            None,
+        )
+        if peer_art is None or not evidence.exists(task_id, str(peer_art['artifact_ref'])):
+            continue
+        try:
+            peer_raw = evidence.read_bytes(task_id, str(peer_art['artifact_ref']))
+            peer_ids = {
+                str(row.get(id_col) or '').strip()
+                for row in csv.DictReader(io.StringIO(peer_raw.decode('utf-8-sig'), newline=''))
+                if str(row.get(id_col) or '').strip()
+            }
+        except Exception:
+            continue
+        dups = sorted(submitted_ids & peer_ids)
+        if dups:
+            pkt_id = str(body.get('packet_id') or rec_id)
+            errors.append(
+                f'[duplicate_active_{id_col}] {id_col} {dups!r} already published by active accepted '
+                f'{expert_id} work order {peer_wo} ({pkt_id}); do not duplicate existing {id_col} '
+                f'without replacement_of or incremental delta scoping (emit only new {id_col}s, '
+                f'or replace {peer_wo}).'
+            )
     return errors
 
 
@@ -587,6 +719,9 @@ def _validate_lightweight_static_points(
 _VALID_TRIGGER_RESULTS = frozenset({
     'yes_on_target', 'no_on_target', 'unknown', 'inconclusive', 'not_reproduced', 'blocked',
 })
+_VALID_AUTH_SCOPES = frozenset({
+    'unauthenticated', 'authenticated_only', 'not_applicable',
+})
 _CONTRADICTORY_ACHIEVED_STATUSES = frozenset({
     'achieved', 'confirmed', 'passed', 'succeeded', 'complete_exploit',
 })
@@ -596,7 +731,8 @@ def _validate_trigger_verdicts_csv(slot_name: str, raw: bytes) -> list[str]:
     """Fail-closed L0 consistency check for review_attack_validator trigger_verdicts.csv.
 
     Preserves compatibility with minimal 5-column test CSVs while forbidding contradictory
-    self-declared ``status=achieved`` on non-triggered rows (e.g. ``no_on_target``).
+    self-declared ``status=achieved`` on non-triggered rows (e.g. ``no_on_target``) and
+    validating explicit ``auth_scope`` enum values when the column is present.
     """
     errors: list[str] = []
     try:
@@ -612,6 +748,7 @@ def _validate_trigger_verdicts_csv(slot_name: str, raw: bytes) -> list[str]:
 
     has_status = 'status' in fieldnames
     has_evidence_ref = 'evidence_ref' in fieldnames
+    has_auth_scope = 'auth_scope' in fieldnames
     for idx, row in enumerate(rows, 1):
         tr = str(row.get('trigger_result') or row.get('verdict') or '').strip().lower()
         if not tr or tr not in _VALID_TRIGGER_RESULTS:
@@ -633,11 +770,503 @@ def _validate_trigger_verdicts_csv(slot_name: str, raw: bytes) -> list[str]:
                     f'[{slot_name}] trigger_verdicts.csv row {idx}: trigger_result=yes_on_target '
                     f'requires a non-empty evidence_ref'
                 )
+        if has_auth_scope:
+            scope = str(row.get('auth_scope') or '').strip().lower()
+            if not scope or scope not in _VALID_AUTH_SCOPES:
+                errors.append(
+                    f'[{slot_name}] trigger_verdicts.csv row {idx}: invalid auth_scope {scope!r}; '
+                    f'expected one of {sorted(_VALID_AUTH_SCOPES)}'
+                )
     return errors
 
 
-def _validate_slot_rules(slot: OutputSlot, raw_by_path: dict[str, bytes]) -> list[str]:
+def _accepted_unauth_rce_poc_keys(store, evidence, task_id: str) -> set[tuple[str, str]]:
+    """Return active, non-stale, non-withdrawn stable 3-of-3 unauth_rce (poc_id, chain_id) pairs."""
+    if (
+        store is None
+        or evidence is None
+        or not task_id
+        or not hasattr(store, 'list_work_orders')
+    ):
+        return set()
+    from plumb.kernel.product_findings import (
+        _accepted_deliveries,
+        _chain_references_withdrawn_vuln,
+        _delivery_artifact,
+        _has_stale_upstream_packet,
+    )
+
+    keys: set[tuple[str, str]] = set()
+    try:
+        poc_entries = _accepted_deliveries(store, task_id, 'poc_author')
+        chain_entries = _accepted_deliveries(store, task_id, 'chain_analyst')
+    except Exception:
+        return set()
+
+    active_chain_ids: set[str] | None = None
+    if chain_entries:
+        active_chain_ids = set()
+        for c_entry in chain_entries:
+            if _has_stale_upstream_packet(store, task_id, {c_entry.work_order_id}):
+                continue
+            c_art = _delivery_artifact(c_entry.delivery, 'chain_index.csv')
+            if c_art is None:
+                continue
+            try:
+                c_rows = _parse_csv_dicts(evidence.read_bytes(task_id, c_art['artifact_ref']))
+            except Exception:
+                continue
+            for c_row in c_rows:
+                cid = c_row.get('chain_id') or ''
+                if (
+                    cid
+                    and c_row.get('auth_mode') == 'unauth_rce'
+                    and c_row.get('chain_status') == 'complete'
+                    and not _chain_references_withdrawn_vuln(store, task_id, c_row)
+                ):
+                    active_chain_ids.add(cid)
+
+    for entry in poc_entries:
+        if _has_stale_upstream_packet(store, task_id, {entry.work_order_id}):
+            continue
+        art = _delivery_artifact(entry.delivery, 'poc_index.csv')
+        if art is None:
+            continue
+        try:
+            raw = evidence.read_bytes(task_id, art['artifact_ref'])
+            rows = _parse_csv_dicts(raw)
+        except Exception:
+            continue
+        for row in rows:
+            if (
+                row.get('auth_mode') == 'unauth_rce'
+                and row.get('status') == 'stable_artifact'
+                and row.get('stability_result') == '3_of_3'
+            ):
+                pid = row.get('poc_id') or ''
+                cid = row.get('chain_id') or ''
+                if pid and cid:
+                    if active_chain_ids is not None and cid not in active_chain_ids:
+                        continue
+                    keys.add((pid, cid))
+    return keys
+
+
+def _validate_product_report_bundle(
+    slot_name: str,
+    raw_by_path: dict[str, bytes],
+    *,
+    store=None,
+    evidence=None,
+    task_id: str = '',
+    work=None,
+    report_json_has_parse_error: bool = False,
+) -> list[str]:
+    """Fail-closed L0 validator for PRODUCT_REPORT_BUNDLE canonical paths and bindings."""
     errors: list[str] = []
+    is_limited_report = getattr(work, 'research_stage', '') == 'host:limited_report'
+    required_unauth_pocs = (
+        set()
+        if is_limited_report
+        else _accepted_unauth_rce_poc_keys(store, evidence, task_id)
+    )
+
+    if 'report.json' not in raw_by_path:
+        if required_unauth_pocs:
+            missing_desc = ', '.join(f'({pid}, {cid})' for pid, cid in sorted(required_unauth_pocs))
+            errors.append(
+                f'[{slot_name}] missing required report.json to bind accepted stable unauth_rce PoCs: '
+                f'{missing_desc}'
+            )
+        return errors
+
+    if report_json_has_parse_error:
+        return errors
+
+    try:
+        rep_doc = json.loads(raw_by_path['report.json'].decode('utf-8'))
+    except Exception:
+        return errors
+
+    if not isinstance(rep_doc, dict):
+        return [f'[{slot_name}] report.json must be a JSON object']
+    if 'findings' not in rep_doc or not isinstance(rep_doc.get('findings'), list):
+        return [f"[{slot_name}] report.json must contain a 'findings' list (use [] when no PoCs exist)"]
+
+    seen_keys: set[tuple[str, str]] = set()
+    covered_unauth_keys: set[tuple[str, str]] = set()
+
+    for idx, finding in enumerate(rep_doc['findings']):
+        if not isinstance(finding, dict):
+            errors.append(f'[{slot_name}] report.json findings[{idx}] must be a JSON object')
+            continue
+
+        raw_auth = finding.get('auth_mode')
+        raw_cid = finding.get('chain_id')
+        raw_pid = finding.get('poc_id')
+        raw_rpath = finding.get('report_path')
+
+        has_poc_id = raw_pid not in (None, '')
+        auth_norm = _normalize_auth_mode_token(raw_auth)
+        is_rce_finding = (
+            raw_auth in _CANONICAL_RCE_AUTH_MODES
+            or has_poc_id
+            or auth_norm in _RCE_AUTH_MODE_ALIASES
+        )
+
+        if not is_rce_finding:
+            if raw_rpath not in (None, ''):
+                if not isinstance(raw_rpath, str) or raw_rpath != raw_rpath.strip() or raw_rpath.startswith('/'):
+                    errors.append(
+                        f'[{slot_name}] report.json findings[{idx}].report_path {raw_rpath!r} '
+                        f'must be a clean relative path without leading slash or whitespace'
+                    )
+                elif raw_rpath not in raw_by_path:
+                    errors.append(
+                        f'[{slot_name}] report.json findings[{idx}].report_path {raw_rpath!r} '
+                        f'was not staged in delivery artifacts'
+                    )
+            continue
+
+        row_valid = True
+        if not isinstance(raw_auth, str) or raw_auth not in _CANONICAL_RCE_AUTH_MODES:
+            errors.append(
+                f'[{slot_name}] report.json findings[{idx}].auth_mode {raw_auth!r} '
+                f"must equal exact 'unauth_rce' or 'auth_rce'"
+            )
+            row_valid = False
+        if not isinstance(raw_cid, str) or not _SAFE_FINDING_SEGMENT_RE.fullmatch(raw_cid):
+            errors.append(
+                f'[{slot_name}] report.json findings[{idx}].chain_id {raw_cid!r} '
+                f'must be a non-empty safe identifier (<=80 chars, no whitespace or slashes)'
+            )
+            row_valid = False
+        if not isinstance(raw_pid, str) or not _SAFE_FINDING_SEGMENT_RE.fullmatch(raw_pid):
+            errors.append(
+                f'[{slot_name}] report.json findings[{idx}].poc_id {raw_pid!r} '
+                f'must be a non-empty safe identifier (<=80 chars, no whitespace or slashes)'
+            )
+            row_valid = False
+        if not row_valid:
+            continue
+
+        pair = (raw_pid, raw_cid)
+        if pair in seen_keys:
+            errors.append(
+                f'[{slot_name}] report.json findings[{idx}] duplicates (poc_id={raw_pid!r}, chain_id={raw_cid!r})'
+            )
+            continue
+        seen_keys.add(pair)
+
+        expected_rpath = f'reports/{raw_auth}/{raw_cid}/{raw_pid}/analysis_report.md'
+        if not isinstance(raw_rpath, str) or raw_rpath != expected_rpath:
+            errors.append(
+                f'[{slot_name}] report.json findings[{idx}].report_path {raw_rpath!r} '
+                f'must equal canonical {expected_rpath!r}'
+            )
+        elif expected_rpath not in raw_by_path:
+            errors.append(
+                f'[{slot_name}] report.json findings[{idx}].report_path {expected_rpath!r} '
+                f'was not staged in delivery artifacts'
+            )
+        else:
+            try:
+                content_text = raw_by_path[expected_rpath].decode('utf-8')
+            except UnicodeDecodeError as exc:
+                errors.append(
+                    f'[{slot_name}] canonical report {expected_rpath!r} is not valid UTF-8: {exc}'
+                )
+            else:
+                if not content_text.strip():
+                    errors.append(
+                        f'[{slot_name}] canonical report {expected_rpath!r} must not be empty'
+                    )
+
+        if raw_auth == 'unauth_rce':
+            covered_unauth_keys.add(pair)
+
+    if required_unauth_pocs:
+        missing_unauth = sorted(required_unauth_pocs - covered_unauth_keys)
+        if missing_unauth:
+            expected_list = [
+                f'({pid}, {cid}) -> reports/unauth_rce/{cid}/{pid}/analysis_report.md'
+                for pid, cid in missing_unauth
+            ]
+            errors.append(
+                f'[{slot_name}] report.json findings is missing accepted stable unauth_rce PoC mapping(s): '
+                + '; '.join(expected_list)
+            )
+
+    return errors
+
+
+def _validate_poc_replay_evidence_l0(
+    slot_name: str,
+    ev_path: str,
+    raw_bytes: bytes,
+    *,
+    poc_id: str,
+    chain_id: str,
+    actual_sha: str,
+    evidence=None,
+    task_id: str = '',
+) -> list[str]:
+    """Mirror product_findings._validate_replay_evidence structural checks at L0."""
+    try:
+        doc = json.loads(raw_bytes.decode('utf-8'))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        return [f'[{slot_name}] {ev_path!r} is not valid UTF-8 JSON: {exc}']
+    if not isinstance(doc, dict):
+        return [f'[{slot_name}] {ev_path!r} must be a JSON object']
+
+    errs: list[str] = []
+    if doc.get('poc_id') != poc_id or doc.get('chain_id') != chain_id:
+        errs.append(
+            f'[{slot_name}] {ev_path!r} identities (poc_id={doc.get("poc_id")!r}, '
+            f'chain_id={doc.get("chain_id")!r}) do not match poc_index.csv ({poc_id!r}, {chain_id!r})'
+        )
+    if doc.get('auth_mode') != 'unauth_rce':
+        errs.append(f"[{slot_name}] {ev_path!r} auth_mode must equal 'unauth_rce'")
+    if doc.get('stability_result') != '3_of_3':
+        errs.append(f"[{slot_name}] {ev_path!r} stability_result must equal '3_of_3'")
+    ev_sha = doc.get('poc_sha256')
+    if not isinstance(ev_sha, str) or ev_sha != ev_sha.strip() or ev_sha.lower() != actual_sha:
+        errs.append(
+            f'[{slot_name}] {ev_path!r} poc_sha256 {ev_sha!r} does not match staged poc.py sha256 {actual_sha!r}'
+        )
+    replays = doc.get('successful_replays')
+    if not isinstance(replays, list) or len(replays) != 3:
+        errs.append(f'[{slot_name}] {ev_path!r} must contain exactly 3 successful_replays entries')
+        return errs
+
+    run_ids: set[str] = set()
+    receipt_refs: set[str] = set()
+    fingerprints: set[str] = set()
+    for r_idx, replay in enumerate(replays):
+        if not isinstance(replay, dict):
+            errs.append(f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}] must be an object')
+            continue
+        run_id = replay.get('run_id', '')
+        raw_ref = str(replay.get('server_evidence_ref', '') or '').strip()
+        ref = raw_ref
+        if evidence is not None and task_id and ref and not evidence.exists(task_id, ref) and ref.startswith('ev:'):
+            stripped_ref = ref[3:].strip()
+            if stripped_ref and evidence.exists(task_id, stripped_ref):
+                ref = stripped_ref
+        fp = replay.get('environment_fingerprint', '')
+        if not run_id or run_id in run_ids:
+            errs.append(f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}].run_id is missing or duplicated')
+        if not ref or ref in receipt_refs:
+            errs.append(
+                f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}].server_evidence_ref is missing or duplicated'
+            )
+        elif evidence is not None and task_id and not evidence.exists(task_id, ref):
+            errs.append(
+                f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}].server_evidence_ref {raw_ref!r} '
+                f'does not exist in task evidence store'
+            )
+        if not fp:
+            errs.append(
+                f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}].environment_fingerprint is missing'
+            )
+        if replay.get('chain_id') != chain_id:
+            errs.append(
+                f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}].chain_id '
+                f'{replay.get("chain_id")!r} does not match {chain_id!r}'
+            )
+        r_sha = replay.get('poc_sha256')
+        if not isinstance(r_sha, str) or r_sha != r_sha.strip() or r_sha.lower() != actual_sha:
+            errs.append(
+                f'[{slot_name}] {ev_path!r} successful_replays[{r_idx}].poc_sha256 '
+                f'{r_sha!r} does not match staged poc.py sha256 {actual_sha!r}'
+            )
+        if run_id:
+            run_ids.add(run_id)
+        if ref:
+            receipt_refs.add(ref)
+        if fp:
+            fingerprints.add(str(fp))
+    if fingerprints and len(fingerprints) != 1:
+        errs.append(
+            f'[{slot_name}] {ev_path!r} successful_replays must share a single environment_fingerprint '
+            f'(got {sorted(fingerprints)!r})'
+        )
+    return errs
+
+
+def _validate_verified_exploit_set(
+    slot_name: str,
+    raw_by_path: dict[str, bytes],
+    *,
+    evidence=None,
+    task_id: str = '',
+) -> list[str]:
+    """Fail-closed L0 validator for VERIFIED_EXPLOIT_SET aligned with product_findings.py."""
+    errors: list[str] = []
+    seen_poc_ids: set[str] = set()
+    for idx, row in enumerate(_parse_csv_dicts(raw_by_path['poc_index.csv'])):
+        raw_pid = row.get('poc_id') or ''
+        if raw_pid:
+            if raw_pid in seen_poc_ids:
+                errors.append(f'[{slot_name}] poc_index.csv row[{idx}] duplicates poc_id {raw_pid!r}')
+            seen_poc_ids.add(raw_pid)
+
+        raw_amode = row.get('auth_mode') or ''
+        amode_norm = _normalize_auth_mode_token(raw_amode)
+        if amode_norm in _RCE_AUTH_MODE_ALIASES and raw_amode not in _CANONICAL_RCE_AUTH_MODES:
+            errors.append(
+                f'[{slot_name}] poc_index.csv row[{idx}].auth_mode {raw_amode!r} '
+                f"must equal exact 'unauth_rce' or 'auth_rce'"
+            )
+            continue
+
+        if raw_amode == 'unauth_rce' and row.get('status') == 'stable_artifact':
+            raw_cid = row.get('chain_id') or ''
+            raw_spath = row.get('script_path') or ''
+            raw_stab = row.get('stability_result') or ''
+            raw_sha = row.get('script_sha256') or ''
+
+            id_ok = True
+            if not _SAFE_FINDING_SEGMENT_RE.fullmatch(raw_pid):
+                errors.append(
+                    f'[{slot_name}] poc_index.csv row[{idx}] stable unauth_rce PoC requires valid poc_id '
+                    f'(got {raw_pid!r})'
+                )
+                id_ok = False
+            if not _SAFE_FINDING_SEGMENT_RE.fullmatch(raw_cid):
+                errors.append(
+                    f'[{slot_name}] poc_index.csv row[{idx}] stable unauth_rce PoC requires valid nonempty chain_id '
+                    f'(got {raw_cid!r})'
+                )
+                id_ok = False
+            if raw_stab != '3_of_3':
+                errors.append(
+                    f"[{slot_name}] poc_index.csv row[{idx}] stable unauth_rce PoC stability_result "
+                    f"{raw_stab!r} must equal '3_of_3'"
+                )
+            if not id_ok:
+                continue
+
+            expected_spath = f'poc/unauth_rce/{raw_cid}/poc.py'
+            actual_sha = ''
+            if raw_spath != expected_spath:
+                errors.append(
+                    f'[{slot_name}] poc_index.csv row[{idx}] script_path {raw_spath!r} '
+                    f'must equal canonical {expected_spath!r}'
+                )
+            elif expected_spath not in raw_by_path:
+                errors.append(
+                    f'[{slot_name}] poc_index.csv row[{idx}] script_path {expected_spath!r} '
+                    f'was not staged in delivery artifacts'
+                )
+            else:
+                if not raw_by_path[expected_spath]:
+                    errors.append(
+                        f'[{slot_name}] poc_index.csv row[{idx}] staged {expected_spath!r} must not be empty'
+                    )
+                else:
+                    actual_sha = hashlib.sha256(raw_by_path[expected_spath]).hexdigest()
+                    if not raw_sha or raw_sha != raw_sha.strip():
+                        errors.append(
+                            f'[{slot_name}] poc_index.csv row[{idx}] stable unauth_rce PoC requires '
+                            f'non-empty script_sha256 without surrounding whitespace (expected {actual_sha!r})'
+                        )
+                    elif raw_sha.lower() != actual_sha:
+                        errors.append(
+                            f'[{slot_name}] poc_index.csv row[{idx}] script_sha256 {raw_sha!r} '
+                            f'does not match staged {expected_spath!r} sha256 {actual_sha!r}'
+                        )
+
+            repro_path = f'poc/unauth_rce/{raw_cid}/repro.md'
+            ev_path = f'poc/unauth_rce/{raw_cid}/evidence.json'
+            for req_sub in (repro_path, ev_path):
+                if req_sub not in raw_by_path:
+                    errors.append(
+                        f'[{slot_name}] stable unauth_rce PoC {raw_cid!r} missing required staged file {req_sub!r}'
+                    )
+            if repro_path in raw_by_path:
+                try:
+                    if not raw_by_path[repro_path].decode('utf-8').strip():
+                        errors.append(f'[{slot_name}] {repro_path!r} must not be empty')
+                except UnicodeDecodeError as exc:
+                    errors.append(f'[{slot_name}] {repro_path!r} is not valid UTF-8: {exc}')
+            if ev_path in raw_by_path and actual_sha:
+                errors.extend(
+                    _validate_poc_replay_evidence_l0(
+                        slot_name,
+                        ev_path,
+                        raw_by_path[ev_path],
+                        poc_id=raw_pid,
+                        chain_id=raw_cid,
+                        actual_sha=actual_sha,
+                        evidence=evidence,
+                        task_id=task_id,
+                    )
+                )
+    return errors
+
+
+def _validate_attack_chain_set(slot_name: str, raw_by_path: dict[str, bytes]) -> list[str]:
+    """Fail-closed L0 validator for ATTACK_CHAIN_SET aligned with product_findings.py."""
+    errors: list[str] = []
+    seen_chain_ids: set[str] = set()
+    for idx, row in enumerate(_parse_csv_dicts(raw_by_path['chain_index.csv'])):
+        raw_cid = row.get('chain_id') or ''
+        raw_fid = row.get('family_id') or ''
+        raw_amode = row.get('auth_mode') or ''
+        raw_status = row.get('chain_status') or ''
+
+        if not _SAFE_FINDING_SEGMENT_RE.fullmatch(raw_cid):
+            errors.append(
+                f'[{slot_name}] chain_index.csv row[{idx}].chain_id {raw_cid!r} '
+                f'must be a non-empty safe identifier (<=80 chars, no whitespace or slashes)'
+            )
+        else:
+            if raw_cid in seen_chain_ids:
+                errors.append(f'[{slot_name}] chain_index.csv row[{idx}] duplicates chain_id {raw_cid!r}')
+            seen_chain_ids.add(raw_cid)
+
+        if not _SAFE_FINDING_SEGMENT_RE.fullmatch(raw_fid):
+            errors.append(
+                f'[{slot_name}] chain_index.csv row[{idx}].family_id {raw_fid!r} '
+                f'must be a non-empty safe identifier (<=80 chars, no whitespace or slashes)'
+            )
+
+        amode_norm = _normalize_auth_mode_token(raw_amode)
+        if amode_norm in _RCE_AUTH_MODE_ALIASES and raw_amode not in _CANONICAL_RCE_AUTH_MODES:
+            errors.append(
+                f'[{slot_name}] chain_index.csv row[{idx}].auth_mode {raw_amode!r} '
+                f"must equal exact 'unauth_rce' or 'auth_rce'"
+            )
+        if raw_amode == 'unauth_rce':
+            if raw_status.strip().lower() in _CHAIN_STATUS_COMPLETE_ALIASES and raw_status != 'complete':
+                errors.append(
+                    f"[{slot_name}] chain_index.csv row[{idx}].chain_status {raw_status!r} "
+                    f"must equal exact 'complete' for a completed unauth_rce chain"
+                )
+            if raw_status == 'complete':
+                raw_effect = row.get('final_effect') or ''
+                norm_effect = re.sub(r'[^a-z0-9]+', '_', raw_effect.lower()).strip('_')
+                if norm_effect not in _VALID_CHAIN_RCE_EFFECTS:
+                    errors.append(
+                        f'[{slot_name}] chain_index.csv row[{idx}].final_effect {raw_effect!r} '
+                        f'for complete unauth_rce chain must normalize to one of '
+                        f'{sorted(_VALID_CHAIN_RCE_EFFECTS)}'
+                    )
+    return errors
+
+
+def _validate_slot_rules(
+    slot: OutputSlot,
+    raw_by_path: dict[str, bytes],
+    *,
+    store=None,
+    evidence=None,
+    task_id: str = '',
+    work=None,
+) -> list[str]:
+    errors: list[str] = []
+    file_errors_by_path: dict[str, list[str]] = {}
     submitted_paths = sorted(raw_by_path)
 
     if slot.port_type == PortType.ROUTE_REGISTRY:
@@ -707,7 +1336,10 @@ def _validate_slot_rules(slot: OutputSlot, raw_by_path: dict[str, bytes]) -> lis
                 continue
 
         for rel_path in matched:
-            errors.extend(_validate_single_file(slot, rule, rel_path, raw_by_path[rel_path]))
+            single_errs = _validate_single_file(slot, rule, rel_path, raw_by_path[rel_path])
+            if single_errs:
+                file_errors_by_path.setdefault(rel_path, []).extend(single_errs)
+                errors.extend(single_errs)
 
     if slot.port_type == PortType.EXTRACTED_TREE and 'extraction_location.json' in raw_by_path and not errors:
         errors.extend(
@@ -717,60 +1349,34 @@ def _validate_slot_rules(slot: OutputSlot, raw_by_path: dict[str, bytes]) -> lis
     if slot.port_type == PortType.STATIC_CANDIDATE_BUNDLE and not slot.checker_script and not errors:
         errors.extend(_validate_lightweight_static_points(slot.name, raw_by_path))
 
-    if slot.port_type == PortType.PRODUCT_REPORT_BUNDLE and 'report.json' in raw_by_path and not errors:
-        try:
-            rep_doc = json.loads(raw_by_path['report.json'].decode('utf-8'))
-        except Exception:
-            rep_doc = None
-        if isinstance(rep_doc, dict) and isinstance(rep_doc.get('findings'), list):
-            for idx, finding in enumerate(rep_doc['findings']):
-                if not isinstance(finding, dict):
-                    continue
-                rpath = str(finding.get('report_path') or '').strip().lstrip('/')
-                if rpath and rpath not in raw_by_path:
-                    errors.append(
-                        f'[{slot.name}] report.json findings[{idx}].report_path {rpath!r} '
-                        f'was not staged in delivery artifacts'
-                    )
+    if slot.port_type == PortType.PRODUCT_REPORT_BUNDLE:
+        errors.extend(
+            _validate_product_report_bundle(
+                slot.name,
+                raw_by_path,
+                store=store,
+                evidence=evidence,
+                task_id=task_id,
+                work=work,
+                report_json_has_parse_error=bool(file_errors_by_path.get('report.json')),
+            )
+        )
 
     if slot.port_type == PortType.ATTACK_REPLAY_VERDICT_SET and 'trigger_verdicts.csv' in raw_by_path and not errors:
         errors.extend(_validate_trigger_verdicts_csv(slot.name, raw_by_path['trigger_verdicts.csv']))
 
+    if slot.port_type == PortType.ATTACK_CHAIN_SET and 'chain_index.csv' in raw_by_path and not errors:
+        errors.extend(_validate_attack_chain_set(slot.name, raw_by_path))
+
     if slot.port_type == PortType.VERIFIED_EXPLOIT_SET and 'poc_index.csv' in raw_by_path and not errors:
-        for idx, row in enumerate(_parse_csv_dicts(raw_by_path['poc_index.csv'])):
-            if row.get('auth_mode') == 'unauth_rce' and row.get('status') == 'stable_artifact':
-                cid = str(row.get('chain_id') or '').strip()
-                spath = str(row.get('script_path') or '').strip().lstrip('/')
-                if not cid:
-                    errors.append(
-                        f'[{slot.name}] poc_index.csv row[{idx}] stable unauth_rce PoC requires nonempty chain_id'
-                    )
-                    continue
-                expected_spath = f'poc/unauth_rce/{cid}/poc.py'
-                if spath != expected_spath:
-                    errors.append(
-                        f'[{slot.name}] poc_index.csv row[{idx}] script_path {spath!r} '
-                        f'must equal canonical {expected_spath!r}'
-                    )
-                elif expected_spath not in raw_by_path:
-                    errors.append(
-                        f'[{slot.name}] poc_index.csv row[{idx}] script_path {expected_spath!r} '
-                        f'was not staged in delivery artifacts'
-                    )
-                else:
-                    declared_sha = str(row.get('script_sha256') or '').strip().lower()
-                    if declared_sha:
-                        actual_sha = hashlib.sha256(raw_by_path[expected_spath]).hexdigest()
-                        if declared_sha != actual_sha:
-                            errors.append(
-                                f'[{slot.name}] poc_index.csv row[{idx}] script_sha256 {declared_sha!r} '
-                                f'does not match staged {expected_spath!r} sha256 {actual_sha!r}'
-                            )
-                for req_sub in (f'poc/unauth_rce/{cid}/repro.md', f'poc/unauth_rce/{cid}/evidence.json'):
-                    if req_sub not in raw_by_path:
-                        errors.append(
-                            f'[{slot.name}] stable unauth_rce PoC {cid!r} missing required staged file {req_sub!r}'
-                        )
+        errors.extend(
+            _validate_verified_exploit_set(
+                slot.name,
+                raw_by_path,
+                evidence=evidence,
+                task_id=task_id,
+            )
+        )
 
     return errors
 
@@ -1926,7 +2532,7 @@ def _extract_runtime_capabilities(slot: OutputSlot, raw_by_path: dict[str, bytes
 
 def _parse_csv_dicts(raw: bytes) -> list[dict[str, str]]:
     try:
-        return list(csv.DictReader(io.StringIO(raw.decode('utf-8'), newline='')))
+        return list(csv.DictReader(io.StringIO(raw.decode('utf-8-sig'), newline='')))
     except Exception:
         return []
 

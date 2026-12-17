@@ -20,7 +20,7 @@ CHANNEL_REQUEST_TIMEOUT = 15
 RECEIPT_STALL_SECONDS = 30.0
 RECEIPT_DRAIN_AFTER_EXIT_SECONDS = 2.0
 RECEIPT_PROBE_INTERVAL_SECONDS = 30.0
-REMOTE_CANCELLATION_GRACE_SECONDS = 12.0
+REMOTE_CANCELLATION_GRACE_SECONDS = 25.0
 MAX_RUNNER_RECEIPT_BYTES = 64 * 1024
 SSH_POOL_IDLE_TTL_SECONDS = 300.0
 SSH_POOL_KEEPALIVE_SECONDS = 30
@@ -139,6 +139,19 @@ class SSHLab:
                                execution_timeout_s=execution_timeout_s)
         except Exception as error:
             result = _submission_failure(error, stage)
+            if envelope is not None and stage in ('exec_request', 'submit_request'):
+                try:
+                    recovered = self._read_final_receipt(envelope)
+                except Exception:
+                    recovered = None
+                if (isinstance(recovered, dict) and recovered.get('event') == 'finished'
+                        and recovered.get('cleanup_confirmed') is True):
+                    result = {
+                        **result,
+                        'cleanup_confirmed': True,
+                        'runner_receipt': recovered,
+                        'receipt_recovered_after_submission_error': True,
+                    }
         finally:
             close_error = _close_channel(channel)
         return {**_channel_result(result, close_error), 'runner_protocol': RUNNER_PROTOCOL if envelope else None,
@@ -439,8 +452,10 @@ def _read_run(channel, cancelled, on_output, receipt_probe=None, execution_timeo
     try:
         return _read_frames(channel, state, cancelled, on_output, receipt_probe, execution_timeout_s)
     except Exception as error:
-        # An interrupted SSH stream still has useful observations; retain them with unknown cleanup.
+        # An interrupted SSH stream still has useful observations; probe any durable final receipt
+        # before falling back to unknown cleanup (never marking output_complete or succeeded).
         state['transport_error'] = str(error)
+        _recover_final_receipt(state, receipt_probe, 'transport_error')
         return _result(state)
 
 
@@ -465,7 +480,8 @@ def _read_frames(channel, state, cancelled, on_output, receipt_probe=None, execu
             if deadline_exceeded:
                 state['execution_deadline_exceeded'] = True
         if cancel_at is not None and time.monotonic() - cancel_at > REMOTE_CANCELLATION_GRACE_SECONDS:
-            state['stderr'].append('Remote cancellation has no confirmed cleanup receipt.')
+            if not _recover_final_receipt(state, receipt_probe, 'cancel'):
+                state['stderr'].append('Remote cancellation has no confirmed cleanup receipt.')
             return _result(state)
         if activity:
             next_receipt_probe = now + RECEIPT_STALL_SECONDS
@@ -542,7 +558,8 @@ def _result(state):
     receipt = state['receipt'] or {}
     status = 'cancelled' if receipt.get('cancelled') else 'failed'
     if (not receipt.get('cancelled') and receipt.get('exit_code') == 0
-            and receipt.get('cleanup_confirmed') and not receipt.get('error')):
+            and receipt.get('cleanup_confirmed') and not receipt.get('error')
+            and not state.get('transport_error')):
         status = 'succeeded'
     deadline_exceeded = bool(state.get('execution_deadline_exceeded'))
     timed_out = bool(receipt.get('timed_out') or deadline_exceeded)
@@ -560,6 +577,8 @@ def _result(state):
                                and not state.get('transport_error'),
             'receipt_recovered_after_stall': state.get('receipt_recovery') == 'stall',
             'receipt_recovered_after_exit': state.get('receipt_recovery') == 'exit',
+            'receipt_recovered_after_cancel': state.get('receipt_recovery') == 'cancel',
+            'receipt_recovered_after_transport_error': state.get('receipt_recovery') == 'transport_error',
             **({'cleanup_paths_removed': receipt['cleanup_paths_removed']}
                if 'cleanup_paths_removed' in receipt else {}),
             **({'cleanup_paths_errors': receipt['cleanup_paths_errors']}
@@ -1011,9 +1030,6 @@ class _PooledSSHLab(SSHLab):
         try:
             return super().reconcile_receipt(path)
         except Exception:
-            if not self._reused_from_pool:
-                self._broken = True
-                raise
             self._reconnect_fresh()
             try:
                 return super().reconcile_receipt(path)
@@ -1025,9 +1041,6 @@ class _PooledSSHLab(SSHLab):
         try:
             return super()._sftp()
         except Exception:
-            if not self._reused_from_pool:
-                self._broken = True
-                raise
             self._reconnect_fresh()
             try:
                 return super()._sftp()

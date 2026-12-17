@@ -69,8 +69,8 @@ def active_tool_budget_hook():
     return remaining, _cutoff, total_budget, has_soft
 
 
-def subprocess_environment(request):
-    return executor_environment(request.secret_env_names)
+def subprocess_environment(request, *, codex_home=None):
+    return executor_environment(request.secret_env_names, codex_home=codex_home)
 
 
 def _role_allows_tool(request, name):

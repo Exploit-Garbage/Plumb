@@ -11,6 +11,7 @@ from plumb.executor.base import ExecutorError
 from plumb.executor.capability_contract import negotiate
 from plumb.executor.capability_config import SYSTEM_CONFIG_PATH, config_identity_matches, ignored_user_layer
 from plumb.executor.codex_environment import configuration_home
+from plumb.executor.output_schema import provider_output_schema_mode
 from plumb.executor.provider import provider_catalog_identity
 from plumb.executor.capability_diagnostics import receipt_diagnostics, saved_receipt_description
 from plumb.executor.capability_commands import executor_command
@@ -103,12 +104,33 @@ def config_paths(cwd=None, *, include_requirements=True, include_user=True, secr
                          include_requirements=include_requirements, include_user=include_user)
 
 
+def _default_user_home() -> Path | None:
+    try:
+        return Path.home().resolve()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _project_config_parents(directory: Path) -> list[Path]:
+    """Walk project ancestor directories up to the enclosing git root, excluding $HOME."""
+    user_home = _default_user_home()
+    parents: list[Path] = []
+    for parent in (directory, *directory.parents):
+        if user_home is not None and parent == user_home:
+            # $HOME/.codex/config.toml belongs to the default user-home layer, not a project layer.
+            break
+        parents.append(parent)
+        if (parent / '.git').exists():
+            break
+    return parents
+
+
 def _config_paths(cwd, codex_home, *, include_requirements=True, include_user=True):
     paths = [codex_home / 'config.toml', SYSTEM_CONFIG_PATH, Path('/etc/codex/managed_config.toml')]
     if include_requirements:
         paths.append(Path('/etc/codex/requirements.toml'))
     directory = Path(cwd).resolve() if cwd else Path.cwd()
-    paths.extend(parent / '.codex/config.toml' for parent in (directory, *directory.parents))
+    paths.extend(parent / '.codex/config.toml' for parent in _project_config_parents(directory))
     return [path for path in dict.fromkeys(paths) if path.is_file()
             and (include_user or not ignored_user_layer(path, codex_home))]
 
@@ -123,15 +145,34 @@ def config_identity(cwd=None, *, secret_env_names=()):
     return identity
 
 
+def _disabled_mcp_entry(config) -> str:
+    """Build a transport-matched disabled MCP override valid under Codex --strict-config.
+
+    Codex >= 0.166 validates each ``mcp_servers.<name>`` table both when merged with an
+    inherited layer (where mixing ``command`` and ``url`` fails with ``url is not supported
+    for stdio``) and when standalone (where ``{enabled=false}`` without a transport fails
+    with ``invalid transport``). Matching the entry's transport kind satisfies both cases
+    while ``enabled=false`` still prevents connection and tool exposure.
+    """
+    if isinstance(config, dict) and isinstance(config.get('url'), str) and config['url'].strip():
+        return '{url="https://disabled.invalid",enabled=false}'
+    return '{command="/bin/true",enabled=false}'
+
+
 def disabled_mcp_settings(cwd=None, *, ignore_user_config=False, secret_env_names=()):
     paths = config_paths(cwd, include_requirements=False, include_user=not ignore_user_config,
                          secret_env_names=secret_env_names)
-    names = {name for path in paths
-             for name in tomllib.loads(path.read_text()).get('mcp_servers', {})}
-    if not names:
+    servers = {}
+    for path in paths:
+        raw_servers = tomllib.loads(path.read_text()).get('mcp_servers', {})
+        if isinstance(raw_servers, dict):
+            for name, config in raw_servers.items():
+                servers[name] = config
+    if not servers:
         return ()
-    # Empty tables merge with inherited configuration; disable each named entry instead.
-    entries = ','.join(json.dumps(name) + '={enabled=false}' for name in sorted(names))
+    entries = ','.join(
+        f'{json.dumps(name)}={_disabled_mcp_entry(servers[name])}' for name in sorted(servers)
+    )
     return ('mcp_servers={' + entries + '}',)
 
 
@@ -265,6 +306,11 @@ def _validate_executable_contract(executable):
 
 
 def _validate_provider_contract(provider, model):
+    try:
+        provider_output_schema_mode(provider)
+    except ValueError as error:
+        raise capability_error(str(error), state='unsupported',
+                               failure_code='invalid_provider_config') from error
     if provider is None:
         return None
     try:
@@ -350,6 +396,7 @@ def require_capability(request, executable, model, provider, transport):
         'model': model,
         'provider_id': provider.provider_id if provider else 'default',
         'provider_catalog': catalog_id,
+        'output_schema_mode': provider_output_schema_mode(provider),
         'features': available_features,
         'parameters': available_parameters,
         'native_subagents': native_subagents,
@@ -385,10 +432,16 @@ def capability_identity(request, executable, model, provider, transport):
         raise capability_error(problem)
     if profile_for(request) == 'format_repair' and (request.thread_id or request.dynamic_tools or request.call_tool):
         raise capability_error('Format repair must start an isolated thread without research tools.')
+    try:
+        schema_mode = provider_output_schema_mode(provider)
+    except ValueError as error:
+        raise capability_error(str(error), state='unsupported',
+                               failure_code='invalid_provider_config') from error
     return {'binary': binary_identity(executable), 'profile': profile_for(request), 'model': model,
             'provider_id': provider.provider_id if provider else 'default', 'transport': transport,
             'provider_base_url': provider.base_url if provider else None,
             'provider_catalog': provider_catalog_identity(provider),
+            'output_schema_mode': schema_mode,
             'documentation_search': request.documentation_search, 'network_access': request.network_access,
             'lab_observation_mode': request.lab_observation_mode,
             'config_identity': config_identity(request.session_dir, secret_env_names=request.secret_env_names)}

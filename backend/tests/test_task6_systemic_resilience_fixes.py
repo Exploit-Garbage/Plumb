@@ -1054,8 +1054,8 @@ class Task6SystemicResilienceFixesTest(unittest.TestCase):
         self.assertIn('constrained_report', summary)
         c_rep = summary['constrained_report']
         rep_md = Path(c_rep['report_path']).read_text('utf-8')
-        self.assertIn('## 1. 执行摘要与核心发现总表', rep_md)
-        self.assertIn('## 6. 产品级系统性修复优先级建议', rep_md)
+        self.assertIn('## 1. 执行摘要', rep_md)
+        self.assertIn('## 6. 收口与发布事实', rep_md)
         c_contract = json.loads(Path(c_rep['continuation_contract_path']).read_text('utf-8'))
         self.assertEqual(c_contract['resume_command'], '/continue')
         self.assertIn(PortType.RUNTIME_ENV_STATE.value, c_contract['completed_ports'])

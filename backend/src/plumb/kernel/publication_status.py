@@ -10,6 +10,73 @@ PUBLICATION_EVENTS = (
 _AUTHORS = ('chain_analyst', 'poc_author', 'report_writer')
 _SOURCE_EXPERTS = (*_AUTHORS, 'review_attack_validator', 'review_falsifier')
 _PRODUCT_EVENTS = ('artifact_import', 'source_bound', 'product_research_registered', 'dag_task_registered')
+NON_DEFECT_UNPUBLISHED_REASONS = frozenset({
+    'not an unauthenticated RCE PoC',
+    'not a stable 3-of-3 PoC artifact',
+    'accepted chain is not unauthenticated',
+    'accepted chain is not complete',
+    'accepted chain references a withdrawn or refuted vulnerability',
+    'accepted upstream packet is stale due to withdrawn vulnerability',
+})
+_REPORT_LAYER_REASON_TOKENS = (
+    'final report',
+    'report mapping',
+    'report_path',
+    'report.json',
+    'final-report',
+)
+
+
+def is_blind_replay_pending_diagnostic(row) -> bool:
+    if not isinstance(row, dict):
+        return False
+    code = str(row.get('code') or '').strip().lower()
+    reason = str(row.get('reason') or '').strip()
+    return (
+        code in ('awaiting_review', 'pending_blind_replay')
+        or reason == 'awaiting_review_attack_validator_blind_replay'
+    )
+
+
+def is_blocking_packaging_diagnostic(row) -> bool:
+    """True when a diagnostic reflects a packaging/contract defect on an eligible unauth_rce PoC."""
+    if not isinstance(row, dict):
+        return False
+    if is_blind_replay_pending_diagnostic(row):
+        return False
+    code = str(row.get('code') or '').strip().lower()
+    if code == 'publication_sources_changed':
+        return False
+    reason = str(row.get('reason') or '').strip()
+    if not reason or reason in NON_DEFECT_UNPUBLISHED_REASONS:
+        return False
+    low = reason.lower()
+    if any(token in low for token in (
+        'no_on_target',
+        'withdrawn',
+        'refuted',
+        'retracted',
+        'not_reproduced',
+        'marked stale',
+        'false_positive',
+    )):
+        return False
+    return True
+
+
+def blocking_packaging_diagnostics(rows) -> list[dict]:
+    return [dict(row) for row in (rows or ()) if is_blocking_packaging_diagnostic(row)]
+
+
+def blind_replay_pending_diagnostics(rows) -> list[dict]:
+    return [dict(row) for row in (rows or ()) if is_blind_replay_pending_diagnostic(row)]
+
+
+def is_report_layer_packaging_diagnostic(row) -> bool:
+    if not is_blocking_packaging_diagnostic(row):
+        return False
+    low = str(row.get('reason') or '').lower()
+    return any(token in low for token in _REPORT_LAYER_REASON_TOKENS)
 
 
 def _source_deliveries(store, task_id):
@@ -34,10 +101,16 @@ def _source_deliveries(store, task_id):
 
 
 def publication_source_basis(store, task_id):
+    limited_wos = {
+        stored.record.work_order_id for stored in store.list_work_orders(task_id)
+        if getattr(stored.record, 'research_stage', '') == 'host:limited_report'
+    }
     packets = [
         {'packet_id': record_id, 'delivery_id': body['delivery_id'], 'status': body['status']}
         for record_id, body, _revision in store._repo.list_collection('port_packets', task_id=task_id)
-        if body['producer_expert_id'] in _SOURCE_EXPERTS and body['status'] != 'superseded'
+        if body['producer_expert_id'] in _SOURCE_EXPERTS
+        and body['status'] != 'superseded'
+        and body.get('work_order_id') not in limited_wos
     ]
     # Export annotations and heartbeat revisions are not new research evidence.
     verdicts = [
@@ -62,19 +135,25 @@ def latest_publication_result(events, basis):
     return next((event for event in reversed(events) if event.get('source_basis') == basis), None)
 
 
-def publication_status(store, task_id):
-    basis = publication_source_basis(store, task_id)
-    events = store.list_events(task_id, kinds=PUBLICATION_EVENTS)
-    event = latest_publication_result(events, basis)
-    if event is None:
-        return {'status': 'outdated' if events else 'not_evaluated',
+def publication_status(store, task_id, *, events=None, include_basis: bool = True):
+    pub_events = list(events) if events is not None else store.list_events(task_id, kinds=PUBLICATION_EVENTS)
+    if not pub_events and not include_basis:
+        return {'status': 'not_evaluated',
                 'reason': 'Current sources have not received a publication result.',
-                'source_basis': basis, 'diagnostics': []}
+                'diagnostics': []}
+    basis = publication_source_basis(store, task_id)
+    event = latest_publication_result(pub_events, basis)
+    if event is None:
+        return {'status': 'outdated' if pub_events else 'not_evaluated',
+                'reason': 'Current sources have not received a publication result.',
+                **({'source_basis': basis} if include_basis else {}),
+                'diagnostics': []}
     status = event.get('publication_status') or {
         'zero_day_exported': 'published', 'zero_day_retracted': 'blocked',
         'zero_day_export_failed': 'failed', 'zero_day_export_blocked': 'blocked',
     }[event['kind']]
-    return {'status': status, 'reason': event.get('reason', ''), 'source_basis': basis,
+    return {'status': status, 'reason': event.get('reason', ''),
+            **({'source_basis': basis} if include_basis else {}),
             'diagnostics': event.get('diagnostics', []),
             'finding_count': event.get('finding_count'),
             'exported_count': event.get('publication_exported_count', event.get('exported_count'))}

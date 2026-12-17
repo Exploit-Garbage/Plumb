@@ -120,8 +120,11 @@ def finish_call(host, request, name, args, call_id, key, generation, result, inv
         host._complete_output(request, call_id, name.removeprefix('plumb_lab_'), settled)
     host._raise_node_dependency(settled)
     if settled.get('cleanup_confirmed') is False:
-        raise ExecutorError('Laboratory execution cleanup is unconfirmed; task remains blocked.',
-                            cleanup_confirmed=False)
+        raise ExecutorError(
+            'Laboratory execution cleanup is unconfirmed; task remains blocked.',
+            cleanup_confirmed=False,
+            diagnostics={'error_kind': 'lab_cleanup_unconfirmed', 'tool': name, 'call_id': call_id},
+        )
     return settled
 
 
@@ -146,7 +149,7 @@ def _persist_completion(host, request, key, row, event, invoked, effect, owner,
 
         record_tool_observation(store, row)
         _observe_environment(host, request, store, row, invoked, effect)
-        if row['result'].get('cleanup_confirmed') is True:
+        if row['result'].get('cleanup_confirmed') is True or row['result'].get('remote_call_started') is False:
             from plumb.service.environment_changes import release_completed_call_hold
 
             release_completed_call_hold(store, host.ids, request.task_id, row['call_id'])

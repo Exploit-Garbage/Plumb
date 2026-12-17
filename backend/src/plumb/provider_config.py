@@ -21,9 +21,15 @@ import json
 import os
 from pathlib import Path
 
+from plumb.executor.output_schema import (
+    OUTPUT_SCHEMA_MODE_ENV,
+    normalize_output_schema_mode,
+)
+
 PROVIDER_CONFIG_FILENAME = 'providers.json'
 PROVIDER_ENV_CONTRACT = ('PLUMB_CODEX_PROVIDER', 'PLUMB_CODEX_BASE_URL',
-                         'PLUMB_CODEX_API_KEY_ENV', 'PLUMB_CODEX_MODEL')
+                         'PLUMB_CODEX_API_KEY_ENV', 'PLUMB_CODEX_MODEL',
+                         OUTPUT_SCHEMA_MODE_ENV)
 OFFICIAL = 'official'
 
 
@@ -71,6 +77,14 @@ def resolve_env_updates(config: dict) -> dict:
         'PLUMB_CODEX_API_KEY_ENV': fields['api_key_env'],
         'PLUMB_CODEX_MODEL': fields['model'],
     }
+    raw_mode = fields.get('output_schema_mode')
+    if raw_mode is not None and raw_mode != '':
+        try:
+            updates[OUTPUT_SCHEMA_MODE_ENV] = normalize_output_schema_mode(raw_mode)
+        except ValueError as error:
+            raise ProviderConfigError(f'[{selected}] {error}') from error
+    else:
+        updates[OUTPUT_SCHEMA_MODE_ENV] = None
     api_key = fields.get('api_key')
     updates[fields['api_key_env']] = api_key if api_key else None
     return updates

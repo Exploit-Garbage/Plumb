@@ -41,9 +41,15 @@ export interface TaskStatus {
   goal: string
   research_start?: ResearchStart | null
   planning?: PlanningStatus | null
+  historical_planning_faults?: HistoricalPlanningFault[]
   pause?: { reason?: string; source?: string } | null
   cleanup_pending?: { blocked?: boolean; reason?: string; dependency_only?: boolean } | null
   execution_failures?: ExecutionFailure[]
+  environment?: ResearchSummary['environment']
+  current_blockers?: ResearchBlocker[]
+  progress_axes?: ProgressAxes
+  settlement?: SettlementSummary
+  health?: TaskHealthSummary
   scope: string
   read_roots?: string[]
   source_experiment_authorized?: boolean
@@ -77,7 +83,57 @@ export interface LeaderInput {
 export interface PlanningStatus {
   state: 'blocked'
   reason: string
+  failure_kind?: string
   active_expert_count: number
+}
+
+export interface HistoricalPlanningFault {
+  session_id: string
+  failure_kind: string
+  reason: string
+  state: string
+  recorded_at: number | null
+  resolved_at: number | null
+  resolution: string | null
+}
+
+export interface ProgressAxes {
+  activity: {
+    lead_sessions: number
+    research_sessions: number
+    report_review_sessions: number
+    active_sessions: number
+    lab_operations: { total: number; succeeded: number; failed: number; cancelled: number; running: number }
+  }
+  work: {
+    completed_ports: string[]
+    spine_stage: string
+    research_work_counts: Record<string, number>
+    reporting_work_counts: Record<string, number>
+    executed_research_work_orders: number
+    waiting_unexecuted_work_orders: string[]
+    last_executed_work_order: { work_order_id: string; expert_id: string; status: string; attempts: number } | null
+  }
+  goal: {
+    verified: boolean
+    static_candidates: number
+    dynamic_confirmed: number
+    zero_days_exported: number
+    exhaustion_proven: boolean | null
+  }
+}
+
+export interface SettlementSummary {
+  original_goal: { status: string; verified: boolean; delivery_id: string | null; assessment_status?: string }
+  formal_report: { status: string; delivery_id: string | null; publication_status: string }
+  blocked_snapshot: { status: string; acceptance_effect: string; delivery_id: string | null; current: boolean }
+  cleanup: { status: string; cleanup_confirmed: boolean | null; scope: string; untracked_remote_applications: string }
+}
+
+export interface TaskHealthSummary {
+  state: 'healthy' | 'warning' | 'stalled' | 'blocked'
+  terminal_classification: string
+  warnings: { code: string; severity: 'info' | 'warn' | 'error'; message: string }[]
 }
 
 export interface SchedulingStatus {
@@ -171,6 +227,10 @@ export interface ReportResult {
   status: string
   stop_reason: string | null
   planning?: PlanningStatus | null
+  historical_planning_faults?: HistoricalPlanningFault[]
+  progress_axes?: ProgressAxes
+  settlement?: SettlementSummary
+  health?: TaskHealthSummary
   converged: boolean
   coverage: CoverageRow[]
   open_criteria: CoverageRow[]

@@ -225,7 +225,26 @@ def _environment_tools(grant):
     version = (grant.get('deployment_policy') or {}).get('version', 1)
     specs = environment_specs(_tool, version=version)
     if grant.get('node'):
-        specs += prerequisite_specs(_tool, version=version)
+        from plumb.contracts.prerequisite import preparation_tool_availability
+
+        prereq = list(prerequisite_specs(_tool, version=version))
+        prep_availability = preparation_tool_availability(grant.get('configured_preparation_tools'))
+        unavailable_prep = sorted(
+            action for action, info in prep_availability.items()
+            if info.get('status') != 'available'
+        )
+        suffix = (
+            ' archive_extract enforces a strict 1 MiB per-file limit; use archive_extract_disk '
+            '(up to 64 MiB) or read-only inspection under $PLUMB_SESSION_WORK via plumb_lab_run for larger members.'
+        )
+        if unavailable_prep:
+            suffix += (
+                f' Fixed controller preparation tools currently unavailable for this task '
+                f'(do NOT request; use RestoredSourceTree or plumb_lab_run fallback): {unavailable_prep}.'
+            )
+        if prereq and prereq[0].get('name') == 'plumb_prerequisite_request':
+            prereq[0] = {**prereq[0], 'description': prereq[0]['description'] + suffix}
+        specs += tuple(prereq)
     return specs
 
 

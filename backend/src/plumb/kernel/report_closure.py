@@ -29,7 +29,8 @@ def report_state(store, task_id):
                if packet.port_type == PortType.PRODUCT_REPORT_BUNDLE.value]
     for packet in reversed(packets):
         stored = store.load_work_order(packet.work_order_id)
-        if stored is None or stored.record.expert_id != 'report_writer':
+        if (stored is None or stored.record.expert_id != 'report_writer'
+                or stored.record.research_stage == 'host:limited_report'):
             continue
         work = stored.record
         delivery = _packet_delivery(store, work, packet)
@@ -48,7 +49,7 @@ def report_state(store, task_id):
 
 
 def report_current(store, work, delivery):
-    from plumb.kernel.limited_report import current, request_for_work, source_basis
+    from plumb.kernel.limited_report import basis_matches, current, request_for_work
 
     request = request_for_work(store, work)
     if request is not None:
@@ -57,8 +58,8 @@ def report_current(store, work, delivery):
     source = (session.record.repair_of_session_id or session.record.session_id) if session else delivery['session_id']
     binding = next((row for row in store.list_events(work.task_id, kinds=(BOUND,))
                     if row['session_id'] == source and row['work_order_id'] == work.work_order_id), None)
-    return bool(binding and binding['basis'] == source_basis(
-        store, work.task_id, version=binding['basis_version']))
+    return bool(binding and basis_matches(
+        store, work.task_id, binding['basis'], version=binding['basis_version']))
 
 
 def _packet_delivery(store, work, packet):

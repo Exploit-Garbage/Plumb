@@ -101,6 +101,9 @@ class TaskControls:
                 if store.load_task(task_id).record.status == statuses.RUNNING and not _operator_stopped(store, task_id):
                     now = self._kernel._clock.now()
                     _reconcile_quota_circuits(store, task_id, now, explicit_resume=True)
+                    from plumb.kernel.work_replacement import reconcile_settled_prober_micro_batches
+
+                    reconcile_settled_prober_micro_batches(store, self._ids, task_id)
                     _deduplicate_auto_verify_work_orders(store, task_id)
                     from plumb.kernel.material_input_state import reconcile_material_inputs
 
@@ -154,6 +157,9 @@ class TaskControls:
             _deduplicate_auto_verify_work_orders(store, task_id)
             store.save_task(Stored(task.record.with_status(statuses.RUNNING), task.revision))
             _requeue_paused(store, task_id)
+            from plumb.workflow.conductor.plan_correction import release_running_correction
+
+            release_running_correction(store, task_id, only_dead_session=True)
             store.append_event(self._ids.mint('evt'), {
                 'task_id': task_id, 'kind': 'recovery', 'resumed': True,
                 'recorded_at': now,

@@ -126,6 +126,9 @@ class PlanRoundResult:
     product_material_index_path: str = ''
     product_material_index_entry_count: int = 0
     action_errors: tuple[dict, ...] = ()
+    empty_model_output: bool = False
+    malformed_model_output: bool = False
+    input_review_turn: bool = False
 
     @property
     def rejected(self) -> tuple[gate.ProposalVerdict, ...]:
@@ -232,10 +235,10 @@ class ConductorLoop:
 
         feedback = ''
         max_exec_retries = 3
-        execution_retries = self._lead_retry_budget_load(task_id)
-        # Allow the initial reply plus the full persisted planning-correction, syntax-repair,
-        # and bounded Lead execution/timeout recovery budgets.
-        attempts = MAX_PLAN_CORRECTIONS + MAX_REPAIRS + max_exec_retries + 1
+        execution_retries = 0 if review_only else self._lead_retry_budget_load(task_id)
+        # Allow the initial reply plus the full persisted planning-correction, syntax-repair
+        # cycles, and bounded Lead execution/timeout/malformed-output recovery budgets.
+        attempts = MAX_PLAN_CORRECTIONS + (MAX_REPAIRS + 1) * (max_exec_retries + 1)
         for attempt in range(1, attempts + 1):
             state = latest_lead_format(self._store, task_id)
             repairing = state and state['state'] in ('pending', 'running')
@@ -248,7 +251,11 @@ class ConductorLoop:
                         goal_mode._block_or_report(store, self._ids, task_id,
                                                    self._kernel._evidence, state['reason'])
                 return PlanRoundResult('', reason=state['reason'], plan_rejected=not waiting, waiting=waiting)
-            allow_exec_retry = execution_retries < max_exec_retries and attempt < attempts
+            has_queued_inputs = any(
+                row['status'] == 'queued' for row in list_leader_inputs(self._store, task_id)
+            )
+            round_retry_cap = min(max_exec_retries, 1) if (review_only or has_queued_inputs) else max_exec_retries
+            allow_exec_retry = execution_retries < round_retry_cap and attempt < attempts
             outcome = self._plan_attempt(task_id, research_inputs, research_stage,
                                          feedback, not allow_exec_retry, review_only)
             if outcome.interrupted:
@@ -261,26 +268,96 @@ class ConductorLoop:
                 error_kind = self._lead_failure_error_kind(
                     task_id, outcome.lead_session_id, outcome.reason,
                 )
+                is_model_output_fault = bool(outcome.empty_model_output or outcome.malformed_model_output)
+                effective_max = (
+                    min(max_exec_retries, 1)
+                    if (review_only or (is_model_output_fault and outcome.input_review_turn))
+                    else max_exec_retries
+                )
                 if (
                     error_kind not in _NON_REARMABLE_LEAD_ERROR_KINDS
                     and not self._lead_failure_is_deterministic_startup(task_id, outcome.lead_session_id)
                     and not outcome.waiting
                     and not execution_block_reason(self._store, task_id)
-                    and allow_exec_retry
+                    and execution_retries < effective_max
+                    and attempt < attempts
                     and self._lead_cleanup_confirmed(task_id, outcome.lead_session_id)
                 ):
                     execution_retries += 1
-                    self._lead_retry_budget_save(task_id, execution_retries)
+                    if not review_only:
+                        self._lead_retry_budget_save(task_id, execution_retries)
                     self._rearm_lead_execution_retry(
-                        task_id, outcome.lead_session_id, outcome.reason, execution_retries, max_exec_retries,
+                        task_id, outcome.lead_session_id, outcome.reason, execution_retries, effective_max,
                     )
-                    feedback = (
-                        f'Host Lead execution recovery: previous planning attempt '
-                        f'{outcome.lead_session_id or "lead"} stopped without final plan/v1 JSON '
-                        f'({outcome.reason}; retry {execution_retries}/{max_exec_retries}). '
-                        f'Emit a concise valid plan/v1 JSON object directly.'
-                    )
+                    if outcome.empty_model_output:
+                        feedback = (
+                            f'Host Lead empty-output recovery: previous planning attempt '
+                            f'{outcome.lead_session_id or "lead"} exited normally with 0-byte/empty output '
+                            f'(retry {execution_retries}/{effective_max} on a fresh clean thread). '
+                            f'Emit a complete valid plan/v1 JSON object directly.'
+                        )
+                    elif outcome.malformed_model_output:
+                        feedback = (
+                            f'Host Lead malformed-output recovery: previous planning attempt '
+                            f'{outcome.lead_session_id or "lead"} produced unparseable or unpreservable JSON '
+                            f'(retry {execution_retries}/{effective_max} on a fresh clean thread). '
+                            f'Emit one complete valid plan/v1 JSON object directly without extra prose or duplicated fields.'
+                        )
+                    else:
+                        feedback = (
+                            f'Host Lead execution recovery: previous planning attempt '
+                            f'{outcome.lead_session_id or "lead"} stopped without final plan/v1 JSON '
+                            f'({outcome.reason}; retry {execution_retries}/{effective_max}). '
+                            f'Emit a concise valid plan/v1 JSON object directly.'
+                        )
                     continue
+                if is_model_output_fault and not outcome.waiting and not outcome.interrupted:
+                    with self._store.transaction() as store:
+                        if review_only or (outcome.malformed_model_output and outcome.input_review_turn):
+                            if not blocked_input_review(store, task_id) and outcome.lead_session_id:
+                                loaded_sess = store.load_session(outcome.lead_session_id)
+                                if loaded_sess is not None:
+                                    from plumb.contracts.executor import SessionResult, UsageRecord
+                                    from plumb.kernel.format_recovery import FORMATS
+                                    from plumb.workflow.conductor.lead_context import operator_notes
+                                    from plumb.workflow.conductor.lead_format import _exhaust_input_review
+                                    from plumb.workflow.conductor.leader_inputs import pending_leader_inputs
+
+                                    logical_id = (
+                                        loaded_sess.record.logical_delivery_id
+                                        or loaded_sess.record.session_id
+                                    )
+                                    if outcome.malformed_model_output and store._repo.load(FORMATS, logical_id):
+                                        exhausted_reason = _exhaust_input_review(
+                                            store, loaded_sess.record, outcome.reason,
+                                        )
+                                    else:
+                                        exhausted_reason = reject_input_assessment(
+                                            store, self._kernel._evidence, loaded_sess.record,
+                                            SessionResult(
+                                                task_id=task_id, output=None,
+                                                usage=UsageRecord(complete=False), final_text='',
+                                            ),
+                                            outcome.reason,
+                                            note_count=len(operator_notes(store, task_id)),
+                                            input_ids=tuple(
+                                                row['input_id'] for row in pending_leader_inputs(store, task_id)
+                                            ),
+                                            review_only=review_only,
+                                        )
+                                    outcome = replace(outcome, reason=exhausted_reason)
+                        if not review_only:
+                            remember_outcome(
+                                store, self._ids, task_id, outcome,
+                                self._kernel._clock.now(), review_only=review_only,
+                            )
+                            fmt_state = latest_lead_format(store, task_id)
+                            if (outcome.malformed_model_output
+                                    and fmt_state and fmt_state.get('state') == 'exhausted'
+                                    and not self._input_review_has_work(task_id, store=store)):
+                                goal_mode._block_or_report(
+                                    store, self._ids, task_id, self._kernel._evidence, outcome.reason,
+                                )
                 return outcome
             if outcome.plan_rejected and not outcome.execution_failed and correction_pending(self._store, task_id):
                 feedback = ''
@@ -312,9 +389,16 @@ class ConductorLoop:
         with self._kernel.session_guard(None, session) as descriptor:
             if self._store.load_session(lead_session_id).record.status != statuses.SESSION_RUNNING:
                 with self._store.transaction() as store:
-                    release_running_correction(store, task_id, lead_session_id)
+                    release_running_correction(
+                        store, task_id, session.repair_of_session_id or lead_session_id,
+                    )
                 return PlanRoundResult(lead_session_id, plan_rejected=True,
                                        reason='Session recovered.', interrupted=True)
+            from plumb.persistence.agent_runtime_gc import maybe_reset_rotated_lead_runtime
+
+            maybe_reset_rotated_lead_runtime(
+                self._store, getattr(self._kernel, '_evidence', None), task_id, session=session
+            )
             return self._complete_lead(report, task_id, lead_session_id, descriptor,
                                         research_inputs, research_stage, feedback, final_attempt, review_only)
 
@@ -531,26 +615,60 @@ class ConductorLoop:
             return False
         from plumb.persistence.session_runtime import SessionRuntime
 
-        loaded_fail = self._store._repo.load('runtime_failures', session_id)
-        if loaded_fail and loaded_fail[0].get('cleanup_confirmed') is False:
-            return False
-        receipt = SessionRuntime(self._kernel._evidence, task_id, session_id).cleanup_receipt()
-        return bool(receipt.get('cleanup_confirmed'))
+        session_ids = [session_id]
+        loaded_sess = self._store.load_session(session_id)
+        if loaded_sess is not None and loaded_sess.record.repair_of_session_id:
+            source_id = loaded_sess.record.repair_of_session_id
+            if source_id and source_id not in session_ids:
+                session_ids.append(source_id)
+        for sid in session_ids:
+            loaded_fail = self._store._repo.load('runtime_failures', sid)
+            if loaded_fail and loaded_fail[0].get('cleanup_confirmed') is False:
+                return False
+            receipt = SessionRuntime(self._kernel._evidence, task_id, sid).cleanup_receipt()
+            if not bool(receipt.get('cleanup_confirmed')):
+                return False
+        return True
 
     def _rearm_lead_execution_retry(
         self, task_id: str, session_id: str, reason: str, retry_no: int, max_retries: int,
     ) -> None:
+        from plumb.kernel.format_recovery import FORMATS
         from plumb.kernel.runtime_failures import _retire_poisoned_thread, rearm_retry
 
         now = self._kernel._clock.now()
         with self._store.transaction() as store:
             loaded_sess = store.load_session(session_id) if session_id else None
+            owner_session_id = session_id
             if loaded_sess is not None:
                 _retire_poisoned_thread(store, loaded_sess.record, reason='lead_execution_retry')
+                source_id = loaded_sess.record.repair_of_session_id
+                if source_id:
+                    owner_session_id = source_id
+                    loaded_source = store.load_session(source_id)
+                    if loaded_source is not None:
+                        _retire_poisoned_thread(store, loaded_source.record, reason='lead_execution_retry')
             state = retry_state(store, task_id)
             if state and not state.get('resolved') and state.get('retry_at') is None:
                 rearm_retry(store, task_id, None, now)
-            release_running_correction(store, task_id, session_id)
+            release_running_correction(store, task_id, owner_session_id)
+            repair = latest_lead_format(store, task_id)
+            current_logical_id = (
+                (loaded_sess.record.logical_delivery_id or '') if loaded_sess is not None else ''
+            ) or owner_session_id
+            current_round_ids = {cid for cid in (current_logical_id, owner_session_id, session_id) if cid}
+            if (repair
+                    and repair.get('state') in ('content_rejected', 'contract_rejected', 'exhausted')
+                    and repair.get('logical_delivery_id') in current_round_ids):
+                fmt_key = repair['logical_delivery_id']
+                loaded_fmt = store._repo.load(FORMATS, fmt_key)
+                if loaded_fmt is not None:
+                    fmt_body, fmt_rev = loaded_fmt
+                    store._repo.save(
+                        FORMATS, fmt_key,
+                        {**fmt_body, 'state': 'superseded', 'superseded_by': 'lead_execution_retry'},
+                        fmt_rev,
+                    )
             clear_problem(
                 store, self._ids, task_id, now,
                 reason='Retrying Lead execution on a fresh clean thread.',
@@ -571,7 +689,12 @@ class ConductorLoop:
 
         if session_id:
             with self._store.transaction() as store:
-                release_running_correction(store, task_id, session_id)
+                loaded_s = store.load_session(session_id)
+                owner_id = (
+                    (loaded_s.record.repair_of_session_id or session_id)
+                    if loaded_s is not None else session_id
+                )
+                release_running_correction(store, task_id, owner_id)
         if pause_reason := self._check_and_pause_on_quota_exhaustion(
             task_id, session_id=session_id, reason=reason,
         ):
@@ -624,21 +747,62 @@ class ConductorLoop:
         if (input_wait_reason(store, task_id)
                 or dialogue_snapshot is not None and dialogue_snapshot != input_snapshot(store, task_id)):
             return self._defer_for_dialogue(store, task_id, session_id)
+        session = store.load_session(session_id).record
+        is_empty_lead_turn = (
+            not session.repair_of_session_id
+            and result.stop_reason is None
+            and (
+                result.output == {}
+                or (result.output is None and not (result.final_text or '').strip())
+            )
+        )
+        if is_empty_lead_turn:
+            empty_reason = (
+                'empty_model_output: Lead turn completed normally with empty final output '
+                '(0 bytes / empty object); format-only repair cannot supply conclusions or plans.'
+            )
+            if review_only and allow_block:
+                empty_reason = reject_input_assessment(
+                    store, self._kernel._evidence, session, result, empty_reason,
+                    note_count=note_count, input_ids=input_ids, review_only=review_only,
+                )
+            return self._reject_plan(
+                store, task_id, session_id, empty_reason, result,
+                interrupted=False, format_error=False, execution_failed=True,
+                empty_model_output=True, review_only=review_only,
+                input_review_turn=bool(input_ids or review_only),
+                record_status=allow_block,
+            )
         if isinstance(result.output, dict) and result.output.get('findings'):
             from plumb.kernel.format_recovery import finish_format
 
+            if not review_only:
+                self._lead_retry_budget_save(task_id, 0, store=store)
             problem = self._lead_overstep(result.output)
-            finish_format(store, store.load_session(session_id).record, content_problem=problem)
+            finish_format(store, session, content_problem=problem)
             return self._reject_planning_content(store, task_id, session_id, problem, result,
                                                   note_count, input_ids, review_only)
-        session = store.load_session(session_id).record
         if failure := judge_lead_format(store, self._kernel._evidence, session, result,
-                                       note_count=note_count, input_ids=input_ids, review_only=review_only):
+                                       note_count=note_count, input_ids=input_ids, review_only=review_only,
+                                       allow_block=allow_block):
             if failure.get('replan'):
+                if not review_only:
+                    self._lead_retry_budget_save(task_id, 0, store=store)
                 return self._reject_correctable_plan(store, task_id, session_id, failure['reason'], result,
                     observed_results, note_count, input_ids, review_only, failure['diagnostics'])
+            if failure.get('malformed_model_output'):
+                return self._reject_plan(
+                    store, task_id, session_id, failure['reason'], result,
+                    interrupted=False, format_error=failure['format_error'],
+                    execution_failed=True, malformed_model_output=True,
+                    review_only=review_only,
+                    input_review_turn=bool(input_ids or review_only),
+                    record_status=allow_block,
+                )
             return self._reject_plan(store, task_id, session_id, failure['reason'], result,
                                      format_error=failure['format_error'])
+        if not review_only:
+            self._lead_retry_budget_save(task_id, 0, store=store)
         overstep = result.output_error or self._lead_overstep(result.output)
         if overstep:
             return self._reject_planning_content(store, task_id, session_id, overstep, result,
@@ -714,7 +878,10 @@ class ConductorLoop:
             from plumb.workflow.conductor.planning_status import blocked_problem as current_blocked_problem
 
             prior_prob = current_blocked_problem(store, task_id)
-            if prior_prob and prior_prob.get('failure_kind') in ('execution_failed', 'tool_protocol_failed'):
+            if prior_prob and prior_prob.get('failure_kind') in (
+                'execution_failed', 'tool_protocol_failed', 'empty_model_output',
+                'malformed_model_output',
+            ):
                 clear_problem(store, self._ids, task_id, self._kernel._clock.now(),
                               reason='Lead execution recovered and emitted a structured plan.')
         self._lead_retry_budget_save(task_id, 0, store=store)
@@ -812,11 +979,48 @@ class ConductorLoop:
             for index in error['proposal_indexes']:
                 if index < len(verdicts):
                     verdicts[index] = replace(verdicts[index], disposition=gate.REJECTED, reason=error['reason'])
-        resolving_work_ids = frozenset(
+        gap_id_to_consumers: dict[str, set[str]] = {}
+        if hasattr(store, '_repo'):
+            from plumb.kernel.runtime_prerequisites import pending_gap_requests
+
+            for wid, gap_req in pending_gap_requests(store, task_id).items():
+                if not isinstance(gap_req, dict):
+                    continue
+                for gap_item in (gap_req.get('gaps') or ()):
+                    if isinstance(gap_item, dict) and gap_item.get('gap_id'):
+                        gap_id_to_consumers.setdefault(str(gap_item['gap_id']), set()).add(wid)
+        resolving_ids: set[str] = {
             row['work_order_id']
-            for row in (*plan.input_resolutions, *plan.repair_resolutions)
+            for row in (*(getattr(plan, 'input_resolutions', None) or ()),
+                        *(getattr(plan, 'repair_resolutions', None) or ()))
             if isinstance(row, dict) and row.get('work_order_id')
-        )
+        }
+        for row in (getattr(plan, 'runtime_gap_resolutions', None) or ()):
+            if not isinstance(row, dict):
+                continue
+            for key in ('work_order_id', 'consumer_work_order_id'):
+                if row.get(key):
+                    resolving_ids.add(row[key])
+            if row.get('gap_id') and str(row['gap_id']) in gap_id_to_consumers:
+                resolving_ids.update(gap_id_to_consumers[str(row['gap_id'])])
+        for row in (getattr(plan, 'gap_assignments', None) or ()):
+            if not isinstance(row, dict):
+                continue
+            idx = row.get('work_order_index')
+            if not (
+                isinstance(idx, int)
+                and not isinstance(idx, bool)
+                and 0 <= idx < len(verdicts)
+                and verdicts[idx].disposition == gate.ACCEPTED
+                and not verdicts[idx].proposal.work_order_id
+            ):
+                continue
+            for key in ('work_order_id', 'consumer_work_order_id'):
+                if row.get(key):
+                    resolving_ids.add(row[key])
+            if row.get('gap_id') and str(row['gap_id']) in gap_id_to_consumers:
+                resolving_ids.update(gap_id_to_consumers[str(row['gap_id'])])
+        resolving_work_ids = frozenset(resolving_ids)
         verdicts = gate_reuse(
             store, task_id, verdicts,
             immutable_inputs=bool(research_inputs),
@@ -1155,6 +1359,49 @@ class ConductorLoop:
                     self._reroute_plan_needed.add(task_id)
                     return False
 
+            waiting_runtime_gaps = sorted(
+                row.record.work_order_id
+                for row in store.list_work_orders(task_id)
+                if row.record.status == statuses.WAITING
+                and row.record.waiting_for == 'runtime_prerequisite_gap'
+            )
+            if (
+                waiting_runtime_gaps
+                and executable_branches
+                and not audit.get('exhaustion_proven')
+                and plan is not None
+                and not getattr(plan, 'plan_rejected', False)
+                and not getattr(plan, 'stop_recommendation', False)
+            ):
+                gap_reroute_basis = {
+                    'kind': 'localized_runtime_gap_reroute',
+                    'waiting_runtime_gaps': waiting_runtime_gaps,
+                    'branches': list(executable_branches[:6]),
+                    'results': [list(row) for row in sorted(result_inputs(work_results(store, task_id)))],
+                }
+                prior_gap_reroute = [
+                    row for row in store.list_events(task_id, kinds=('goal_no_action',))
+                    if row.get('basis') == gap_reroute_basis
+                ]
+                if not prior_gap_reroute:
+                    store.append_event(self._ids.mint('evt'), {
+                        'kind': 'goal_no_action',
+                        'task_id': task_id,
+                        'basis': gap_reroute_basis,
+                        'convergence_audit': audit,
+                        'reason': (
+                            'Localized runtime_prerequisite_gap only blocks its affected sub-component '
+                            f'({", ".join(waiting_runtime_gaps)}); do NOT stall the entire task waiting on it '
+                            'while independently executable branches remain. Dispatch ready independent '
+                            'branches now: ' + ', '.join(executable_branches[:6])
+                        ),
+                        'simulation': True,
+                    })
+                    if not hasattr(self, '_reroute_plan_needed'):
+                        self._reroute_plan_needed = set()
+                    self._reroute_plan_needed.add(task_id)
+                    return False
+
             causes = [reason]
             if plan is not None and plan.reused and not plan.materialized:
                 reused_states = []
@@ -1176,9 +1423,37 @@ class ConductorLoop:
             ))
             explanation = '；'.join(cause for cause in causes if cause) or '未满足的条件尚无可执行的后续工单。'
             lead_narrative = str(getattr(plan, 'narrative', '') or '').strip() if plan is not None else ''
-            from plumb.kernel.limited_report import ensure_request
+            from plumb.kernel.limited_report import (
+                PURPOSE_BLOCKED_SNAPSHOT,
+                PURPOSE_CLOSURE_REPORT,
+                ensure_request,
+            )
+            from plumb.workflow.conductor.convergence import (
+                has_accepted_report_bundle,
+                product_report_required,
+            )
+            from plumb.workflow.conductor.planning_status import blocked_problem
 
-            if ensure_request(store, self._ids, self._kernel._evidence, task_id, explanation):
+            task_rec = store.load_task(task_id).record
+            clean_non_goal_closure = (
+                not task_rec.goal_criteria
+                and plan is not None
+                and bool(getattr(plan, 'stop_recommendation', False))
+                and not bool(getattr(plan, 'plan_rejected', False))
+                and not waits
+                and not blocked_problem(store, task_id)
+                and not any(
+                    row.record.status in (statuses.PENDING, statuses.RUNNING, statuses.WAITING, statuses.PAUSED)
+                    for row in store.list_work_orders(task_id)
+                )
+                and product_report_required(store, task_id)
+                and not has_accepted_report_bundle(store, task_id)
+            )
+            report_purpose = PURPOSE_CLOSURE_REPORT if clean_non_goal_closure else PURPOSE_BLOCKED_SNAPSHOT
+            if ensure_request(
+                store, self._ids, self._kernel._evidence, task_id, explanation,
+                purpose=report_purpose,
+            ):
                 return False
             goal_mode.block(
                 store, self._ids, task_id, '研究暂时无法推进：' + explanation,
@@ -1374,18 +1649,22 @@ class ConductorLoop:
         )
 
     def _reject_plan(self, store, task_id, lead_session_id, reason, result, *, interrupted=False,
-                     format_error=False, execution_failed=False, record_status=True) -> PlanRoundResult:
+                     format_error=False, execution_failed=False, record_status=True,
+                     empty_model_output=False, malformed_model_output=False,
+                     review_only=False, input_review_turn=False) -> PlanRoundResult:
         # A whole-plan reject (no output / Lead smuggled findings): the Lead overstepped as a session,
         # so its session is blocked and the reason is on the decisions trail (docs/02 §6).
+        loaded_session = store.load_session(lead_session_id)
+        session = loaded_session.record if loaded_session is not None else None
+        owner_session_id = (session.repair_of_session_id or lead_session_id) if session is not None else lead_session_id
         if interrupted or execution_failed or result.stop_reason or not format_error:
-            # Release any running correction owned by this Lead session before blocking it.
+            # Release any running correction owned by this Lead logical round before blocking it.
             # Correctable rejections already transitioned state to pending/exhausted so this is a no-op there.
-            release_running_correction(store, task_id, lead_session_id)
+            release_running_correction(store, task_id, owner_session_id)
         if interrupted or result.stop_reason:
             from plumb.kernel.format_recovery import rearm_format_after_cleanup
             from plumb.persistence.session_runtime import SessionRuntime
 
-            session = store.load_session(lead_session_id).record
             receipt = SessionRuntime(self._kernel._evidence, task_id, lead_session_id).cleanup_receipt()
             rearm_format_after_cleanup(store, session, cleanup_confirmed=receipt['cleanup_confirmed'],
                                        evidence=self._kernel._evidence)
@@ -1396,14 +1675,20 @@ class ConductorLoop:
              'output': result.output,
              **archived_raw_events(lead_session_id, result.raw_events),
              'stop_reason': result.stop_reason, 'format_error': format_error,
-             'execution_failed': execution_failed},
+             'execution_failed': execution_failed,
+             **({'empty_model_output': True} if empty_model_output else {}),
+             **({'malformed_model_output': True} if malformed_model_output else {})},
         )
         self._settle_lead_session(store, lead_session_id, statuses.SESSION_BLOCKED)
         outcome = PlanRoundResult(lead_session_id=lead_session_id, plan_rejected=True,
                                   reason=reason, interrupted=interrupted, format_error=format_error,
-                                  execution_failed=execution_failed)
+                                  execution_failed=execution_failed, review_only=review_only,
+                                  empty_model_output=empty_model_output,
+                                  malformed_model_output=malformed_model_output,
+                                  input_review_turn=input_review_turn)
         if record_status:
-            remember_outcome(store, self._ids, task_id, outcome, self._kernel._clock.now())
+            remember_outcome(store, self._ids, task_id, outcome, self._kernel._clock.now(),
+                             review_only=review_only)
         return outcome
 
     # ---- helpers -----------------------------------------------------------

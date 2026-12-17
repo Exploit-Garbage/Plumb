@@ -56,6 +56,37 @@ def ensure_preparation(store, ids, task_id):
                 and (isolated_planning(state) or state['material_ready']
                 and has_compatibility_plan(state) and not plan_review_reason(transaction, state))):
             return
+        if state.get('stage') == 'readiness' and state.get('status') == 'running':
+            owner_wo = str(state.get('active_verify_work_order_id') or '').strip()
+
+            def _owns_active_probe(sess_rec) -> bool:
+                if sess_rec.task_id != task_id or sess_rec.status != statuses.SESSION_RUNNING:
+                    return False
+                if owner_wo:
+                    return sess_rec.work_order_id == owner_wo
+                if sess_rec.role == 'lead' or not sess_rec.work_order_id:
+                    return False
+                loaded_wo = transaction.load_work_order(sess_rec.work_order_id)
+                return loaded_wo is not None and work_purpose(loaded_wo.record) == 'environment'
+
+            live_probe = any(
+                _owns_active_probe(s.record) for s in transaction.list_inflight_sessions()
+            )
+            if live_probe:
+                return
+            # Crash/orphan guard: status='running' with 0 live probe sessions must not wedge
+            # preparation; reconcile back to planned with needs_reverify=True (service_ready=False).
+            state = {
+                **state,
+                'status': 'planned',
+                'verification': None,
+                'needs_reverify': True,
+                'invalidated_reason': state.get('invalidated_reason') or 'readiness_probe_orphaned',
+                'active_verify_work_order_id': None,
+                'generation': state['generation'] + 1,
+            }
+            save(transaction, ids, state,
+                 text='检测到中断的就绪检查孤儿状态，已回退为待重新核验（service_ready=False）。')
         phase = _preparation_step(state)[0]
         relevant = [work for work in previous if _blocks_step(work, state, phase)]
         if any(row.status == statuses.RUNNING or row.status in
@@ -124,7 +155,9 @@ def _create_order(store, ids, task, state):
     if isolated_planning(state):
         summaries[phase] = ('部署专家直接在唯一授权云服务器完成制品处理、安装启动、'
                            'deployment_spec 登记与 plumb_lab_verify，未 ready 不进入下游研究。')
-    save(store, ids, {**state, 'stage': stages[phase], 'status': 'planned', 'verification': None},
+    save(store, ids, {**state, 'stage': stages[phase], 'status': 'planned',
+                      'generation': state['generation'] + 1, 'verification': None,
+                      'active_verify_work_order_id': None},
          phase='planned', text=summaries[phase],
          expert_id=expert, work_order_id=work_id)
 
@@ -209,8 +242,9 @@ def proposal_reason(store, state, proposal):
             and not isolated_planning(state)
             and compatibility_status(state) != 'compatible'):
         return 'Deployment waits for an evidence-backed compatible execution environment.'
-    if ((purpose == 'dynamic' or purpose == 'environment'
-         and proposal.profile_id == 'deployment_engineer' and not isolated_planning(state))
+    if ((purpose == 'dynamic' or (purpose == 'environment'
+         and proposal.profile_id == 'deployment_engineer'))
+            and not isolated_planning(state)
             and (reason := plan_review_reason(store, state))):
         return reason
     if purpose == 'environment' and state['status'] not in ('blocked', 'ready', 'static_only'):

@@ -7,6 +7,7 @@ from pathlib import Path
 from plumb.contracts.executor import FeatureSet
 from plumb.executor.capability_config import config_identity_matches
 from plumb.executor.capability_commands import executor_command
+from plumb.executor.output_schema import provider_output_schema_mode
 from plumb.executor.provider import provider_catalog_identity
 from plumb.executor.tool_profiles import (
     _validate_executable_contract, _validate_provider_contract, _validate_tool_declarations,
@@ -58,10 +59,16 @@ def receipt_path(request=None, *, workspace=None, network_access=False, lab_obse
 
 def runtime_identity(executable, model, provider, *, cwd=None, network_access=False, lab_observation_mode=False,
                      secret_env_names=()):
+    try:
+        schema_mode = provider_output_schema_mode(provider)
+    except ValueError as error:
+        raise capability_error(str(error), state='unsupported',
+                               failure_code='invalid_provider_config') from error
     return {'binary': binary_identity(executable), 'model': model,
             'provider_id': provider.provider_id if provider else 'default',
             'provider_base_url': provider.base_url if provider else None,
             'provider_catalog': provider_catalog_identity(provider),
+            'output_schema_mode': schema_mode,
             'config_identity': config_identity(cwd, secret_env_names=secret_env_names), 'transport': 'app-server',
             'profile': 'structured', 'runtime_contract_version': RUNTIME_CONTRACT_VERSION,
             'network_access': network_access, 'lab_observation_mode': lab_observation_mode}
@@ -100,6 +107,7 @@ def require_native_goal(request, executable, model, provider):
         'model': model,
         'provider_id': provider.provider_id if provider else 'default',
         'provider_catalog': catalog_id,
+        'output_schema_mode': provider_output_schema_mode(provider),
         'transport': 'app-server',
         'profile': 'structured',
         'runtime_contract_version': RUNTIME_CONTRACT_VERSION,

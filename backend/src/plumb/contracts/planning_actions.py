@@ -39,6 +39,7 @@ def action_schema(schema, *, choices=None):
     }
     _responsibility_schema(schema, choices)
     _replacement_schema(schema, choices)
+    _repair_resolution_schema(schema, choices)
     if _host_materials(choices):
         schema['properties'].pop('materials_index')
         schema['required'].remove('materials_index')
@@ -59,6 +60,41 @@ def _replacement_schema(schema, choices):
         replacement['properties']['replacement_of'] = _reference(choices['replacements'])
     else:
         alternatives.remove(replacement)
+
+
+def _repair_resolution_schema(schema, choices):
+    if choices is None or 'repair_candidates' not in choices:
+        return  # Historical Lead sessions retain their frozen contract.
+    rows = choices.get('repair_candidates') or ()
+    consumers = list(dict.fromkeys(
+        row['work_order_id'] for row in rows
+        if isinstance(row, dict) and row.get('work_order_id') and row.get('accepted_candidates')
+    ))
+    repair_wos = list(dict.fromkeys(
+        cand['repair_work_order_id'] for row in rows if isinstance(row, dict)
+        for cand in (row.get('accepted_candidates') or ())
+        if isinstance(cand, dict) and cand.get('repair_work_order_id')
+    ))
+    repair_dels = list(dict.fromkeys(
+        cand['repair_delivery_id'] for row in rows if isinstance(row, dict)
+        for cand in (row.get('accepted_candidates') or ())
+        if isinstance(cand, dict) and cand.get('repair_delivery_id')
+    ))
+    for field_name in ('repair_resolutions', 'runtime_gap_resolutions'):
+        prop = schema['properties'].get(field_name)
+        if not isinstance(prop, dict):
+            continue
+        if not consumers or not repair_wos or not repair_dels:
+            prop['maxItems'] = 0
+            continue
+        item_props = (prop.get('items') or {}).get('properties')
+        if isinstance(item_props, dict):
+            if 'work_order_id' in item_props:
+                item_props['work_order_id'] = _reference(consumers)
+            if 'repair_work_order_id' in item_props:
+                item_props['repair_work_order_id'] = _reference(repair_wos)
+            if 'repair_delivery_id' in item_props:
+                item_props['repair_delivery_id'] = _reference(repair_dels)
 
 
 def _reference(values):

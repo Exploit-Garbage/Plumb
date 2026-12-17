@@ -132,6 +132,9 @@ class ProductOperations:
                 task_id,
                 clean=bool(cleanup.get('cleanup_confirmed', True)),
             )
+            from plumb.persistence.agent_runtime_gc import prune_task_runtimes_on_settle
+
+            prune_task_runtimes_on_settle(self._store, self._evidence, task_id)
 
     def enqueue(self, task_id, *, action_id=None):
         task = self._require_task(task_id).record

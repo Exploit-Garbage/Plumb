@@ -2,6 +2,7 @@ import io
 import json
 from html import unescape
 from dataclasses import replace
+import importlib.util
 from pathlib import Path
 import posixpath
 import re
@@ -164,6 +165,7 @@ class StageDeliveriesTest(unittest.TestCase):
             read_stage_package(self.store, self.evidence, 'task-1', 'del-1')
         self.assertTrue(Path(row['archive_path']).exists())
 
+    @unittest.skipIf(importlib.util.find_spec('fastapi') is None, 'fastapi is not installed')
     def test_public_report_status_and_download_share_the_running_task_artifacts(self):
         from fastapi.testclient import TestClient
         from plumb.api.app import create_app

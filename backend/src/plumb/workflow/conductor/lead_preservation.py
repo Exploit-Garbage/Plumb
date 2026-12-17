@@ -31,13 +31,53 @@ def _same_with_empty_fields(original, candidate, version):
     defaults = _empty_fields(version)
     # Do not use plan_defaults here: expanding compact proposals would hide nested edits.
     before, after = {**defaults, **original}, {**defaults, **candidate}
+    before, after = _normalize_empty_material_defaults(before, after)
     return (json.dumps(before, sort_keys=True, allow_nan=False)
             == json.dumps(after, sort_keys=True, allow_nan=False))
 
 
+def _normalize_empty_material_defaults(before, after):
+    """Allow strict-wire repairs to spell out omitted empty replaces_dependency as ""."""
+    orig_orders = before.get('next_work_orders')
+    cand_orders = after.get('next_work_orders')
+    if (not isinstance(orig_orders, list) or not isinstance(cand_orders, list)
+            or len(orig_orders) != len(cand_orders)):
+        return before, after
+    updated_orders = []
+    changed = False
+    for orig_order, cand_order in zip(orig_orders, cand_orders):
+        if not isinstance(orig_order, dict) or not isinstance(cand_order, dict):
+            updated_orders.append(orig_order)
+            continue
+        orig_reqs = orig_order.get('material_requirements')
+        cand_reqs = cand_order.get('material_requirements')
+        if (not isinstance(orig_reqs, list) or not isinstance(cand_reqs, list)
+                or len(orig_reqs) != len(cand_reqs)):
+            updated_orders.append(orig_order)
+            continue
+        updated_reqs = []
+        order_changed = False
+        for orig_req, cand_req in zip(orig_reqs, cand_reqs):
+            if (isinstance(orig_req, dict) and isinstance(cand_req, dict)
+                    and 'replaces_dependency' not in orig_req
+                    and cand_req.get('replaces_dependency') == ''):
+                updated_reqs.append({**orig_req, 'replaces_dependency': ''})
+                order_changed = True
+            else:
+                updated_reqs.append(orig_req)
+        if order_changed:
+            updated_orders.append({**orig_order, 'material_requirements': updated_reqs})
+            changed = True
+        else:
+            updated_orders.append(orig_order)
+    if not changed:
+        return before, after
+    return {**before, 'next_work_orders': updated_orders}, after
+
+
 def _empty_fields(version):
     # Unknown future contracts must opt in explicitly; input assessments are never defaults.
-    if version not in (2, 3, 4, 5):
+    if version not in (2, 3, 4, 5, 6):
         return {}
     fields = {'input_resolutions': [], 'repair_resolutions': [], 'gap_assignments': []}
     if version >= 3:

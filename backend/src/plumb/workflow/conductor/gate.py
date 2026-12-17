@@ -170,6 +170,8 @@ def _has_failed_env_verification(store, task_id) -> bool:
     if isinstance(state, dict):
         if state.get('deployment_failure'):
             return True
+        if state.get('needs_reverify'):
+            return True
         if state.get('status') in ('blocked', 'failed', 'degraded'):
             return True
 
@@ -242,10 +244,35 @@ def _controller_config_env_doctor_problem(store, task_id, proposal) -> str:
     )
 
 
+def _has_new_operator_guidance_since(store, task_id, source_wo) -> bool:
+    """Return True when operator notes or user conversation messages arrived after latest plan
+    or remain pending, authorizing a fresh deployment or re-audit."""
+    from plumb.persistence.conversation_messages import pending_messages
+    from plumb.workflow.conductor.lead_context import has_unplanned_notes
+
+    if pending_messages(store, task_id) or has_unplanned_notes(store, task_id):
+        return True
+    if source_wo is None:
+        return False
+    src_seq = _id_seq(source_wo.work_order_id)
+    if src_seq <= 0:
+        return False
+    # If an operator note/decision arrived after the source work order was created/completed.
+    seen_source = False
+    for dec in store.list_decisions(task_id):
+        if dec.get('work_order_id') == source_wo.work_order_id:
+            seen_source = True
+            continue
+        if seen_source and dec.get('by') == 'operator' and dec.get('note'):
+            return True
+    return False
+
+
 def _redundant_deployment_problem(store, task_id, proposal) -> str:
     if proposal.profile_id != 'deployment_engineer' or proposal.work_order_id or proposal.replacement_of:
         return ''
     from plumb.contracts.io_registry import PortType
+    from plumb.kernel import statuses
     from plumb.kernel.port_bus import (
         CAP_HTTP_REACHABLE,
         _effective_runtime_capabilities,
@@ -258,29 +285,126 @@ def _redundant_deployment_problem(store, task_id, proposal) -> str:
     if not active_env:
         return ''
     caps = _effective_runtime_capabilities(active_all)
-    if CAP_HTTP_REACHABLE not in caps:
+    from plumb.contracts.environment import environment_for
+
+    env_state = environment_for(store, task_id)
+    if isinstance(env_state, dict):
+        if (
+            env_state.get('needs_reverify')
+            or env_state.get('deployment_failure')
+            or env_state.get('status') in ('blocked', 'failed')
+        ):
+            return ''
+        is_ready = env_state.get('status') == 'ready'
+    else:
+        is_ready = CAP_HTTP_REACHABLE in caps
+
+    completed_deploys = [
+        row.record for row in store.list_work_orders(task_id)
+        if row.record.expert_id == 'deployment_engineer'
+        and not row.record.exit_review_for
+        and row.record.status == statuses.COMPLETED
+    ]
+    completed_deploys.sort(key=lambda w: _id_seq(w.work_order_id))
+    latest_completed = completed_deploys[-1] if completed_deploys else None
+
+    if is_ready:
+        if (
+            pending_gap_requests(store, task_id)
+            or _has_failed_env_verification(store, task_id)
+            or (latest_completed is not None and _has_new_operator_guidance_since(store, task_id, latest_completed))
+        ):
+            return ''
+        return (
+            'Redundant deployment_engineer rejected: active non-stale RuntimeEnvState '
+            'already exists with verified readiness and no open runtime_prerequisite_gaps '
+            'or failed environment verification.'
+        )
+
+    # Even without http_reachable, prevent unbounded deployment_engineer retries when >=2 completed
+    # runs already produced no new runtime capabilities on an unchanged baseline.
+    if len(completed_deploys) < 2:
         return ''
-    if pending_gap_requests(store, task_id):
+    latest_deploy = completed_deploys[-1]
+    prev_deploy = completed_deploys[-2]
+    if pending_gap_requests(store, task_id) or _has_new_operator_guidance_since(store, task_id, latest_deploy):
         return ''
-    if _has_failed_env_verification(store, task_id):
+    # Allow a retry if new source/package material arrived after the latest deployment.
+    latest_seq = _id_seq(latest_deploy.work_order_id)
+    if any(
+        pkt.port_type in (
+            PortType.EXTRACTED_TREE.value,
+            PortType.RESTORED_SOURCE_TREE.value,
+            PortType.PRODUCT_PACKAGE_SET.value,
+        )
+        and _id_seq(pkt.work_order_id) > latest_seq
+        for pkt in active_all
+    ):
+        return ''
+    prev_caps = {
+        cap for pkt in active_env if pkt.work_order_id == prev_deploy.work_order_id
+        for cap in (pkt.capabilities or ())
+    }
+    latest_caps = {
+        cap for pkt in active_env if pkt.work_order_id == latest_deploy.work_order_id
+        for cap in (pkt.capabilities or ())
+    }
+    if latest_caps - prev_caps:
         return ''
     return (
-        'Redundant deployment_engineer rejected: active non-stale RuntimeEnvState(http_reachable) '
-        'already exists with no open runtime_prerequisite_gaps or failed environment verification.'
+        f'Repeated deployment_engineer rejected after {len(completed_deploys)} completed runs '
+        f'({prev_deploy.work_order_id}, {latest_deploy.work_order_id}) without acquiring '
+        'http_reachable or new runtime capabilities on an unchanged baseline; proceed with static '
+        'audit or closure unless new operator guidance or runtime_prerequisite_gap arrives.'
     )
 
 
+def _is_zero_candidate_static_packet(pkt) -> bool:
+    from plumb.contracts.io_registry import PortType
+
+    if pkt.port_type != PortType.STATIC_CANDIDATE_BUNDLE.value:
+        return False
+    meta = pkt.summary_meta or {}
+    return int(meta.get('candidate_count', 0) or 0) == 0 and not meta.get('point_ids')
+
+
 def _has_new_upstream_packet(store, task_id, source, proposal) -> bool:
-    from plumb.contracts.io_registry import EXPERT_IO_REGISTRY
+    from plumb.contracts.io_registry import EXPERT_IO_REGISTRY, PortType
     from plumb.kernel.port_bus import list_packets
 
     contract = EXPERT_IO_REGISTRY.get(proposal.profile_id)
     upstream_types = {slot.port_type.value for slot in contract.inputs} if contract else set()
-    active_upstream = [
-        pkt for pkt in list_packets(store, task_id)
-        if (not upstream_types or pkt.port_type in upstream_types)
-        and pkt.producer_expert_id != proposal.profile_id
-    ]
+    all_packets = list_packets(store, task_id, include_inactive=True)
+    all_active = [pkt for pkt in all_packets if pkt.status in ('accepted', 'provisional')]
+    is_static_auditor = proposal.profile_id == 'free_auditor' or proposal.profile_id.startswith('vuln_')
+    source_wo_seq = _id_seq(source.work_order_id)
+    max_own_pkt_seq = max(
+        (_id_seq(pkt.packet_id) for pkt in all_packets if pkt.work_order_id == source.work_order_id),
+        default=0,
+    )
+    prior_runtime_caps = {
+        cap
+        for pkt in all_active
+        if pkt.port_type == PortType.RUNTIME_ENV_STATE.value
+        and (source_wo_seq <= 0 or _id_seq(pkt.work_order_id) <= source_wo_seq)
+        and (max_own_pkt_seq <= 0 or _id_seq(pkt.packet_id) <= max_own_pkt_seq)
+        for cap in (pkt.capabilities or ())
+    }
+    active_upstream = []
+    for pkt in all_active:
+        if upstream_types and pkt.port_type not in upstream_types:
+            continue
+        if pkt.producer_expert_id == proposal.profile_id:
+            continue
+        if is_static_auditor:
+            # Peer 0-candidate StaticCandidateBundle and capability-unchanged RuntimeEnvState
+            # are not substantive new upstream evidence for repeating a static audit.
+            if _is_zero_candidate_static_packet(pkt):
+                continue
+            if (pkt.port_type == PortType.RUNTIME_ENV_STATE.value
+                    and set(pkt.capabilities or ()).issubset(prior_runtime_caps)):
+                continue
+        active_upstream.append(pkt)
     if not active_upstream:
         return False
 
@@ -295,7 +419,6 @@ def _has_new_upstream_packet(store, task_id, source, proposal) -> bool:
     if added_deps and any(pkt.work_order_id in added_deps for pkt in active_upstream):
         return True
 
-    source_wo_seq = _id_seq(source.work_order_id)
     if source_wo_seq > 0 and any(_id_seq(pkt.work_order_id) > source_wo_seq for pkt in active_upstream):
         return True
 
@@ -309,7 +432,49 @@ def _has_new_upstream_packet(store, task_id, source, proposal) -> bool:
     if max_sess_seq > 0 and any(_id_seq(pkt.session_id) > max_sess_seq for pkt in active_upstream):
         return True
 
+    # Catch out-of-order completion where an older work order (e.g. a resumed WAITING code_restorer)
+    # publishes a new upstream PortPacket after this auditor already published its own output packet.
+    if max_own_pkt_seq > 0 and any(_id_seq(pkt.packet_id) > max_own_pkt_seq for pkt in active_upstream):
+        return True
+
     return False
+
+
+def _review_dependency_port_problem(store, task_id, proposal) -> str:
+    if proposal.work_order_id or not proposal.depends_on:
+        return ''
+    from plumb.contracts.io_registry import EXPERT_IO_REGISTRY
+
+    contract = EXPERT_IO_REGISTRY.get(proposal.profile_id)
+    if contract is None or not (
+        contract.blind_input_isolation or proposal.profile_id.startswith('review_')
+    ):
+        return ''
+    consumer_ports = {slot.port_type for slot in contract.inputs}
+    if not consumer_ports:
+        return ''
+    mismatches: list[str] = []
+    for dep_id in proposal.depends_on:
+        dep_stored = store.load_work_order(dep_id)
+        if dep_stored is None or dep_stored.record.task_id != task_id:
+            continue
+        dep_work = dep_stored.record
+        dep_contract = EXPERT_IO_REGISTRY.get(dep_work.expert_id)
+        if dep_contract is None or not dep_contract.outputs:
+            continue
+        dep_ports = {slot.port_type for slot in dep_contract.outputs}
+        if not (dep_ports & consumer_ports):
+            mismatches.append(
+                f'{dep_id} ({dep_work.expert_id}: {[p.value for p in sorted(dep_ports, key=lambda p: p.value)]})'
+            )
+    if not mismatches:
+        return ''
+    expected = [p.value for p in sorted(consumer_ports, key=lambda p: p.value)]
+    return (
+        f'Incompatible blind-review dependency for {proposal.profile_id!r}: '
+        f'{", ".join(mismatches)} produces no port accepted by {proposal.profile_id!r} '
+        f'(accepted input ports: {expected!r}).'
+    )
 
 
 def _port_binding_problem(store, task_id, proposal) -> str:
@@ -395,6 +560,73 @@ def _duplicate_completed_audit_problem(store, task_id, proposal) -> str:
     )
 
 
+def _zero_candidate_repeat_audit_problem(store, task_id, proposal) -> str:
+    """Stop unbounded zero-candidate re-audits on an unchanged upstream baseline while preserving
+    legitimate exemptions: new substantive upstream packets, new operator guidance, host-generated
+    auto_delta_batch, or structured non-overlapping target_scope + independent_reason."""
+    eid = proposal.profile_id
+    if (
+        (eid != 'free_auditor' and not eid.startswith('vuln_'))
+        or proposal.work_order_id
+        or proposal.replacement_of
+    ):
+        return ''
+    reason_text = (proposal.independent_reason or '').strip()
+    if reason_text.startswith('auto_delta_batch:'):
+        return ''
+    from plumb.contracts.io_registry import PortType
+    from plumb.kernel import statuses
+    from plumb.kernel.port_bus import PACKET_ACCEPTED, list_packets
+
+    completed = [
+        row.record for row in store.list_work_orders(task_id)
+        if row.record.expert_id == eid
+        and not row.record.exit_review_for
+        and row.record.status == statuses.COMPLETED
+    ]
+    if len(completed) < 2:
+        return ''
+    completed.sort(key=lambda w: _id_seq(w.work_order_id))
+    packets_by_wo: dict[str, list] = {}
+    for pkt in list_packets(store, task_id, allow_provisional=False):
+        if pkt.status == PACKET_ACCEPTED and pkt.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value:
+            packets_by_wo.setdefault(pkt.work_order_id, []).append(pkt)
+
+    streak: list = []
+    for wo in reversed(completed):
+        wo_pkts = packets_by_wo.get(wo.work_order_id, ())
+        if not wo_pkts or not all(_is_zero_candidate_static_packet(pkt) for pkt in wo_pkts):
+            break
+        streak.append(wo)
+    if len(streak) < 2:
+        return ''
+    latest = streak[0]
+    if _has_new_upstream_packet(store, task_id, latest, proposal):
+        return ''
+    if _has_new_operator_guidance_since(store, task_id, latest):
+        return ''
+    # Structured non-overlapping target_scope exemption for multi-subsystem sharded audits;
+    # only applies when prior streak runs were themselves explicitly target-scoped.
+    proposed_targets = {str(t).strip() for t in (proposal.targets or ()) if str(t).strip()}
+    prior_targets = {
+        str(t).strip() for wo in streak for t in (wo.targets or ()) if str(t).strip()
+    }
+    all_streak_scoped = all(
+        any(str(t).strip() for t in (wo.targets or ()))
+        for wo in streak
+    )
+    if reason_text and proposed_targets and all_streak_scoped and proposed_targets.isdisjoint(prior_targets):
+        return ''
+    streak_ids = [wo.work_order_id for wo in reversed(streak)]
+    return (
+        f'Repeated zero-candidate {eid!r} dispatch rejected after {len(streak)} consecutive '
+        f'zero-candidate completions ({", ".join(streak_ids)}) on an unchanged upstream baseline. '
+        'Do not spin on free-text independent_reason alone: either enrich upstream source/routes '
+        '(e.g. code_restorer), specify non-overlapping structured targets, or move to truthful '
+        'zero-candidate report_writer closure.'
+    )
+
+
 def _excessive_replacement_problem(store, task_id, proposal) -> str:
     if not proposal.replacement_of:
         return ''
@@ -425,13 +657,106 @@ def _excessive_replacement_problem(store, task_id, proposal) -> str:
     )
 
 
+_SINGLETON_INFRA_EXPERTS = frozenset({'extractor', 'api_extractor'})
+
+
+def _active_singleton_spine_problem(store, task_id, proposal, *, admitted_profiles=()) -> str:
+    if (
+        proposal.profile_id not in _SINGLETON_INFRA_EXPERTS
+        or proposal.work_order_id
+        or proposal.replacement_of
+        or proposal.production_kind == 'preparation_plan'
+    ):
+        return ''
+    from plumb.kernel import statuses
+    from plumb.kernel.port_publication import has_port_bus
+    from plumb.kernel.work_replacement import replacements
+
+    if not has_port_bus(store, task_id):
+        return ''
+    if proposal.profile_id in admitted_profiles:
+        return (
+            f'Duplicate active singleton {proposal.profile_id!r} in the same plan rejected: '
+            'only one active whole-target extraction/interface pass is permitted per epoch.'
+        )
+    superseded = replacements(store, task_id)
+    for row in store.list_work_orders(task_id):
+        work = row.record
+        if (
+            work.exit_review_for
+            or work.work_order_id in superseded
+            or work.production_kind == 'preparation_plan'
+            or work.expert_id != proposal.profile_id
+        ):
+            continue
+        if work.status in (statuses.PENDING, statuses.RUNNING, statuses.WAITING, statuses.PAUSED):
+            return (
+                f'Active singleton {proposal.profile_id!r} work order {work.work_order_id} '
+                f'({work.status}/{work.waiting_for or "queued"}) already exists in this epoch; '
+                'wait for it, resolve its blocking condition, or use replacement_of if terminal/blocked.'
+            )
+    return ''
+
+
+def _host_gate_waiting_clone_problem(store, task_id, proposal) -> str:
+    if (
+        proposal.work_order_id
+        or proposal.replacement_of
+        or proposal.production_kind == 'preparation_plan'
+    ):
+        return ''
+    from plumb.kernel import statuses
+    from plumb.kernel.environment_dispatch import dispatch_block_reason
+    from plumb.kernel.records import WorkOrder
+    from plumb.kernel.work_replacement import replacements
+    from plumb.workflow.conductor.work_reuse import _distinct_prober_bindings, _effective_purpose
+
+    superseded = replacements(store, task_id)
+    proposal_targets = frozenset(proposal.targets)
+    eff_purpose = _effective_purpose(store, task_id, proposal)
+    prospective = WorkOrder(
+        'wo-clone-probe', task_id, proposal.goal or 'probe', proposal.acceptance,
+        proposal.profile_id, targets=proposal.targets, operation=proposal.operation,
+        research_stage=(f'lab:{eff_purpose}' if eff_purpose else ''),
+        material_requirements=proposal.material_requirements,
+        production_kind=proposal.production_kind,
+        port_bindings=dict(proposal.port_bindings),
+    )
+    for row in store.list_work_orders(task_id):
+        work = row.record
+        if (
+            work.exit_review_for
+            or work.work_order_id in superseded
+            or work.expert_id != proposal.profile_id
+            or work.status != statuses.WAITING
+            or work.waiting_for != 'dependency'
+            or work.attempts > 0
+            or frozenset(work.targets) != proposal_targets
+            or _distinct_prober_bindings(work.expert_id, work.port_bindings, proposal.port_bindings)
+        ):
+            continue
+        deps_done = all(
+            (dep := store.load_work_order(dep_id)) is not None and dep.record.status == statuses.COMPLETED
+            for dep_id in work.depends_on
+        )
+        if not deps_done:
+            continue
+        if (reason := dispatch_block_reason(store, work)) and dispatch_block_reason(store, prospective):
+            return (
+                f'Duplicate {proposal.profile_id!r} clone rejected: existing {work.work_order_id} '
+                f'is already WAITING at attempt=0 behind a task-wide host gate ({reason}). '
+                'Creating another work order will hit the same gate; resolve the gate condition first.'
+            )
+    return ''
+
+
 def gate_dependencies(store, task_id, verdicts, *, immutable_inputs=False):
     from plumb.kernel.work_dependencies import proposal_dependency_problem
     from plumb.kernel.work_replacement import replacement_problem
     from plumb.kernel.material_admission import proposal_material_problem
 
     has_repo = store is not None and hasattr(store, '_repo')
-    outcomes, replaced = [], set()
+    outcomes, replaced, admitted_singletons = [], set(), set()
     for verdict in verdicts:
         if verdict.disposition != ACCEPTED:
             outcomes.append(verdict)
@@ -461,17 +786,32 @@ def gate_dependencies(store, task_id, verdicts, *, immutable_inputs=False):
                 (_stack_mismatch_problem, 'profile_id'),
                 (_controller_config_env_doctor_problem, 'profile_id'),
                 (_redundant_deployment_problem, 'profile_id'),
+                (_host_gate_waiting_clone_problem, 'profile_id'),
+                (_review_dependency_port_problem, 'depends_on'),
                 (_port_binding_problem, 'port_bindings'),
                 (_zero_confirmed_chain_problem, 'profile_id'),
                 (_duplicate_completed_audit_problem, 'independent_reason'),
+                (_zero_candidate_repeat_audit_problem, 'profile_id'),
                 (_excessive_replacement_problem, 'replacement_of'),
             ):
                 if problem_text := check_fn(store, task_id, verdict.proposal):
                     domain_problems.append((problem_text, check_field))
+            if singleton_problem := _active_singleton_spine_problem(
+                store, task_id, verdict.proposal, admitted_profiles=admitted_singletons,
+            ):
+                domain_problems.append((singleton_problem, 'profile_id'))
             if domain_problems:
                 reason = '; '.join(item[0] for item in domain_problems)
                 field = domain_problems[0][1]
         outcomes.append(_reject(verdict.proposal, reason, field=field) if reason else verdict)
-        if not reason and verdict.proposal.replacement_of:
-            replaced.add(verdict.proposal.replacement_of)
+        if not reason:
+            if verdict.proposal.replacement_of:
+                replaced.add(verdict.proposal.replacement_of)
+            if (
+                verdict.proposal.profile_id in _SINGLETON_INFRA_EXPERTS
+                and not verdict.proposal.work_order_id
+                and not verdict.proposal.replacement_of
+                and verdict.proposal.production_kind != 'preparation_plan'
+            ):
+                admitted_singletons.add(verdict.proposal.profile_id)
     return outcomes

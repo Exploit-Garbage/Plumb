@@ -60,9 +60,22 @@ def continuation_state(store, task_id):
     if cleanup or task.status in ('pausing', 'cancelling'):
         return {**base, 'action': 'cleanup_required', 'command': None, 'condition_refs': cleanup,
                 'reason': '先由现有恢复入口核对执行归属与清理；确认后仍需明确请求继续。'}
+    peer_cleanup = _peer_cleanup_refs(store, task_id)
     if task.status in ('paused', 'blocked'):
         return {**base, 'action': 'request_continue', 'command': '/continue',
-                'reason': '补齐对应条件后可明确请求 /continue；宿主将重新核对授权、材料和清理门。'}
+                **({'peer_cleanup_dependency': peer_cleanup} if peer_cleanup else {}),
+                'reason': (
+                    '共享实验节点存在归属其他任务的未确认清理，需先核对所属任务的节点清理；确认清理后可明确请求 /continue。'
+                    if peer_cleanup else
+                    '补齐对应条件后可明确请求 /continue；宿主将重新核对授权、材料和清理门。'
+                )}
+
+
+def _peer_cleanup_refs(store, task_id):
+    from plumb.kernel.lab_blockers import cleanup_dependency_blockers
+
+    return [row for row in cleanup_dependency_blockers(store, task_id)
+            if row.get('task_id') != task_id]
 
 
 def _cleanup_refs(store, task_id):
@@ -79,7 +92,7 @@ def _cleanup_refs(store, task_id):
         ('lab_operation_ids', operations)) if value}
 
 
-def blocking_state(store, task_id):
+def blocking_state(store, task_id, *, publication=None):
     latest = store.latest_deliveries_for_task(task_id)
     works, reviews = current_work(store, task_id, latest)
     successors = replacements(store, task_id)
@@ -93,7 +106,7 @@ def blocking_state(store, task_id):
     blockers.extend(_work_reason(store, work, latest.get(identifier)) for identifier, work in current.items()
                     if _needs_work_reason(work, blockers))
     continuation = continuation_state(store, task_id)
-    blockers.extend(_control(store, task_id, continuation))
+    blockers.extend(_control(store, task_id, continuation, publication=publication))
     history = [{'work_order_id': row.record.work_order_id, 'status': row.record.status,
                 'reason': row.record.wait_reason, 'superseded_by': successors[row.record.work_order_id],
                 'current_work_order_id': _successor(row.record.work_order_id, successors)}
@@ -247,10 +260,29 @@ def _work_reason(store, work, delivery):
         delivery = None
     reason = work.wait_reason or (delivery or {}).get('reason') or '当前工单尚未完成原验收。'
     code = work.waiting_for or work.status
+    incomplete_upstream = [
+        dep_id for dep_id in work.depends_on
+        if (dep := store.load_work_order(dep_id)) is None or dep.record.status != 'completed'
+    ]
+    refs = {
+        'attempt': work.attempts,
+        'executed': work.attempts > 0,
+        'waiting_for': work.waiting_for,
+        'upstream_work_order_ids': list(work.depends_on),
+        'incomplete_upstream_work_order_ids': incomplete_upstream,
+    }
+    if code == 'dependency' and not incomplete_upstream:
+        return _blocker(
+            work.work_order_id,
+            'environment_gate',
+            'environment_readiness',
+            reason,
+            'host_coordinator',
+            f'宿主环境或材料准入门满足后自动放行调度（当前门禁：{reason}）。',
+            refs=refs,
+        )
     category, owner, condition = _work_condition(work, code)
-    return _blocker(work.work_order_id, code, category, reason, owner, condition,
-        refs={'attempt': work.attempts, 'waiting_for': work.waiting_for,
-              'upstream_work_order_ids': list(work.depends_on)})
+    return _blocker(work.work_order_id, code, category, reason, owner, condition, refs=refs)
 
 
 def _work_condition(work, code):
@@ -268,17 +300,28 @@ def _work_condition(work, code):
     return ('research_unresolved', work.expert_id, '由当前研究责任方说明原标准的未决条件与下一步；未执行不算阴性。')
 
 
-def _control(store, task_id, continuation):
+def _control(store, task_id, continuation, *, publication=None):
     from plumb.workflow.conductor.planning_status import blocked_problem
 
     task = store.load_task(task_id).record
     result = []
     problem = blocked_problem(store, task_id)
     if problem and task.status != 'completed':
-        result.append(_blocker('', problem['failure_kind'], 'control_protocol',
-            'Lead 规划阻塞：' + problem['reason'], 'host_coordinator',
-            'Lead 规划阻塞：' + problem['reason'] + '；宿主修复协议后按原准入重新评估。',
-            refs={'planning_problem': problem}))
+        if problem.get('failure_kind') == 'empty_model_output':
+            result.append(_blocker('', 'empty_model_output', 'executor_runtime',
+                'Lead 模型空响应（正常结束但无有效结构化输出）：' + problem['reason'], 'host_coordinator',
+                '模型正常结束轮次但未返回有效结构化输出，自动换新线程重试已耗尽；确认模型服务商状态后可执行 /continue 重试。',
+                refs={'planning_problem': problem}))
+        elif problem.get('failure_kind') == 'malformed_model_output':
+            result.append(_blocker('', 'malformed_model_output', 'executor_runtime',
+                'Lead 模型输出 JSON 损坏且格式修复无法证明语义完整保留：' + problem['reason'], 'host_coordinator',
+                '上游模型返回了无法无损修复的损坏 JSON，自动换新线程重试已耗尽；确认模型服务商/网关稳定后可执行 /continue 重试。',
+                refs={'planning_problem': problem}))
+        else:
+            result.append(_blocker('', problem['failure_kind'], 'control_protocol',
+                'Lead 规划阻塞：' + problem['reason'], 'host_coordinator',
+                'Lead 规划阻塞：' + problem['reason'] + '；宿主修复协议后按原准入重新评估。',
+                refs={'planning_problem': problem}))
     if task.status in ('paused', 'pausing', 'cancelled', 'cancelling'):
         result.append(_blocker('', 'task_' + task.status, 'operator_control',
             '任务控制状态：' + task.status, 'operator', continuation['reason']))
@@ -286,17 +329,46 @@ def _control(store, task_id, continuation):
         result.append(_blocker('', 'cleanup_unconfirmed', 'execution_cleanup', continuation['reason'],
             'host_coordinator', '核对所列执行归属及清理回执，未知清理保持阻塞。',
             refs=continuation.get('condition_refs')))
+    if continuation.get('peer_cleanup_dependency'):
+        peer_ops = continuation['peer_cleanup_dependency']
+        peer_tasks = sorted({str(op.get('task_id') or '') for op in peer_ops if op.get('task_id')})
+        result.append(_blocker('', 'node_cleanup_dependency', 'node_cleanup_dependency',
+            f'共享实验节点存在归属其他任务（{", ".join(peer_tasks) or "peer"}）的未确认清理操作，本任务不承担其清理所有权。',
+            'peer_task_owner', '须先核对所属任务的节点清理；确认清理不会自动继续本任务。',
+            refs={'operations': peer_ops}))
     if task.status == 'blocked' and not problem:
         decisions = [row for row in store.list_decisions(task_id, author='kernel')
                      if row.get('disposition') == 'blocked' and not row.get('work_order_id') and row.get('reason')]
         if decisions:
             result.append(_blocker('', 'task_blocked', 'task_control', decisions[-1]['reason'],
                 'host_coordinator', '按当前阻塞原因重新核对研究与交付责任；事实快照不解除执行门。'))
-    publication = report_publication_state(store, task_id)
-    if publication.get('status') == 'failed':
-        result.append(_blocker('', 'report_publication_failed', 'delivery_publication', publication['reason'],
+    report_pub = report_publication_state(store, task_id)
+    if report_pub.get('status') == 'failed':
+        result.append(_blocker('', 'report_publication_failed', 'delivery_publication', report_pub['reason'],
             'host_coordinator', '宿主修复文件发布并按原来源重试；报告与原 Goal 的验收结论不因此改写。',
-            refs=publication))
+            refs=report_pub))
+    from plumb.kernel.publication_status import blocking_packaging_diagnostics, publication_status
+
+    zero_day_pub = (
+        publication
+        if isinstance(publication, dict)
+        else publication_status(store, task_id, include_basis=False)
+    )
+    z_status = zero_day_pub.get('status')
+    z_blocking = blocking_packaging_diagnostics(zero_day_pub.get('diagnostics') or ())
+    if z_status == 'failed' or (z_status in ('blocked', 'partial') and z_blocking):
+        z_reason = str(zero_day_pub.get('reason') or '') or '; '.join(
+            dict.fromkeys(str(r.get('reason') or '') for r in z_blocking if r.get('reason'))
+        )
+        result.append(_blocker(
+            '',
+            'zero_day_publication_failed' if z_status == 'failed' else 'zero_day_publication_blocked',
+            'delivery_publication',
+            z_reason or '0day 导出受阻。',
+            'host_coordinator',
+            '核对 0day 导出诊断并按规范路径/来源重跑发布；报告与原 Goal 的验收结论不因此改写。',
+            refs=zero_day_pub,
+        ))
     return result
 
 

@@ -3,6 +3,7 @@
 import json
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 
 from plumb.executor.codex import CodexError, _signal_group, _wait_for_group
+from plumb.executor.codex_environment import reconcile_shadow_auth_on_close
 from plumb.executor.events import flush_publishers
 from plumb.executor.host_calls import subprocess_environment
 
@@ -22,8 +24,16 @@ class RpcError(CodexError):
 
 
 class AppServerTransport:
-    def __init__(self, args, request):
+    def __init__(self, args, request, *, codex_home=None, isolated_codex_home=None,
+                 codex_home_info=None, runtime_dir=None):
         self.request = request
+        self.codex_home = Path(codex_home).resolve() if codex_home is not None else None
+        self.isolated_codex_home = (Path(isolated_codex_home).resolve()
+                                    if isolated_codex_home is not None else None)
+        self.codex_home_info = dict(codex_home_info) if codex_home_info else None
+        self.runtime_dir = Path(runtime_dir).resolve() if runtime_dir is not None else None
+        self.oauth_refresh_isolated = False
+        self.isolation_breach = None
         self.messages = queue.Queue()
         self.stdout = []
         self.stderr = []
@@ -52,14 +62,17 @@ class AppServerTransport:
         self.process = subprocess.Popen(
             command, cwd=self.request.session_dir, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
-            env=subprocess_environment(self.request),
+            env=subprocess_environment(self.request, codex_home=self.codex_home),
             pass_fds=(descriptor,) if descriptor is not None else ())
         self._start_reader(self.process.stdout, self.stdout, True)
         self._start_reader(self.process.stderr, self.stderr, False)
         from plumb.persistence.session_runtime import _process_identity
         identity = _process_identity(self.process.pid)
-        self.publish({'phase': 'spawned', 'process_group': self.process.pid, 'wall': time.time(),
-                      **({'process_identity': identity} if identity else {})})
+        spawned_frame = {'phase': 'spawned', 'process_group': self.process.pid, 'wall': time.time(),
+                         **({'process_identity': identity} if identity else {})}
+        if self.codex_home_info:
+            spawned_frame['codex_home_mode'] = self.codex_home_info.get('mode')
+        self.publish(spawned_frame)
         self.write({'parent_pid': os.getpid()})
 
     def _start_reader(self, stream, capture, rpc):
@@ -262,14 +275,21 @@ class AppServerTransport:
             io_state = {name: dict(values) for name, values in self._io.items()}
             errors = dict(self.reader_errors)
             completed_turns = len(self._completed_turns)
-        return {'transport': 'app-server', 'process_started': self.process is not None,
-                'exit_code': self.process.returncode if self.process else None,
-                'before_cleanup_exit_code': self.before_cleanup_exit_code,
-                'forced_shutdown': self.forced_shutdown, 'cleanup_signals': list(self.cleanup_signals),
-                'local_process_cleanup_confirmed': bool(self._cleanup_confirmed),
-                'queue_depth': self.messages.qsize(), 'completed_turns_observed': completed_turns,
-                'io': io_state, 'reader_errors': errors,
-                'stderr': b''.join(self.stderr).decode('utf-8', 'replace')}
+        result = {'transport': 'app-server', 'process_started': self.process is not None,
+                  'exit_code': self.process.returncode if self.process else None,
+                  'before_cleanup_exit_code': self.before_cleanup_exit_code,
+                  'forced_shutdown': self.forced_shutdown, 'cleanup_signals': list(self.cleanup_signals),
+                  'local_process_cleanup_confirmed': bool(self._cleanup_confirmed),
+                  'queue_depth': self.messages.qsize(), 'completed_turns_observed': completed_turns,
+                  'io': io_state, 'reader_errors': errors,
+                  'stderr': b''.join(self.stderr).decode('utf-8', 'replace')}
+        if self.codex_home_info:
+            result['codex_home_mode'] = self.codex_home_info.get('mode')
+        if self.oauth_refresh_isolated:
+            result['oauth_refresh_isolated'] = True
+        if self.isolation_breach is not None:
+            result['codex_home_isolation_breached'] = dict(self.isolation_breach)
+        return result
 
     def close(self):
         if self.process is None:
@@ -285,6 +305,14 @@ class AppServerTransport:
             raise
         finally:
             self._cleanup_confirmed = bool(cleanup)
+            if cleanup and self.isolated_codex_home is not None:
+                try:
+                    if reconcile_shadow_auth_on_close(self.isolated_codex_home):
+                        self.oauth_refresh_isolated = True
+                except OSError:
+                    pass
+            if cleanup and self._should_prune_unisolated_state_cache():
+                self._prune_state_cache_dir()
             for reader in self.readers:
                 reader.join(timeout=0.5)
             self._flush_publishers()
@@ -296,6 +324,26 @@ class AppServerTransport:
                 raise CodexError('Could not publish app-server cleanup receipt: ' + str(error),
                     cleanup_confirmed=cleanup, diagnostics={**failure,
                         'error_kind': 'runtime_receipt_error', 'publication_phase': 'finished'}) from error
+
+    def _should_prune_unisolated_state_cache(self):
+        if self.runtime_dir is None:
+            return False
+        if self.isolation_breach is not None:
+            return True
+        return bool(self.codex_home_info and not self.codex_home_info.get('isolated', True))
+
+    def _prune_state_cache_dir(self):
+        # When rollouts live in host CODEX_HOME (keyring fallback or wrapper override),
+        # state_5.sqlite inside .codex-runtime/state is pure disposable backfill cache.
+        state_dir = self.runtime_dir / 'state'
+        if (self.runtime_dir.name == '.codex-runtime'
+                and not self.runtime_dir.is_symlink()
+                and state_dir.is_dir()
+                and not state_dir.is_symlink()):
+            try:
+                shutil.rmtree(state_dir)
+            except OSError:
+                pass
 
     def _close_group(self):
         self.before_cleanup_exit_code = self.process.poll()

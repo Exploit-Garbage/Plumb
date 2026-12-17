@@ -21,6 +21,9 @@ def tool_names(grant, work):
     else:
         names |= MUTATING_TOOLS | {'plumb_lab_verify', 'plumb_environment_record',
                                   'plumb_prerequisite_request'}
+        if getattr(work, 'expert_id', '').startswith('vuln_'):
+            # Pure static vulnerability auditors must not invoke live target readiness probes.
+            names.discard('plumb_lab_verify')
     return names
 
 

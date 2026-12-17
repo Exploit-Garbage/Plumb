@@ -226,6 +226,12 @@ def materialize_operator_research_replacements(store, ids, task_id, *, research_
         if replacement_failure_problem(store, source0) or replacement_problem(
                 store, task_id, proposal):
             continue
+        if source0.expert_id == 'dynamic_prober' and isinstance(source0.port_bindings, dict) and source0.port_bindings.get('unverified_vuln_keys'):
+            from plumb.kernel.material_input_contract import resolve_material_inputs
+
+            _resolved, mat_problems = resolve_material_inputs(store, source0)
+            if any('unverified_vuln_keys already have settled verdicts' in str(p) for p in mat_problems):
+                continue
         source = store.load_work_order(source0.work_order_id).record
         proposed = WorkOrder(
             work_order_id=ids.mint('wo'), task_id=task_id, goal=proposal.goal,

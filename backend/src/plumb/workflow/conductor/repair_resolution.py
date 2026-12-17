@@ -44,7 +44,19 @@ _FALSIFIER_POSITIVE = frozenset({'yes', 'true', 'confirmed', 'holds', 'pass', 'p
 _FALSIFIER_NEGATIVE = frozenset({
     'no', 'false', 'refuted', 'falsified', 'rejected', 'invalid', 'unknown', 'inconclusive',
 })
+_REANALYST_POSITIVE = frozenset({
+    'yes', 'true', 'confirmed', 'holds', 'pass', 'passed', 'valid', 'consistent', 'agreed', 'verified',
+})
+_REANALYST_NEGATIVE = frozenset({
+    'no', 'false', 'refuted', 'falsified', 'rejected', 'invalid', 'unknown', 'inconclusive',
+    'inconsistent', 'disagreed', 'diverged', 'unresolved', 'blocked',
+})
+_DISAGREEMENT_NONBLOCKING = frozenset({'resolved', 'none', 'no_disagreement', 'benign', 'minor_wording'})
 _VALID_AUTH_SCOPES = frozenset({'unauthenticated', 'authenticated_only', 'not_applicable'})
+_OWNER_DOWNSTREAM_REPAIR_EXPERTS = {
+    'auth_auditor': frozenset({'auth_auditor', 'bypass_tester'}),
+    'bypass_tester': frozenset({'bypass_tester', 'auth_auditor'}),
+}
 
 
 def waiting_requests(store, task_id):
@@ -111,6 +123,8 @@ def repair_candidates(store, task_id, *, evidence=None):
     ev = _resolve_evidence(store, evidence)
     task = store.load_task(task_id).record
     repairs = _accepted_repairs(store, task_id, events, evidence=ev)
+    gap_assignments = _gap_assignment_index(events)
+    orders_by_id = {stored.record.work_order_id: stored.record for stored in store.list_work_orders(task_id)}
     candidates = []
     for work_id, request in waiting.items():
         work = store.load_work_order(work_id).record
@@ -118,11 +132,12 @@ def repair_candidates(store, task_id, *, evidence=None):
             continue
         req_pos = positions.get(request['request_id'], -1)
         require_unauth = _requires_unauth_scope(task, work, request)
-        gap_ids = {g.get('gap_id') for g in (request.get('gaps') or ()) if isinstance(g, dict) and g.get('gap_id')}
+        gap_rows = [g for g in (request.get('gaps') or ()) if isinstance(g, dict)]
+        gap_ids = {g.get('gap_id') for g in gap_rows if g.get('gap_id')}
         target_instances = {
             str(g.get('target_instance_ref') or '').strip()
-            for g in (request.get('gaps') or ())
-            if isinstance(g, dict) and str(g.get('target_instance_ref') or '').strip()
+            for g in gap_rows
+            if str(g.get('target_instance_ref') or '').strip()
             and not str(g.get('target_instance_ref') or '').startswith('legacy-request:')
         }
         eligible = []
@@ -148,6 +163,10 @@ def repair_candidates(store, task_id, *, evidence=None):
             scoped_gaps = row.get('_scoped_gaps')
             if scoped_gaps is not None and gap_ids and not (scoped_gaps & gap_ids):
                 continue
+            if not _repair_matches_waiting_scope(
+                work_id, request, gap_rows, row, gap_assignments, orders_by_id,
+            ):
+                continue
             rev_instances = row.get('_lab_instance_refs')
             if rev_instances and target_instances and not (rev_instances & target_instances):
                 continue
@@ -163,6 +182,91 @@ def repair_candidates(store, task_id, *, evidence=None):
             candidates.append({'work_order_id': work_id, 'request_id': request['request_id'],
                                'accepted_candidates': eligible})
     return candidates
+
+
+def _gap_assignment_index(events):
+    """Index runtime_prerequisite_gap_assigned by resolver work_order_id -> {(consumer_wo, gap_id)}."""
+    index: dict[str, set[tuple[str, str]]] = {}
+    for row in events:
+        if row.get('kind') != 'runtime_prerequisite_gap_assigned':
+            continue
+        resolver = str(row.get('resolver_work_order_id') or '').strip()
+        consumer = str(row.get('consumer_work_order_id') or '').strip()
+        gap_id = str(row.get('gap_id') or '').strip()
+        if resolver and consumer:
+            index.setdefault(resolver, set()).add((consumer, gap_id))
+    return index
+
+
+def _repair_matches_waiting_scope(work_id, request, gap_rows, row, gap_assignments, orders_by_id):
+    """Prevent unrelated repairs (e.g. a deployment_engineer assigned to wo-227 or an unrelated
+    mainline poc_author) from polluting another waiting consumer's repair_candidates()."""
+    if not gap_rows:
+        return True  # Legacy external_input waits have no structured per-gap routing metadata.
+    kind = row.get('verification_kind')
+    repair_id = row['repair_work_order_id']
+    repair_work = orders_by_id.get(repair_id)
+    review_work = orders_by_id.get(row.get('review_work_order_id') or '')
+    assigned_pairs = gap_assignments.get(repair_id, set())
+    gap_ids = {g.get('gap_id') for g in gap_rows if g.get('gap_id')}
+
+    # Direct assignment to this consumer/gap always qualifies.
+    if any(c == work_id and (not g or not gap_ids or g in gap_ids) for c, g in assigned_pairs):
+        return True
+    # Upstream dependency assigned to this consumer/gap (e.g. auth_auditor assigned -> bypass_tester).
+    if repair_work and any(
+        any(c == work_id and (not g or not gap_ids or g in gap_ids)
+            for c, g in gap_assignments.get(dep_id, set()))
+        for dep_id in (repair_work.depends_on or ())
+    ):
+        return True
+
+    if kind == 'port_bus_host_verify':
+        # If this env repair was exclusively assigned to another consumer, do not leak it across waits.
+        if assigned_pairs:
+            return False
+        # Unassigned deployment_engineer / env_doctor repairs should not pollute research-only gaps
+        # explicitly owned by a non-env specialist (e.g. auth_auditor identity acceptance gaps).
+        all_non_env_research_gaps = all(
+            g.get('condition_kind') == 'other_runtime_condition'
+            and bool(str(g.get('suggested_owner_expert_id') or '').strip())
+            and str(g.get('suggested_owner_expert_id') or '').strip() not in _ENV_REPAIR_EXPERTS
+            for g in gap_rows
+        )
+        if all_non_env_research_gaps:
+            return False
+        return True
+
+    if kind == 'port_bus_dag_review':
+        # Explicit consumer/request/gap scoping from structured verdict already passed above.
+        if (row.get('_scoped_consumers') is not None
+                or row.get('_scoped_requests') is not None
+                or row.get('_scoped_gaps') is not None):
+            return True
+        # Explicit dependency/input reference between consumer and repair/review.
+        if repair_work and (work_id in (repair_work.depends_on or ()) or work_id in (repair_work.inputs or ())):
+            return True
+        if review_work and (work_id in (review_work.depends_on or ()) or work_id in (review_work.inputs or ())):
+            return True
+        # If this repair was assigned to another consumer, never leak it.
+        if assigned_pairs:
+            return False
+        # Match gap suggested_owner_expert_id (or direct downstream verifier such as bypass_tester).
+        suggested_owners = {
+            str(g.get('suggested_owner_expert_id') or '').strip()
+            for g in gap_rows
+            if str(g.get('suggested_owner_expert_id') or '').strip()
+        }
+        if not suggested_owners:
+            return True
+        allowed_experts = set(suggested_owners)
+        for owner in suggested_owners:
+            allowed_experts.update(_OWNER_DOWNSTREAM_REPAIR_EXPERTS.get(owner, ()))
+        if repair_work and repair_work.expert_id in allowed_experts:
+            return True
+        return False
+
+    return True
 
 
 def _resolve_evidence(store, evidence=None):
@@ -588,6 +692,7 @@ def _evaluate_dag_review_verdict(task_id, repair_work, repair_delivery, review_w
             return False, {}
         positive_count = 0
         explicit_unauth_positive = False
+        has_auth_only_row = False
         lab_instance_refs = set()
         for row in rows:
             tr = str(row.get('trigger_result') or row.get('verdict') or '').strip().lower()
@@ -608,16 +713,22 @@ def _evaluate_dag_review_verdict(task_id, repair_work, repair_delivery, review_w
             positive_count += 1
             auth_scope_col = str(row.get('auth_scope') or '').strip().lower()
             has_auth_hint = bool(_AUTH_ONLY_RE.search(row_text))
-            has_unauth_proof = (
-                auth_scope_col == 'unauthenticated'
-                or any(hint in row_text for hint in _UNAUTH_HINTS)
-            )
-            if has_unauth_proof and not has_auth_hint:
-                explicit_unauth_positive = True
+            if auth_scope_col:
+                if auth_scope_col not in _VALID_AUTH_SCOPES:
+                    return False, {}  # Invalid explicit auth_scope enum; fail-closed.
+                if auth_scope_col == 'authenticated_only' or has_auth_hint:
+                    has_auth_only_row = True
+                elif auth_scope_col == 'unauthenticated':
+                    explicit_unauth_positive = True
+            else:
+                if has_auth_hint:
+                    has_auth_only_row = True
+                elif any(hint in row_text for hint in _UNAUTH_HINTS):
+                    explicit_unauth_positive = True
         if positive_count == 0:
             return False, {}
         return True, {
-            'unauth_safe': explicit_unauth_positive,
+            'unauth_safe': explicit_unauth_positive and not has_auth_only_row,
             'lab_instance_refs': lab_instance_refs or None,
         }
 
@@ -650,8 +761,96 @@ def _evaluate_dag_review_verdict(task_id, repair_work, repair_delivery, review_w
                 explicit_unauth_positive = True
         return positive_count > 0, {'unauth_safe': explicit_unauth_positive}
 
-    # review_reanalyst / review_oracle without a bound repair-verification-verdict are fail-closed.
+    if review_work.expert_id == 'review_reanalyst':
+        return _evaluate_csv_pair_verdict(
+            task_id, review_delivery, evidence,
+            primary_name='reanalysis_index.csv',
+            disagreement_name='disagreement_log.csv',
+            verdict_keys=('verdict', 'consistency', 'result', 'claim_holds'),
+        )
+
+    if review_work.expert_id == 'review_oracle':
+        return _evaluate_csv_pair_verdict(
+            task_id, review_delivery, evidence,
+            primary_name='question_verdicts.csv',
+            disagreement_name='dissent_log.csv',
+            verdict_keys=('verdict', 'answer_verdict', 'result', 'claim_holds'),
+        )
+
+    # Unknown review expert without a bound repair-verification-verdict is fail-closed.
     return False, {}
+
+
+def _evaluate_csv_pair_verdict(task_id, review_delivery, evidence, *,
+                               primary_name, disagreement_name, verdict_keys):
+    """Fail-closed CSV verdict evaluation for review_reanalyst and review_oracle."""
+    artifacts = review_delivery.get('artifacts') or ()
+    primary_art = next(
+        (art for art in artifacts if isinstance(art, dict) and art.get('relative_path') == primary_name),
+        None,
+    )
+    if primary_art is None:
+        return False, {}
+    raw = _read_artifact_bytes(primary_art, evidence, task_id)
+    if not raw:
+        return False, {}
+    try:
+        rows = list(csv.DictReader(io.StringIO(raw.decode('utf-8'), newline='')))
+    except Exception:
+        return False, {}
+    if not rows:
+        return False, {}
+
+    # Required disagreement_log.csv / dissent_log.csv must exist and be readable (fail-closed).
+    disagree_art = next(
+        (art for art in artifacts if isinstance(art, dict) and art.get('relative_path') == disagreement_name),
+        None,
+    )
+    if disagree_art is None:
+        return False, {}
+    dis_raw = _read_artifact_bytes(disagree_art, evidence, task_id)
+    if dis_raw is None:
+        return False, {}
+    try:
+        dis_rows = list(csv.DictReader(io.StringIO(dis_raw.decode('utf-8'), newline='')))
+    except Exception:
+        return False, {}
+    for drow in dis_rows:
+        vals = [str(v or '').strip().lower() for v in drow.values() if str(v or '').strip()]
+        if not vals:
+            continue
+        status_val = str(drow.get('status') or drow.get('resolution') or drow.get('severity') or '').strip().lower()
+        if status_val not in _DISAGREEMENT_NONBLOCKING:
+            return False, {}
+
+    positive_count = 0
+    explicit_unauth_positive = False
+    has_auth_only_row = False
+    for row in rows:
+        verdict_val = ''
+        for key in verdict_keys:
+            candidate = str(row.get(key) or '').strip().lower()
+            if candidate:
+                verdict_val = candidate
+                break
+        if not verdict_val or verdict_val in _REANALYST_NEGATIVE or verdict_val not in _REANALYST_POSITIVE:
+            return False, {}
+        positive_count += 1
+        auth_scope_col = str(row.get('auth_scope') or '').strip().lower()
+        row_text = ' '.join(str(v or '') for v in row.values()).lower()
+        has_auth_hint = bool(_AUTH_ONLY_RE.search(row_text))
+        if auth_scope_col:
+            if auth_scope_col not in _VALID_AUTH_SCOPES:
+                return False, {}  # Invalid explicit auth_scope enum; fail-closed.
+            if auth_scope_col == 'authenticated_only' or has_auth_hint:
+                has_auth_only_row = True
+            elif auth_scope_col == 'unauthenticated':
+                explicit_unauth_positive = True
+        elif has_auth_hint:
+            has_auth_only_row = True
+        elif any(hint in row_text for hint in _UNAUTH_HINTS):
+            explicit_unauth_positive = True
+    return positive_count > 0, {'unauth_safe': explicit_unauth_positive and not has_auth_only_row}
 
 
 def _match_positive_dag_reviews(store, task_id, repair_work, repair_delivery, completed_dag_reviews,
@@ -753,9 +952,26 @@ def _resolution_problem(store, row, requests, candidates, results):
         and candidate['repair_delivery_id'] == row['repair_delivery_id']
     ), None)
     if matched is None:
-        return ('The repair must be same-task original work with a current accepted delivery and '
-                'successful independent review or current host verification settled after this request; '
-                'stale, negative, or unreviewed results cannot release it.')
+        allowed_pairs = [
+            f"{cand['repair_work_order_id']}/{cand['repair_delivery_id']}"
+            for cand in choices
+        ]
+        gap_label = f" gap={row['gap_id']}" if row.get('gap_id') else ''
+        guidance = (
+            f"Eligible candidates for {row['work_order_id']}: {allowed_pairs}."
+            if allowed_pairs
+            else f"No eligible repair candidates currently exist for {row['work_order_id']}; "
+                 "return repair_resolutions=[] and runtime_gap_resolutions=[] until a matching "
+                 "independent review or host verification settles."
+        )
+        return (
+            f"Rejected repair resolution ({row['work_order_id']}{gap_label} <- "
+            f"{row['repair_work_order_id']}/{row['repair_delivery_id']}): "
+            'The repair must be same-task original work with a current accepted delivery and '
+            'successful independent review or current host verification settled after this request; '
+            'stale, negative, or unreviewed results cannot release it. '
+            + guidance
+        )
     if row.get('gap_id') and matched.get('scoped_gaps') and row['gap_id'] not in matched['scoped_gaps']:
         return 'The independent verification verdict does not cover this exact runtime gap_id.'
     if (matched.get('verification_kind') == 'port_bus_dag_review'

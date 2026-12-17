@@ -30,7 +30,7 @@ export function ReportPanel({ report, busy, onRetryPublication }: {
         publication={report.publication} busy={busy} onRetryPublication={onRetryPublication} />
       {report.stop_reason && <p className="error">{report.stop_reason}</p>}
       <PlanningStatus planning={report.planning} />
-      {report.goal && <GoalReview goal={report.goal} />}
+      {report.goal && <GoalReview goal={report.goal} stopReason={report.stop_reason} />}
       <ExecutionFailures failures={report.execution_failures ?? []} />
       {report.research_summary && <ResearchProgress summary={report.research_summary} />}
       {!!report.expert_deliveries?.length && <>
@@ -62,7 +62,7 @@ export function ReportPanel({ report, busy, onRetryPublication }: {
   )
 }
 
-function GoalReview({ goal }: { goal: GoalSummary }) {
+function GoalReview({ goal, stopReason }: { goal: GoalSummary; stopReason?: string | null }) {
   const failed = goal.verification_checks?.filter(check =>
     !('verdict' in check) || !['met', 'not_applicable'].includes(check.verdict)) ?? []
   return <>
@@ -70,7 +70,7 @@ function GoalReview({ goal }: { goal: GoalSummary }) {
     <p><span className={`pill ${goal.verified ? 'ok' : 'warn'}`}>
       {goal.verified ? '已通过独立验收' : '尚未通过独立验收'}
     </span></p>
-    {goal.feedback && <p className="subtle">{goal.feedback}</p>}
+    {goal.feedback && goal.feedback !== stopReason && <p className="subtle">{goal.feedback}</p>}
     {!!failed.length && <ul>{failed.map((check, index) =>
       <li key={index}>{checkText(check)}</li>)}</ul>}
     <Coverage rows={goal.coverage} />
@@ -104,9 +104,10 @@ function Coverage({ rows }: { rows: CoverageRow[] }) {
     <h2>Coverage</h2>
     {rows.length === 0 ? <p className="subtle">No acceptance criteria recorded yet.</p> : (
       <table>
-        <thead><tr><th>criterion</th><th>verdict</th></tr></thead>
+        <thead><tr><th>work_order</th><th>criterion</th><th>verdict</th></tr></thead>
         <tbody>{rows.map(row => (
           <tr key={`${row.work_order_id ?? ''}:${row.criterion_id}`}>
+            <td className="mono">{typeof row.work_order_id === 'string' ? row.work_order_id : '—'}</td>
             <td className="mono">{row.criterion_id}</td>
             <td><span className={`pill ${VERDICT_TONE[(row.verdict ?? '').toLowerCase()] ?? ''}`}>
               {row.verdict}

@@ -4,6 +4,7 @@ from plumb.contracts.budget import Budget
 from plumb.contracts.delivery import Delivery
 from plumb.executor.native_goal_acceptance import summarize_rollout
 from plumb.executor.native_goal_fixture import TASK_ID, EVIDENCE_ID
+from plumb.executor.output_schema import provider_output_schema_mode, resolve_wire_output_schema
 from plumb.executor.tool_profiles import inspect_catalog
 from plumb.executor.tool_contracts import declared_shapes, observed_shapes, schema_shape
 from plumb.kernel.delivery_identity import normalize_delivery_output
@@ -25,10 +26,27 @@ def collect_checks(fixture, observer, receipt):
     finalizing = [e for e in events if e['phase'] == 'native-goal-finalizing']
     final = [e for e in events if e['phase'] == 'native-goal-turn' and e['event'] == 'completed'
              and e['stage'] == 'delivery' and e['status'] == 'completed' and not e['automatic']]
-    schema_observed = any(row['output_format'].get('schema') == schema_shape(fixture.schema)
-                          for row in observer.request_shapes if row.get('output_format'))
-    passed(receipt, 'host_finalization', bool(finalizing and final and schema_observed),
-           reasons=[e['reason'] for e in finalizing], delivery_schema_observed=schema_observed)
+    provider = fixture.options.get('provider')
+    schema_mode = provider_output_schema_mode(provider)
+    expected_wire = resolve_wire_output_schema(fixture.schema, mode=schema_mode)
+    if schema_mode == 'prompt_only':
+        schema_observed = False
+        wire_schema_contract_met = not any(
+            isinstance(fmt, dict) and (fmt.get('type') == 'json_schema' or 'schema' in fmt)
+            for row in observer.request_shapes
+            if (fmt := row.get('output_format'))
+        )
+    else:
+        schema_observed = bool(
+            expected_wire is not None
+            and any(row['output_format'].get('schema') == schema_shape(expected_wire)
+                    for row in observer.request_shapes if row.get('output_format'))
+        )
+        wire_schema_contract_met = schema_observed
+    passed(receipt, 'host_finalization', bool(finalizing and final and wire_schema_contract_met),
+           reasons=[e['reason'] for e in finalizing],
+           output_schema_mode=schema_mode,
+           delivery_schema_observed=schema_observed)
     _delivery_check(fixture, receipt)
     _contexts(fixture, receipt)
     _usage_resume(events, receipt)

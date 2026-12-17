@@ -25,8 +25,11 @@ from plumb.kernel.retry_receipts import recovery_blocker
 DEDUP_AUTO_VERIFY_REASON = 'Deduplicated duplicate auto_verify work order on recovery'
 
 
-def recover_startup_failures(store, evidence, task_id, now, *, explicit_resume: bool = False):
+def recover_startup_failures(store, evidence, task_id, now, *, explicit_resume: bool = False, ids=None):
+    from plumb.kernel.work_replacement import reconcile_settled_prober_micro_batches
+
     _reconcile_quota_circuits(store, task_id, now, explicit_resume=explicit_resume)
+    reconcile_settled_prober_micro_batches(store, ids, task_id)
     _deduplicate_auto_verify_work_orders(store, task_id)
     for stored in store.list_work_orders(task_id):
         work = stored.record
@@ -92,20 +95,28 @@ def _auto_verify_group_key(work) -> tuple | None:
 
 def _deduplicate_auto_verify_work_orders(store, task_id):
     """Keep one canonical BLOCKED ``:auto_verify`` WO per batch key/digest; cancel redundant clones."""
+    from plumb.kernel.work_replacement import replacements
+
+    superseded = replacements(store, task_id)
     groups: dict[tuple, list] = {}
-    active_or_done_keys: set[tuple] = set()
+    active_keys: set[tuple] = set()
     for stored in store.list_work_orders(task_id):
         work = stored.record
+        if work.work_order_id in superseded:
+            continue
         key = _auto_verify_group_key(work)
         if key is None:
             continue
-        if work.status in (statuses.PENDING, statuses.RUNNING, statuses.COMPLETED):
-            active_or_done_keys.add(key)
+        if work.status in (statuses.PENDING, statuses.RUNNING):
+            active_keys.add(key)
         elif work.status == statuses.BLOCKED:
             groups.setdefault(key, []).append(stored)
 
     for key, blocked_rows in groups.items():
-        duplicates = blocked_rows if key in active_or_done_keys else blocked_rows[1:]
+        if key in active_keys:
+            duplicates = [row for row in blocked_rows if not row.record.attempts]
+        else:
+            duplicates = blocked_rows[1:]
         for dup in duplicates:
             cancelled = replace(
                 dup.record,

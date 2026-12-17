@@ -8,6 +8,8 @@ from plumb.contracts import SessionRequest
 from plumb.executor.app_server import _build_args, ProtocolTimeout
 from plumb.executor.app_server_transport import AppServerTransport, RpcError
 from plumb.executor.codex import CodexError
+from plumb.executor.codex_environment import auth_denied_paths, prepare_isolated_codex_home
+from plumb.executor.output_schema import resolve_wire_output_schema
 
 
 PROBE_TOOL = 'plumb_goal_probe_read'
@@ -25,6 +27,7 @@ class ProbeRuntime:
                  protocol_timeout_s, denied_read_paths=(), secret_env_names=(), publish=None):
         self.directory, self.record, self.observer = Path(directory), record, observer
         self.model, self.timeout, self.publish = model, protocol_timeout_s, publish
+        self.provider = provider
         self.thread_id, self.responses, self.held = None, {}, []
         self.hold_tools, self.reject_tools = False, False
         self.retain_thread = False
@@ -39,12 +42,28 @@ class ProbeRuntime:
             publish_runtime=self._runtime_event)
         runtime_directory = Path(root) / 'runtime'
         runtime_directory.mkdir(parents=True, exist_ok=True)
+        codex_home, isolation_info = prepare_isolated_codex_home(
+            runtime_directory,
+            provider=provider,
+            secret_env_names=request.secret_env_names,
+            include_user_config=True,
+        )
+        denied_paths = tuple(dict.fromkeys((
+            *request.denied_read_paths,
+            *auth_denied_paths(Path(isolation_info['host_codex_home']), codex_home),
+        )))
         args = list(_build_args(executable, request.allowed_read_roots, 'expert', provider,
-            runtime_dir=runtime_directory, denied_paths=request.denied_read_paths,
+            runtime_dir=runtime_directory, denied_paths=denied_paths,
             tool_profile='structured', cwd=directory, secret_env_names=request.secret_env_names))
         # Only this isolated process opts in; the production common policy stays disabled.
         args[args.index('features.goals=false')] = 'features.goals=true'
-        self.transport = AppServerTransport(tuple(args), request)
+        self.transport = AppServerTransport(
+            tuple(args), request,
+            codex_home=codex_home,
+            isolated_codex_home=(codex_home if isolation_info['isolated'] else None),
+            codex_home_info=isolation_info,
+            runtime_dir=runtime_directory,
+        )
 
     def start(self):
         self.transport.start()
@@ -74,7 +93,27 @@ class ProbeRuntime:
         if self.thread_id not in retained:
             retained.append(self.thread_id)
         # sqlite_home relocates runtime DBs, not necessarily the persisted rollout transcript.
-        self.record.setdefault('rollout_paths', []).append(result['thread'].get('path'))
+        rollout_path = result['thread'].get('path')
+        self.record.setdefault('rollout_paths', []).append(rollout_path)
+        expected_home = getattr(self.transport, 'isolated_codex_home', None)
+        if expected_home is not None and isinstance(rollout_path, str) and rollout_path.strip():
+            expected_root = Path(expected_home).resolve()
+            if not Path(rollout_path).resolve().is_relative_to(expected_root):
+                breach = {
+                    'error_kind': 'codex_home_isolation_breached',
+                    'expected_codex_home': str(expected_root),
+                    'observed_rollout_path': str(rollout_path),
+                    'remediation_hint': (
+                        '检测到 codex 启动脚本覆盖了 CODEX_HOME，导致 rollout 写入外部目录；'
+                        '请将包装脚本中的 export CODEX_HOME=... 改为 export CODEX_HOME="${CODEX_HOME:-...}"。'
+                    ),
+                }
+                self.transport.isolation_breach = breach
+                self.record['codex_home_isolation_breached'] = breach
+                raise CodexError(
+                    'Isolated CODEX_HOME was overridden by the executable launcher: ' + breach['remediation_hint'],
+                    diagnostics=breach,
+                )
         self._mcp_isolation()
         return self.thread_id
 
@@ -138,7 +177,10 @@ class ProbeRuntime:
     def start_turn(self, prompt):
         params = {'threadId': self.thread_id, 'input': [{'type': 'text', 'text': prompt}],
                   'cwd': str(self.directory), 'permissions': 'plumb', 'approvalPolicy': 'never',
-                  'runtimeWorkspaceRoots': [], 'outputSchema': PROBE_SCHEMA}
+                  'runtimeWorkspaceRoots': []}
+        wire_schema = resolve_wire_output_schema(PROBE_SCHEMA, provider=self.provider)
+        if wire_schema is not None:
+            params['outputSchema'] = wire_schema
         if self.model:
             params['model'] = self.model
         result = self.call('turn/start', params)

@@ -211,7 +211,8 @@ class ReportGoalPipelineTest(unittest.TestCase):
         task = self.store.load_task('task')
         self.store.save_task(Stored(replace(task.record, goal_criteria=()), task.revision))
         self.assertFalse(is_converged(self.store, 'task'))
-        ensure_request(self.store, self.ids, self.evidence, 'task', 'Controlled closure.')
+        ensure_request(self.store, self.ids, self.evidence, 'task', 'Controlled closure.',
+                       purpose='closure_report')
         self._finish_report()
         self.assertTrue(is_converged(self.store, 'task'))
         self.assertEqual(settle_terminal_task_status(self.store, self.ids, 'task'), 'completed')
@@ -305,7 +306,8 @@ class ReportGoalPipelineTest(unittest.TestCase):
             'controller_config_optional' if work_id == 'optional' else 'product_materials'}
         with patch('plumb.kernel.external_input.work_external_input_scope', side_effect=scopes):
             self.assertTrue(_active_work(self.store, 'task', allow_optional=True))
-            ensure_request(self.store, self.ids, self.evidence, 'task', 'Optional preparation is unavailable.')
+            ensure_request(self.store, self.ids, self.evidence, 'task', 'Optional preparation is unavailable.',
+                           purpose='closure_report')
             self._finish_report()
             self.assertTrue(report_state(self.store, 'task')['reviewed'])
             self.assertTrue(_active_work(self.store, 'task', allow_optional=True))

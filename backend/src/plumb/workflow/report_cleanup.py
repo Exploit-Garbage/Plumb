@@ -14,7 +14,8 @@ def recorded_cleanup(store, evidence, task_id, supplied=None):
                  'receipt_evidence_id': row.get('receipt_evidence_id')}
                 for identifier, row, _ in store._repo.list_collection(collection, task_id=task_id)]
         layers[collection] = _layer(rows)
-    confirmed = _confirmation(list(layers.values()))
+    recorded_layers = [layer for layer in layers.values() if layer['coverage'] == 'recorded_only']
+    confirmed = _confirmation(recorded_layers)
     result = {'status': 'confirmed' if confirmed is True else 'unconfirmed' if confirmed is False else 'unknown',
               'cleanup_confirmed': confirmed, 'scope': 'recorded_execution_resources',
               'layers': layers, 'untracked_remote_applications': 'unknown',

@@ -33,7 +33,7 @@ def choices_for(store, session):
                  if row['session_id'] == source), None)
 
 
-def freeze_choices(store, session):
+def freeze_choices(store, session, *, evidence=None):
     if session.delivery_contract_version < 5:
         return None
     if previous := choices_for(store, session):
@@ -42,6 +42,7 @@ def freeze_choices(store, session):
         raise ValueError('The original Lead session has no frozen planning choices.')
     from plumb.kernel.environment_responsibility import instance_choices
     from plumb.kernel.runtime_prerequisites import gap_routing_view
+    from plumb.workflow.conductor.repair_resolution import repair_candidates
 
     gaps = gap_routing_view(store, session.task_id)
     choices = {
@@ -50,6 +51,7 @@ def freeze_choices(store, session):
         'gaps': {gap_reference(row): row for row in gaps},
         'instances': {row['host_observation_id']: row for row in instance_choices(store, session.task_id)},
         'replacements': _replacement_choices(store, session.task_id),
+        'repair_candidates': repair_candidates(store, session.task_id, evidence=evidence),
     }
     if session.delivery_contract_version >= 6:
         from plumb.kernel.port_publication import has_port_bus

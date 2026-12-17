@@ -32,7 +32,7 @@ _PLAN_CONTRACT_LINES = (
     'input_resolutions, repair_resolutions, gap_assignments, environment_responsibilities, runtime_gap_resolutions) '
     'default cleanly when omitted; expert_id is accepted as an alias for profile_id.',
     'plan_contract: deploy-first when live deploy is needed (deployment_engineer->extractor->code_restorer->'
-    'api_extractor->vuln_*+free_auditor(on-demand)->dynamic_prober->chain_analyst->poc_author->review_attack_validator->report_writer).',
+    'api_extractor->vuln_*+cred_config_hunter+sca_analyst+free_auditor(on-demand)->dynamic_prober->chain_analyst->poc_author->review_attack_validator->report_writer).',
     'plan_contract: omit material_requirements unless binding target/prereq material; request_id and source_refs are mutually exclusive.',
     'plan_contract: follow port_planner_view (spine_next->recommended_rce_specialists; skip completed_singleton_ports, '
     'stack_mismatch, waiting_experts & degraded_experts; Stages 1-4 serial, bypassing Stage 3 on code_restoration_degraded; '

@@ -790,6 +790,7 @@ def _has_complete_author_triad(view_store, task_id: str) -> bool:
             order.expert_id not in ('chain_analyst', 'poc_author', 'report_writer')
             or order.work_order_id in replaced
             or order.exit_review_for
+            or getattr(order, 'research_stage', '') == 'host:limited_report'
             or order.status != 'completed'
         ):
             continue

@@ -38,9 +38,14 @@ def remember_outcome(store, ids, task_id, outcome, now, *, review_only=False):
             return
         from plumb.workflow.conductor.tool_protocol_recovery import protocol_failure
 
-        kind = 'execution_failed' if outcome.execution_failed else 'planning_rejected'
-        if outcome.execution_failed and protocol_failure(store, task_id):
-            kind = 'tool_protocol_failed'
+        if getattr(outcome, 'empty_model_output', False):
+            kind = 'empty_model_output'
+        elif getattr(outcome, 'malformed_model_output', False):
+            kind = 'malformed_model_output'
+        else:
+            kind = 'execution_failed' if outcome.execution_failed else 'planning_rejected'
+            if outcome.execution_failed and protocol_failure(store, task_id):
+                kind = 'tool_protocol_failed'
         record_problem(store, ids, task_id, outcome.lead_session_id, outcome.reason, now, kind=kind)
 
 
@@ -121,3 +126,49 @@ def planning_status(store, task_id):
     return {**problem, 'experts_active': bool(active),
             'active_expert_count': len({row.get('agent_id') or row['session_id'] for row in active}),
             'active_expert_sessions': [row['session_id'] for row in active]}
+
+
+def historical_planning_faults(store, task_id) -> list[dict]:
+    """Return resolved historical planning faults with timestamps without mixing into active blockers."""
+    entries: list[dict] = []
+    open_by_session: dict[str, dict] = {}
+    for event in store.list_events(task_id, kinds=('planning_blocked', 'planning_resumed')):
+        kind = event.get('kind')
+        sid = str(event.get('session_id') or '')
+        if kind == 'planning_blocked':
+            row = {
+                'session_id': sid,
+                'failure_kind': event.get('failure_kind', 'planning_rejected'),
+                'reason': event.get('reason', ''),
+                'state': 'blocked',
+                'recorded_at': event.get('recorded_at'),
+                'resolved_at': None,
+                'resolution': None,
+            }
+            entries.append(row)
+            if sid:
+                open_by_session[sid] = row
+        elif kind == 'planning_resumed':
+            target = open_by_session.pop(sid, None)
+            if target is None:
+                target = next((row for row in reversed(entries) if row['state'] == 'blocked'), None)
+            if target is not None:
+                target['state'] = 'resolved'
+                target['resolved_at'] = event.get('recorded_at')
+                target['resolution'] = event.get('reason', '')
+    resolved = [row for row in entries if row['state'] == 'resolved']
+    loaded = store._repo.load(COLLECTION, task_id) if hasattr(store, '_repo') else None
+    if loaded and isinstance(loaded[0], dict) and loaded[0].get('state') == 'resolved':
+        body = loaded[0]
+        sid = str(body.get('session_id') or '')
+        if not any(r['session_id'] == sid and r.get('recorded_at') == body.get('recorded_at') for r in resolved):
+            resolved.append({
+                'session_id': sid,
+                'failure_kind': body.get('failure_kind', 'planning_rejected'),
+                'reason': body.get('reason', ''),
+                'state': 'resolved',
+                'recorded_at': body.get('recorded_at'),
+                'resolved_at': body.get('resolved_at'),
+                'resolution': body.get('resolution', ''),
+            })
+    return resolved

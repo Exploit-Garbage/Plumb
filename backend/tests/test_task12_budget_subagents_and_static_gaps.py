@@ -216,10 +216,13 @@ class Task12BudgetSubagentsAndStaticGapsTest(unittest.TestCase):
         # (A) Frontmatter parsing
         vrb_dir = EXPERTS_ROOT / 'vuln_route_bypass'
         vce_dir = EXPERTS_ROOT / 'vuln_code_exec'
+        vdes_dir = EXPERTS_ROOT / 'vuln_deserialization'
         self.assertTrue(expert_subagents_enabled(vrb_dir))
-        self.assertFalse(expert_subagents_enabled(vce_dir))
+        self.assertTrue(expert_subagents_enabled(vce_dir))
+        self.assertFalse(expert_subagents_enabled(vdes_dir))
         self.assertTrue(expert_policy({'path': str(vrb_dir)})['subagents'])
-        self.assertFalse(expert_policy({'path': str(vce_dir)})['subagents'])
+        self.assertTrue(expert_policy({'path': str(vce_dir)})['subagents'])
+        self.assertFalse(expert_policy({'path': str(vdes_dir)})['subagents'])
 
         # (B) build_request & candidate_requests attach 'subagents' and skip 'native_goal'
         task_id = 'task-sub-1'

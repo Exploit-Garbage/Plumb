@@ -10,6 +10,7 @@ from plumb.executor.app_server import (
     ProtocolTimeout, TIMELY_COMPLETION_DRAIN_SECONDS, _Runtime, _Cancelled, _TimedOut,
 )
 from plumb.executor.codex import CodexError, _parse_events, _schema_directive
+from plumb.executor.output_schema import resolve_wire_output_schema
 from plumb.executor.base import ExecutorError
 from plumb.executor.host_calls import (
     FINALIZATION_STAGING_TOOLS,
@@ -70,16 +71,17 @@ STAGNATION_FINAL_NOTE = (
 
 
 def replay_terminal_content(messages, state):
-    """Reobserve completed app-server items without executing any late tool calls."""
+    """Reobserve turn starts and completed app-server items without executing late tool calls."""
     for message in messages:
         event = Notification(message)
         if (event.thread_id == state.thread_id
-                and event.method in ('item/completed', 'turn/completed')):
+                and event.method in ('turn/started', 'item/completed', 'turn/completed')):
             state.notification(message)
 
 
 class NativeGoalRuntime(_Runtime):
-    def __init__(self, transport, request, model, policy=None, *, enable_native_subagents=True):
+    def __init__(self, transport, request, model, policy=None, *, enable_native_subagents=True,
+                 output_schema_mode=None):
         self.objective = dict(request.capability_request.features.parameters).get('native_goal_objective')
         if (request.role != 'expert' or request.tool_profile != 'structured'
                 or request.output_schema is None
@@ -95,7 +97,8 @@ class NativeGoalRuntime(_Runtime):
             request = replace(request, thread_id=None, prior_tool_contract=None)
         # Automatic turns inherit the thread cwd, so bind it to this attempt before activation.
         request = replace(request, agent_dir=request.session_dir)
-        super().__init__(transport, request, model, policy, enable_native_subagents=False)
+        super().__init__(transport, request, model, policy, enable_native_subagents=False,
+                         output_schema_mode=output_schema_mode)
         self.state = NativeGoalState(request)
         self.goal_control = NativeGoalControl(self)
         self.quiescing, self.finalizing, self.cleaning = True, False, False
@@ -189,7 +192,11 @@ class NativeGoalRuntime(_Runtime):
                   'cwd': self.request.session_dir, 'permissions': 'plumb',
                   'approvalPolicy': 'never', 'runtimeWorkspaceRoots': []}
         if self.finalizing:
-            params['outputSchema'] = self.request.output_schema
+            wire_schema = resolve_wire_output_schema(
+                self.request.output_schema, mode=self.output_schema_mode,
+            )
+            if wire_schema is not None:
+                params['outputSchema'] = wire_schema
         if self.model:
             params['model'] = self.model
         self.state.starting = True
@@ -361,6 +368,10 @@ class NativeGoalRuntime(_Runtime):
                      else max(1.0, min(DEFAULT_FINALIZATION_GRACE_S, float(base_budget) * 0.5)))
             self.deadline = max(self.deadline, time.monotonic() + grace)
         self.last_turn_activity = time.monotonic()
+        if (reason == 'host_slice_budget_finalization'
+                and getattr(self.goal_control, 'created', False)
+                and self.state.active_turns()):
+            self._drain_active_turns_before_interrupt()
         self.goal_control.pause_and_stop()
         # pause_and_stop() sets quiescing=True while draining the active research turn; clear it
         # now that the paused Delivery turn is starting so bounded artifact staging is reachable.
@@ -376,6 +387,28 @@ class NativeGoalRuntime(_Runtime):
             instructions += STAGNATION_FINAL_NOTE
         self._submit_turn(instructions + '\n\n' + _schema_directive(self.request.output_schema))
         self._drain_tools()
+
+    def _drain_active_turns_before_interrupt(self, max_drain_s: float = 15.0) -> None:
+        """Pause auto-continuation and grant an in-flight turn a bounded chance to finish naturally.
+
+        Preserves honest token usage receipts when an active turn is merely finishing its post-tool
+        response; falls back to ``turn/interrupt`` in ``pause_and_stop()`` if still active after
+        ``max_drain_s`` without ever fabricating missing turn usage.
+        """
+        pause_goal = getattr(self.goal_control, 'pause_goal', None)
+        if not callable(pause_goal):
+            return
+        pause_goal()
+        now = time.monotonic()
+        budget_s = max_drain_s
+        if self.deadline is not None:
+            budget_s = min(budget_s, max(0.0, (self.deadline - now) * 0.25))
+        drain_until = now + budget_s
+        while self.state.active_turns() and time.monotonic() < drain_until:
+            if self._cancelled():
+                raise _Cancelled()
+            self._drain_tools()
+            self._poll(defer_tools=True)
 
     def _await_delivery(self):
         timely_drain_deadline = None
@@ -568,14 +601,14 @@ class NativeGoalRuntime(_Runtime):
         self.state.total = None
         self.state.usage_turns.clear()
         try:
+            # A provider can emit the terminal turn/answer while the host is already
+            # shutting the process down. Replay completed turns BEFORE replaying
+            # thread/tokenUsage/updated so NativeGoalState._usage recognizes late-drained
+            # turn IDs instead of dropping their token receipts as unknown turns.
+            replay_terminal_content(messages, self.state)
             for message in messages:
                 if message.get('method') == 'thread/tokenUsage/updated':
                     self.state.notification(message)
-            # A provider can emit the terminal answer while the host is already
-            # shutting the process down. Replaying only stateless app-server
-            # notifications lets the parser observe that completed answer without
-            # executing late tools or manufacturing any missing content.
-            replay_terminal_content(messages, self.state)
         except (CodexError, KeyError, TypeError, ValueError):
             # A malformed replay must not erase valid counters observed during cleanup.
             self.state.total, self.state.usage_turns = observed

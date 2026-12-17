@@ -23,6 +23,15 @@ def add_workspace_parsers(sub):
     restore = operations.add_parser('restore')
     restore.add_argument('backup_id')
     restore.add_argument('destination', help='New absolute directory; existing paths are rejected.')
+    prune = operations.add_parser('prune-runtime')
+    prune.add_argument('--apply', action='store_true',
+                       help='Execute deletion (dry-run preview by default).')
+    prune.add_argument('--state-only', action='store_true',
+                       help='Only clear rebuildable SQLite/log caches, keeping isolated session rollouts.')
+    prune.add_argument('--include-blocked', action='store_true',
+                       help='Also prune isolated agent runtimes for BLOCKED tasks (disables thread resume).')
+    prune.add_argument('--include-session-scratch', action='store_true',
+                       help='Also clear tmp/ and work-* scratch contents in plumb.sessions/ for irrevocably terminal tasks.')
     holds = sub.add_parser('holds').add_subparsers(dest='hold_action', required=True)
     holds_list = holds.add_parser('list')
     holds_list.add_argument('--task-id', default=None, help='Filter active holds by owner task id.')
@@ -36,6 +45,13 @@ def dispatch_workspace(service, args):
     if args.command == 'operations':
         if args.operation == 'restore':
             return service.restore(args.backup_id, args.destination)
+        if args.operation == 'prune-runtime':
+            return service.prune_runtime(
+                apply=args.apply,
+                state_only=args.state_only,
+                include_blocked=args.include_blocked,
+                include_session_scratch=args.include_session_scratch,
+            )
         return getattr(service, args.operation)()
     if args.command == 'holds':
         if args.hold_action == 'list':

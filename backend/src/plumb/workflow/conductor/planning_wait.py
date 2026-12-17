@@ -103,7 +103,7 @@ def _new_inputs(conductor, task_id, current):
             from plumb.workflow.conductor.tool_protocol_recovery import recover_protocol
 
             recover_protocol(store, conductor._ids, task_id, conductor._kernel._clock.now())
-        elif body['failure_kind'] == 'planning_rejected':
+        elif body['failure_kind'] in ('planning_rejected', 'empty_model_output', 'malformed_model_output'):
             # New evidence can require a different plan; it does not repair an executor.
             # Input delivery and acknowledgment remain owned by the ordinary Lead boundary.
             continue_planning(store, conductor._ids, task_id, conductor._kernel._clock.now(),

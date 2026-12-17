@@ -65,8 +65,24 @@ def publish_product_findings(*, store, evidence, task_id):
         chain_rows = _index_rows(evidence, task_id, chain_entries, 'chain_index.csv', 'chain_id')
         poc_rows = _index_rows(evidence, task_id, poc_entries, 'poc_index.csv', 'poc_id')
         report_rows = _report_rows(evidence, task_id, report_entries)
-        for candidates in poc_rows.values():
-            for poc in candidates:
+        for poc_id, candidates in poc_rows.items():
+            selected_pocs = candidates
+            if len(candidates) > 1:
+                selected_pocs = _disambiguate_duplicate_pocs(
+                    store, task_id, candidates, report_rows,
+                )
+                if len(selected_pocs) != 1:
+                    del_ids = sorted({c.entry.delivery.get('delivery_id', '') for c in candidates})
+                    result['unpublished_rows'].append({
+                        'poc_id': poc_id,
+                        'chain_id': candidates[0].row.get('chain_id', ''),
+                        'reason': (
+                            f'Duplicate accepted poc_id {poc_id!r}: {len(candidates)} author deliveries '
+                            f'({del_ids}) cannot be uniquely disambiguated by formal report lineage.'
+                        ),
+                    })
+                    continue
+            for poc in selected_pocs:
                 issue = None
                 finding = None
                 try:
@@ -110,7 +126,8 @@ def _accepted_deliveries(store, task_id, expert_id):
     entries = []
     for order in orders:
         if (order.expert_id != expert_id or order.work_order_id in replaced
-                or order.exit_review_for or order.expert_id.startswith('review_')):
+                or order.exit_review_for or order.expert_id.startswith('review_')
+                or getattr(order, 'research_stage', '') == 'host:limited_report'):
             continue
         delivery = _accepted_delivery(store, order)
         if delivery is not None:
@@ -163,14 +180,10 @@ def _index_rows(evidence, task_id, entries, index_path, identity):
             raise ProductFindingsError(
                 f'Accepted {entry.order.expert_id} delivery has no {index_path}.')
         rows = list(csv.DictReader(io.StringIO(
-            evidence.read_bytes(task_id, artifact['artifact_ref']).decode('utf-8'), newline='')))
+            evidence.read_bytes(task_id, artifact['artifact_ref']).decode('utf-8-sig'), newline='')))
         for row in rows:
             value = row.get(identity, '')
             rows_by_id.setdefault(value, []).append(IndexRow(row=row, entry=entry))
-    for value, rows in rows_by_id.items():
-        if len(rows) > 1:
-            raise ProductFindingsError(
-                f'Duplicate accepted {identity} {value!r}: {len(rows)} author deliveries.')
     return rows_by_id
 
 
@@ -190,28 +203,139 @@ def _report_rows(evidence, task_id, entries):
                 continue
             key = (row.get('poc_id', ''), row.get('chain_id', ''))
             mapped.setdefault(key, []).append((row, entry))
-    for key, rows in mapped.items():
-        if len(rows) > 1:
-            raise ProductFindingsError(
-                f'Duplicate accepted final report mapping {key[0]!r}/{key[1]!r}.')
     return mapped
 
 
-def _active_port_artifact_refs(store, task_id):
+def _session_bound_material_scope(store, task_id, delivery):
+    """Return exact frozen (artifact_refs, work_order_ids) from session_material_inputs_bound,
+    or None when the historical session predates frozen material binding."""
+    if store is None or not isinstance(delivery, dict):
+        return None
+    session_id = str(delivery.get('session_id') or '').strip()
+    if not session_id:
+        return None
+    source_ids = {session_id}
+    if hasattr(store, 'load_session'):
+        stored_sess = store.load_session(session_id)
+        if stored_sess is not None and getattr(stored_sess.record, 'repair_of_session_id', ''):
+            source_ids.add(stored_sess.record.repair_of_session_id)
+    events = store.list_events(task_id, kinds=('session_material_inputs_bound',))
+    event = next((row for row in reversed(events) if row.get('session_id') in source_ids), None)
+    if event is None:
+        return None
+    refs: set[str] = set()
+    wo_ids: set[str] = set()
+    for packets in (event.get('slots') or {}).values():
+        if not isinstance(packets, list):
+            continue
+        for pkt in packets:
+            if not isinstance(pkt, dict):
+                continue
+            if pkt.get('work_order_id'):
+                wo_ids.add(str(pkt['work_order_id']))
+            for item in pkt.get('artifacts') or ():
+                if isinstance(item, dict) and item.get('artifact_ref'):
+                    refs.add(str(item['artifact_ref']))
+    return refs, wo_ids
+
+
+def _fallback_port_artifact_refs(store, task_id, order):
+    """When no frozen session_material_inputs_bound event exists (legacy fixtures), resolve
+    explicit port_bindings/depends_on or unambiguous single-packet slots without blindly
+    unioning competing multi-delivery packets."""
     if store is None:
-        return set()
-    refs = set()
-    for _id, body, _rev in store._repo.list_collection('port_packets', task_id=task_id):
+        return set(), set()
+    active_by_port: dict[str, list[dict]] = {}
+    by_packet_id: dict[str, dict] = {}
+    by_wo_id: dict[str, list[dict]] = {}
+    for rec_id, body, _rev in store._repo.list_collection('port_packets', task_id=task_id):
         if body.get('status') not in ('provisional', 'accepted'):
             continue
-        for item in body.get('artifacts') or ():
+        pkt_id = str(body.get('packet_id') or rec_id)
+        by_packet_id[pkt_id] = body
+        pt = str(body.get('port_type') or '')
+        if pt:
+            active_by_port.setdefault(pt, []).append(body)
+        wo_id = str(body.get('work_order_id') or '')
+        if wo_id:
+            by_wo_id.setdefault(wo_id, []).append(body)
+
+    refs: set[str] = set()
+    wo_ids: set[str] = set()
+
+    def _collect(pkt):
+        if pkt.get('work_order_id'):
+            wo_ids.add(str(pkt['work_order_id']))
+        for item in pkt.get('artifacts') or ():
             if isinstance(item, dict) and item.get('artifact_ref'):
                 refs.add(str(item['artifact_ref']))
+
+    # 1. Explicit depends_on packets
+    for dep_id in getattr(order, 'depends_on', ()) or ():
+        for pkt in by_wo_id.get(dep_id, ()):
+            _collect(pkt)
+
+    # 2. Explicit port_bindings selectors
+    bindings = getattr(order, 'port_bindings', None) or {}
+    bound_ports: set[str] = set()
+    if isinstance(bindings, dict):
+        for selector in bindings.values():
+            selectors = [selector] if isinstance(selector, str) else list(selector) if isinstance(selector, (list, tuple)) else []
+            for sel in selectors:
+                if not isinstance(sel, str):
+                    continue
+                sel_s = sel.strip()
+                if sel_s.startswith(('from_work:', 'from:')):
+                    target_wo = sel_s.split(':', 1)[1].strip()
+                    for pkt in by_wo_id.get(target_wo, ()):
+                        _collect(pkt)
+                        bound_ports.add(str(pkt.get('port_type') or ''))
+                else:
+                    pkt = by_packet_id.get(sel_s.removeprefix('packet:').strip())
+                    if pkt is not None:
+                        _collect(pkt)
+                        bound_ports.add(str(pkt.get('port_type') or ''))
+
+    # 3. Unambiguous single-packet slots for legacy PortBus fixtures without frozen session snapshots
+    for pt, pkts in active_by_port.items():
+        if pt in bound_ports:
+            continue
+        if len(pkts) == 1:
+            _collect(pkts[0])
+    return refs, wo_ids
+
+
+def _consumed_lineage(store, task_id, order, delivery=None):
+    base_refs = set(order.inputs) | set(order.dependency_inputs)
+    base_wos = set(getattr(order, 'depends_on', ()) or ())
+    bound = _session_bound_material_scope(store, task_id, delivery)
+    if bound is not None:
+        return base_refs | bound[0], base_wos | bound[1]
+    fb_refs, fb_wos = _fallback_port_artifact_refs(store, task_id, order)
+    return base_refs | fb_refs, base_wos | fb_wos
+
+
+def _consumed_artifact_scope(store, task_id, order, delivery=None):
+    refs, _wos = _consumed_lineage(store, task_id, order, delivery=delivery)
     return refs
 
 
-def _consumed_artifact_scope(store, task_id, order):
-    return set(order.inputs) | set(order.dependency_inputs) | _active_port_artifact_refs(store, task_id)
+def _disambiguate_duplicate_pocs(store, task_id, candidates, report_rows):
+    """Resolve duplicate poc_id strictly by explicit formal report consumption lineage (fail-closed)."""
+    matched = []
+    for poc in candidates:
+        poc_id = poc.row.get('poc_id', '')
+        chain_id = poc.row.get('chain_id', '')
+        script_ref = _delivery_artifact(poc.entry.delivery, poc.row.get('script_path', ''))
+        if script_ref is None:
+            continue
+        for _rep_row, rep_entry in report_rows.get((poc_id, chain_id), ()):
+            rep_refs, rep_wos = _consumed_lineage(store, task_id, rep_entry.order, rep_entry.delivery)
+            if (poc.entry.work_order_id in rep_wos
+                    or script_ref['artifact_ref'] in rep_refs):
+                matched.append(poc)
+                break
+    return matched
 
 
 def _has_stale_upstream_packet(store, task_id, work_order_ids):
@@ -324,14 +448,33 @@ def _build_finding(*, store=None, evidence, task_id, product_id, roots, chain_ro
     if row.get('status') != 'stable_artifact' or row.get('stability_result') != '3_of_3':
         return FindingCandidate('not a stable 3-of-3 PoC artifact')
 
+    poc_scope, poc_wos = _consumed_lineage(store, task_id, poc.entry.order, poc.entry.delivery)
     all_chain_candidates = list(chain_rows.get(chain_id, ()))
-    chain_candidates = [
-        candidate for candidate in all_chain_candidates
-        if (not poc.entry.depends_on or candidate.entry.work_order_id in poc.entry.depends_on)
-    ]
-    if not chain_candidates and len(all_chain_candidates) == 1:
-        chain_candidates = all_chain_candidates
+    if len(all_chain_candidates) > 1:
+        chain_candidates = [
+            candidate for candidate in all_chain_candidates
+            if (
+                candidate.entry.work_order_id in poc_wos
+                or (
+                    (_delivery_artifact(candidate.entry.delivery, 'chain_index.csv') or {}).get('artifact_ref')
+                    in poc_scope
+                )
+            )
+        ]
+    else:
+        chain_candidates = [
+            candidate for candidate in all_chain_candidates
+            if (not poc.entry.depends_on or candidate.entry.work_order_id in poc.entry.depends_on)
+        ]
+        if not chain_candidates and len(all_chain_candidates) == 1:
+            chain_candidates = all_chain_candidates
     if len(chain_candidates) != 1:
+        if len(all_chain_candidates) > 1:
+            del_ids = sorted({c.entry.delivery.get('delivery_id', '') for c in all_chain_candidates})
+            return FindingCandidate(
+                f'Duplicate accepted chain_id {chain_id!r}: {len(all_chain_candidates)} author deliveries '
+                f'({del_ids}) cannot be uniquely disambiguated by PoC lineage'
+            )
         return FindingCandidate(f'PoC does not identify exactly one accepted chain for {chain_id!r}')
     chain = chain_candidates[0].row
     if chain.get('auth_mode') != 'unauth_rce':
@@ -388,12 +531,11 @@ def _build_finding(*, store=None, evidence, task_id, product_id, roots, chain_ro
     if (repro_ref is None or evidence_ref is None or final_report_ref is None
             or report_json_ref is None):
         return FindingCandidate('complete PoC or final-report files are missing')
-    report_scope = _consumed_artifact_scope(store, task_id, report_entry.order)
+    report_scope = _consumed_artifact_scope(store, task_id, report_entry.order, report_entry.delivery)
     if not {script_ref['artifact_ref'], repro_ref['artifact_ref'],
             evidence_ref['artifact_ref']}.issubset(report_scope):
         return FindingCandidate('final report did not consume the selected PoC delivery bytes')
 
-    poc_scope = _consumed_artifact_scope(store, task_id, poc.entry.order)
     chain_bundle, chain_issue = _resolve_chain_report_and_json(
         evidence=evidence,
         task_id=task_id,

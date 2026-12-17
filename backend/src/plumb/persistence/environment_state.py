@@ -59,7 +59,8 @@ def invalidate(store, ids, task_id, reason, *, blocked=False, material_changed=F
         if state is None or (state['status'] != 'ready' and not blocked and not material_changed):
             return
         state = {**state, 'stage': 'readiness', 'status': 'blocked' if blocked else 'planned',
-                 'generation': state['generation'] + 1, 'verification': None, 'blockers': [reason]}
+                 'generation': state['generation'] + 1, 'verification': None, 'blockers': [reason],
+                 'invalidated_reason': reason, 'needs_reverify': True}
         if lead_managed(state):
             state.update(stage='environment_observations', status='observed', blockers=[])
         if material_changed:

@@ -95,12 +95,16 @@ class EffectiveTagsAndEnvironmentHoldTest(unittest.TestCase):
         )
 
     def test_local_frozen_static_and_public_work_are_not_blocked_by_shared_hold(self):
-        static = replace(self._work('wo-static', 'arch_analyst', 'lab:static'),
+        from unittest.mock import patch
+        import plumb.kernel.effective_tags as effective_tags_mod
+
+        static = replace(self._work('wo-static', 'vuln_code_exec', 'lab:static'),
                          inputs=('frozen-local-evidence',))
-        public = self._work('wo-public', 'intel_scout', 'lab:static')
-        self.assertEqual(repair_hold_refusal(self.store, static), None)
-        self.assertEqual(repair_hold_refusal(self.store, public), None)
-        self.assertEqual(effective_tags_for(public), (PUBLIC_INTELLIGENCE_ONLY,))
+        public = self._work('wo-public', 'public_intel_fixture', 'lab:static')
+        with patch.object(effective_tags_mod, 'PUBLIC_INTELLIGENCE_EXPERTS', frozenset(('public_intel_fixture',))):
+            self.assertEqual(repair_hold_refusal(self.store, static), None)
+            self.assertEqual(repair_hold_refusal(self.store, public), None)
+            self.assertEqual(effective_tags_for(public), (PUBLIC_INTELLIGENCE_ONLY,))
 
     def test_static_material_work_does_not_wait_for_a_shared_hold(self):
         static = self._work('wo-unfrozen-static', 'arch_analyst', 'lab:static')

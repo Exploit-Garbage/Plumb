@@ -7,6 +7,8 @@ from pathlib import Path
 
 from plumb.kernel import statuses
 from plumb.adapters.decompilers import configuration
+from plumb.executor.codex_environment import inspect_codex_home_mode
+from plumb.persistence.agent_runtime_gc import measure_workspace_storage, prune_workspace_runtime
 from plumb.persistence.dialogue_state import turn_owns_execution
 from plumb.service.operations_restore import restored_dialogue_row
 
@@ -22,15 +24,46 @@ def doctor(service):
         'docker': 'docker', 'javap': 'javap', 'ssh': 'ssh'}.items()}
     static = {kind: {'configuration': config, 'blocked_reason': reason}
               for kind in ('jar_decompile', 'elf_decompile') for config, reason in [configuration(kind)]}
+    storage = measure_workspace_storage(store, service._evidence)
+    codex_home = inspect_codex_home_mode(provider=getattr(service._kernel._executor, 'provider', None))
     return {'database': str(store._repo.path), 'schema_version': schema, 'integrity': integrity,
             'inflight': inflight, 'capacity': {'used': len(inflight), 'limit': 4}, 'tools': tools,
-            'static_tools': static,
+            'static_tools': static, 'storage': storage, 'codex_home': codex_home,
             'resources': [body for _id, body, _rev in store._repo.list_collection('application_resources')
                           if not body['cleanup_confirmed']],
             'audit': [body for _id, body, _rev in store._repo.list_collection('operations_audit')],
             'limitations': ['No model, daemon, remote-node or executable probe was run.',
                             'ELF decompilation requires the externally provisioned licensed tool.'],
             'simulation': True}
+
+
+def prune_runtime(service, *, apply=False, state_only=False, include_blocked=False,
+                  include_session_scratch=False):
+    result = prune_workspace_runtime(
+        service._store,
+        service._evidence,
+        apply=apply,
+        state_only=state_only,
+        include_blocked=include_blocked,
+        include_session_scratch=include_session_scratch,
+    )
+    payload = {**result, 'simulation': True}
+    if apply:
+        audit_summary = {
+            'applied': True,
+            'state_only': bool(state_only),
+            'include_blocked': bool(include_blocked),
+            'include_session_scratch': bool(include_session_scratch),
+            'pruned_agents': payload['pruned_agents'],
+            'reclaimed_runtime_bytes': payload['reclaimed_runtime_bytes'],
+            'session_scratch_pruned_dirs': payload['session_scratch_pruned_dirs'],
+            'session_scratch_reclaimed_bytes': payload['session_scratch_reclaimed_bytes'],
+            'total_reclaimed_bytes': payload['total_reclaimed_bytes'],
+            'skipped_count': payload['skipped_count'],
+        }
+        with service._store.transaction() as transaction:
+            _audit(transaction, service._ids, 'prune_runtime', audit_summary)
+    return payload
 
 
 def _tool(executable):

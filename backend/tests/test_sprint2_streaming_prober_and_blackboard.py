@@ -443,7 +443,7 @@ class Sprint2StreamingProberAndBlackboardTests(unittest.TestCase):
             wo_static = _mk_wo('wo-fa', 'free_auditor', 'inst-1')
             wo_validator = _mk_wo('wo-val', 'review_attack_validator', 'inst-1')
             wo_surf_1 = _mk_wo('wo-s1', 'surface_mapper', 'inst-1')
-            wo_surf_2 = _mk_wo('wo-s2', 'onboarding', 'inst-1')
+            wo_surf_2 = _mk_wo('wo-s2', 'surface_mapper', 'inst-1')
             wo_surf_3 = _mk_wo('wo-s3', 'surface_mapper', 'inst-1')
 
             sess_dp = _mk_inflight('sess-dp', wo_dp)
@@ -726,12 +726,34 @@ class Sprint2StreamingProberAndBlackboardTests(unittest.TestCase):
                 }),
                 encoding='utf-8',
             )
+            (sess_dir / 'inputs' / '_port_manifest.json').write_text(
+                json.dumps({
+                    'slots': {
+                        'extracted_tree': {
+                            'port_type': 'ExtractedTree',
+                            'packets': [{
+                                'mount_prefix': 'inputs/extracted_tree',
+                                'files': [{'relative_path': 'extraction_location.json'}],
+                            }],
+                        },
+                        'restored_source': {
+                            'port_type': 'RestoredSourceTree',
+                            'packets': [{
+                                'mount_prefix': 'inputs/restored_source/a1',
+                                'files': [{'relative_path': 'location.json'}],
+                            }],
+                        },
+                    },
+                }),
+                encoding='utf-8',
+            )
             captured = {}
             fake_lab = SimpleNamespace(
                 process=lambda tid, args, **kw: captured.update(tid=tid, args=args, **kw) or {'status': 'succeeded'},
             )
             host_tools = HostTools.__new__(HostTools)
             host_tools.store = store
+            host_tools.ids = ids
             host_tools.lab = fake_lab
             host_tools._work = lambda _req: wo
             host_tools._output = lambda *a, **kw: None

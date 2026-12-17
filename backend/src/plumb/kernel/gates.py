@@ -229,7 +229,9 @@ def _expert_outcome(delivery, work, artifacts, evidence, task_id, *, static_chec
     if (has_port_bus(store, task_id) and work.expert_id in EXPERT_IO_REGISTRY
             and artifacts and not work.exit_review_for
             and work.acceptance_scope != 'delivery_repair'):
-        port_errors = validate_expert_outputs(work.expert_id, artifacts, evidence, task_id)
+        port_errors = validate_expert_outputs(
+            work.expert_id, artifacts, evidence, task_id, store=store, work=work,
+        )
         if port_errors:
             return GateOutcome(PARTIAL, '\n'.join(port_errors), checks)
     has_inventory_gaps = is_inventory_handoff_extraction(work) and (

@@ -56,17 +56,41 @@ def protocol_outcome(store, evidence, session, result, diagnostics, content_prob
         if outcome := correction_outcome(store, evidence, work, session, result, diagnostics):
             return outcome
         state = record_format_failure(store, evidence, session, result, diagnostics)
+        normalized_checks = _protocol_checks(diagnostics)
         if state['state'] == 'contract_rejected':
             # A wrong frozen ID or forbidden audit field needs the same owner's corrected reply,
             # not a format-only session or a verdict against the author's underlying research.
-            return gates.GateOutcome(gates.BLOCKED, state['reason'], checks=tuple(diagnostics),
+            return gates.GateOutcome(gates.BLOCKED, state['reason'], checks=normalized_checks,
                                      protocol_rejected=True)
         if state['state'] == 'content_rejected' and not store.load_work_order(session.work_order_id).record.exit_review_for:
-            return gates.GateOutcome(gates.BLOCKED, state['reason'], checks=tuple(diagnostics))
+            return gates.GateOutcome(gates.BLOCKED, state['reason'], checks=normalized_checks)
         return gates.GateOutcome(gates.BLOCKED, state['reason'],
-                                 checks=tuple(diagnostics), format_state=state['state'])
+                                 checks=normalized_checks, format_state=state['state'])
     finish_format(store, session, content_problem=content_problem)
     return None
+
+
+def _protocol_checks(diagnostics):
+    rows = []
+    for diag in diagnostics:
+        if isinstance(diag, dict):
+            path = str(diag.get('path') or diag.get('code') or '$')
+            reason = str(diag.get('message') or diag.get('reason') or diag.get('code') or 'delivery protocol error')
+            rows.append({
+                **diag,
+                'gate_id': diag.get('gate_id') or 'delivery_protocol',
+                'item_id': diag.get('item_id') or path,
+                'verdict': diag.get('verdict') or 'unmet',
+                'reason': reason,
+                'check_kind': diag.get('check_kind') or 'schema',
+                'semantic_review_required': bool(diag.get('semantic_review_required', False)),
+            })
+        else:
+            rows.append({
+                'gate_id': 'delivery_protocol', 'item_id': '$', 'verdict': 'unmet',
+                'reason': str(diag), 'check_kind': 'schema', 'semantic_review_required': False,
+            })
+    return tuple(rows)
 
 
 def _content_rejection(store, session, reason):

@@ -2,7 +2,10 @@
 
 from dataclasses import replace
 
-from plumb.contracts.environment import work_purpose
+from plumb.contracts.deployment_policy import lead_managed
+from plumb.contracts.environment import (
+    DYNAMIC_EXPERTS, ENVIRONMENT_EXPERTS, environment_for, work_purpose,
+)
 from plumb.contracts.plan import ProposedWorkOrder
 from plumb.kernel import statuses
 from plumb.kernel.runtime_prerequisites import RUNTIME_PREREQUISITE_WAIT
@@ -10,6 +13,75 @@ from plumb.workflow.conductor.gate import ACCEPTED, REJECTED, ProposalVerdict
 
 ACTIVE = frozenset({statuses.PENDING, statuses.RUNNING, statuses.WAITING, statuses.PAUSED})
 REUSABLE = frozenset({statuses.PENDING, statuses.RUNNING, statuses.WAITING})
+_TRANSIENT_HOST_WAITS = frozenset({
+    'host_control',
+    'exit_gate_review',
+    'format_repair',
+    'inflight_static_audit',
+    'lab_cleanup',
+})
+
+
+def _effective_purpose(store, task_id, proposal):
+    if proposal.purpose:
+        return proposal.purpose
+    if proposal.profile_id in ENVIRONMENT_EXPERTS:
+        return 'environment'
+    state = environment_for(store, task_id) if store is not None and hasattr(store, '_repo') else None
+    if state is not None and not lead_managed(state):
+        return 'dynamic' if proposal.profile_id in DYNAMIC_EXPERTS else 'static'
+    return ''
+
+
+def _is_actively_unblocking_order(w) -> bool:
+    return (
+        w.status in (statuses.PENDING, statuses.RUNNING)
+        or (w.status == statuses.WAITING and w.waiting_for in _TRANSIENT_HOST_WAITS)
+    )
+
+
+def _has_active_unblocking_producer(store, task_id, work) -> bool:
+    upstream_ids = list(work.depends_on)
+    for dep_row in (getattr(work, 'material_dependencies', ()) or ()):
+        if isinstance(dep_row, dict) and dep_row.get('work_order_id'):
+            upstream_ids.append(dep_row['work_order_id'])
+    for dep_id in upstream_ids:
+        dep = store.load_work_order(dep_id)
+        if dep is not None and dep.record.status != statuses.COMPLETED:
+            return True
+    orders = [row.record for row in store.list_work_orders(task_id)]
+    if any(
+        not w.exit_review_for
+        and w.work_order_id != work.work_order_id
+        and (
+            work_purpose(w) == 'environment'
+            or w.expert_id in ENVIRONMENT_EXPERTS
+            or w.expert_id == 'extractor'
+        )
+        and _is_actively_unblocking_order(w)
+        for w in orders
+    ):
+        return True
+    if hasattr(store, '_repo'):
+        for _, req, _ in store._repo.list_collection('prerequisite_requests', task_id=task_id):
+            if (req.get('consumer_work_order_id') == work.work_order_id
+                    and not req.get('superseded_by')
+                    and req.get('status') in ('queued', 'running', 'awaiting_resume')):
+                return True
+        from plumb.kernel.repair_graph import ACTIVE_RESOLVER_STATUSES
+        from plumb.kernel.runtime_prerequisites import pending_runtime_gaps
+
+        for gap in pending_runtime_gaps(store, task_id):
+            if gap.get('consumer_work_order_id') != work.work_order_id:
+                continue
+            if gap.get('resolver_status') in ACTIVE_RESOLVER_STATUSES:
+                return True
+            resolver_id = gap.get('resolver_work_order_id')
+            if resolver_id:
+                res = store.load_work_order(resolver_id)
+                if res is not None and _is_actively_unblocking_order(res.record):
+                    return True
+    return False
 
 
 def inherit_reuse(store, task_id, proposal):
@@ -86,7 +158,13 @@ def reuse_problem(
     work = stored.record
     if work.status not in REUSABLE:
         return 'Only pending, waiting or running work can be reused; terminal work stays closed.'
-    changed = [name for name, value in _contract(work).items() if getattr(proposal, name) != value]
+    changed = []
+    for name, value in _contract(work).items():
+        actual = getattr(proposal, name)
+        if name == 'purpose' and not actual:
+            actual = _effective_purpose(store, task_id, proposal)
+        if actual != value:
+            changed.append(name)
     if changed:
         return ('Reuse changes existing contract fields: ' + ', '.join(changed) + '. '
                 'Queued work runs automatically; omit it, or use the documented empty reference '
@@ -123,11 +201,30 @@ def reuse_problem(
             'input_resolutions when new operator input exists, or dispatch independently ready '
             'branches from port_planner_view instead.'
         )
+    if (
+        work.status == statuses.WAITING
+        and work.waiting_for not in ('external_input', *_TRANSIENT_HOST_WAITS)
+        and work.work_order_id not in resolving_work_ids
+        and not has_other_executable_work
+        and not _has_active_unblocking_producer(store, task_id, work)
+    ):
+        from plumb.kernel.environment_dispatch import dispatch_block_reason
+
+        block_text = dispatch_block_reason(store, work)
+        if block_text:
+            return (
+                f'Work order {work.work_order_id} is WAITING({work.waiting_for or "dependency"}) '
+                f'with no active upstream producer to unblock it ({block_text}); reusing it alone '
+                'is a no-op that does NOT execute or unblock it. Omit it (next_work_orders=[]), '
+                'resolve the underlying gate or prerequisite, or dispatch an independently ready '
+                'branch from port_planner_view instead.'
+            )
     return ''
 
 
 def active_conflict(store, task_id, proposal, admitted, *, resolver_consumers=()):
     active = [row.record for row in store.list_work_orders(task_id) if row.record.status in ACTIVE]
+    proposal_scope = _scope(proposal, store=store, task_id=task_id)
     for work in active:
         if work.work_order_id == proposal.replacement_of:
             continue  # The replacement gate has already checked this exact predecessor.
@@ -135,7 +232,7 @@ def active_conflict(store, task_id, proposal, admitted, *, resolver_consumers=()
                 and work.status == statuses.WAITING
                 and work.waiting_for == RUNTIME_PREREQUISITE_WAIT):
             continue
-        if (work.expert_id, work_purpose(work), frozenset(work.targets), work.operation) != _scope(proposal):
+        if (work.expert_id, work_purpose(work), frozenset(work.targets), work.operation) != proposal_scope:
             continue
         if _distinct_prober_bindings(work.expert_id, work.port_bindings, proposal.port_bindings):
             continue
@@ -144,14 +241,15 @@ def active_conflict(store, task_id, proposal, admitted, *, resolver_consumers=()
     for previous in admitted:
         if _distinct_prober_bindings(previous.profile_id, previous.port_bindings, proposal.port_bindings):
             continue
-        if _scope(previous) == _scope(proposal) and not _independent(
+        if _scope(previous, store=store, task_id=task_id) == proposal_scope and not _independent(
                 proposal, previous.goal, previous.acceptance):
             return _conflict_reason('an earlier proposal in this plan')
     return ''
 
 
-def _scope(proposal):
-    return proposal.profile_id, proposal.purpose, frozenset(proposal.targets), proposal.operation
+def _scope(proposal, *, store=None, task_id=None):
+    purpose = _effective_purpose(store, task_id, proposal) if store is not None and task_id else proposal.purpose
+    return proposal.profile_id, purpose, frozenset(proposal.targets), proposal.operation
 
 
 def _independent(proposal, goal, acceptance):

@@ -153,11 +153,14 @@ def _finish(store, evidence, ids, task_id, resume, receipts, cleanup, max_attemp
         transaction.save_task(Stored(task.record.with_status(state), task.revision))
         if confirmed:
             _close_invocations(transaction, task_id)
+            _confirm_released_failure_cleanups(transaction, task_id)
         if state == statuses.RUNNING:
             if reconcile_callback is not None:
                 reconcile_callback(transaction, task_id)
             _requeue_cancelled(transaction, task_id, max_attempts)
-            recover_startup_failures(transaction, evidence, task_id, now, explicit_resume=bool(resume))
+            recover_startup_failures(
+                transaction, evidence, task_id, now, explicit_resume=bool(resume), ids=ids,
+            )
             from plumb.workflow.conductor.plan_correction import release_running_correction
 
             release_running_correction(transaction, task_id, only_dead_session=True)
@@ -169,6 +172,10 @@ def _finish(store, evidence, ids, task_id, resume, receipts, cleanup, max_attemp
             from plumb.service.environment_hold_settlement import reconcile_holds
 
             reconcile_holds(transaction, ids, task_id)
+    if confirmed:
+        from plumb.persistence.agent_runtime_gc import prune_task_runtimes_on_settle
+
+        prune_task_runtimes_on_settle(store, evidence, task_id)
     return _audit(store, evidence, ids, task_id, {
         'recovered': confirmed, 'resumed': state == statuses.RUNNING, 'status': state,
         'cleanup_confirmed': confirmed, 'attempts': receipts, 'resources': cleanup,
@@ -178,12 +185,14 @@ def _finish(store, evidence, ids, task_id, resume, receipts, cleanup, max_attemp
 def _requeue_cancelled(store, task_id, max_attempts):
     # A live worker can observe the takeover fence and settle before recovery gets its lock.
     # Its cancelled order still represents interrupted work; explicit stop was excluded above.
+    from plumb.kernel.runtime_recovery import DEDUP_AUTO_VERIFY_REASON
+
     superseded = replacements(store, task_id)
     for work in store.list_work_orders(task_id):
         if work.record.status not in (statuses.CANCELLED, statuses.PAUSED):
             continue
-        # A replacement cancellation is a finished routing decision, not interrupted execution.
-        if work.record.work_order_id in superseded:
+        # A replacement or deduplication cancellation is a finished routing decision, not interrupted execution.
+        if work.record.work_order_id in superseded or work.record.wait_reason == DEDUP_AUTO_VERIFY_REASON:
             continue
         state = (statuses.PENDING if attempt_failures(store, work.record) < max_attempts
                  else statuses.BLOCKED)
@@ -222,6 +231,16 @@ def _takeover_interrupted(store, task_id):
         if prior != statuses.CANCELLED:
             return prior in (statuses.RUNNING, statuses.CANCELLING)
     return False
+
+
+def _confirm_released_failure_cleanups(store, task_id):
+    """Once full task cleanup is confirmed, mark already-released failed sessions so
+    continue_failed_work and replacement_of are no longer blocked by stale cleanup state."""
+    from plumb.kernel.records import Session
+
+    for _identifier, body, _revision in store._repo.list_collection('sessions', task_id=task_id):
+        if body.get('status') == statuses.SESSION_BLOCKED:
+            confirm_recovery_cleanup(store, Session.from_dict(body))
 
 
 def _close_invocations(store, task_id):

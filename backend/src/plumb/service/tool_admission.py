@@ -35,6 +35,8 @@ def prepare_call(host, request, name, args, call_id, key, owner, effect, executi
         work = store.load_work_order(owner.work_order_id).record
         try:
             diagnostic = host._fixed_diagnostic(store, work, owner.session_id, name, args)
+            if name == 'plumb_lab_run' and hasattr(host, 'lab') and hasattr(host.lab, 'validate_run_args'):
+                host.lab.validate_run_args(request.task_id, args, context=owner)
         except PreparationEvidenceError as error:
             reply = refused(host, store, owner, name, args, call_id, domain_refusal(error))
             return {'refusal': {**reply, 'validation': error.validation}}
@@ -76,6 +78,9 @@ def finish_refusal(host, request, name, args, call_id, key, effect, execution_id
         store._repo.save('host_tool_calls', key, {**prior, 'status': 'finished',
             'result': result, 'raw_result': result, 'invoked_at': None,
             'remote_call_started': False}, revision)
+        from plumb.service.environment_changes import release_completed_call_hold
+
+        release_completed_call_hold(store, host.ids, request.task_id, call_id)
         return result
 
     return host._retry_persistence(settle, phase='host_tool_preinvoke_refusal',

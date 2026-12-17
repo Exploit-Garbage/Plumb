@@ -34,16 +34,21 @@ def dispatch_block_reason(store, work):
         return ''
     purpose = work_purpose(work)
     phase = environment_phase(work, state)
-    if reason := research_order_reason(state, purpose):
+    if reason := research_order_reason(state, purpose, work=work):
         return reason
     if purpose == 'dynamic' and work.expert_id == 'api_extractor':
         return '接口提取只读代码、配置与既有证据；运行验证应由 dynamic_prober 承担。'
+    if isolated_planning(state):
+        if purpose == 'dynamic' and state['status'] != 'ready':
+            return '等待目标服务通过实际就绪检查，再开始动态研究。'
+        return ''
     if purpose == 'dynamic' and (not state or state['status'] != 'ready'
                                  or compatibility_status(state) != 'compatible'):
         return '等待目标服务通过实际就绪检查，再开始动态研究。'
     if purpose == 'dynamic' and state and (reason := plan_review_reason(store, state)):
         return reason
     if (purpose == 'static' and state and not state['material_ready']
+            and getattr(work, 'expert_id', '') != 'extractor'
             and not getattr(work, 'material_requirements', ())
             and getattr(work, 'production_kind', '') != 'preparation_plan'):
         return '等待材料准备完成并确认文件可读取，再开始静态研究。'

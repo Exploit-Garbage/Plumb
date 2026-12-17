@@ -26,7 +26,7 @@ def request_verification(store, ids, task_id, report, *, evidence=None):
     from plumb.workflow.conductor import goal
 
     with store.transaction() as transaction:
-        if not _request_ready(transaction, task_id):
+        if not _request_ready(transaction, task_id, evidence=evidence):
             return False
         previous = goal._latest_request(transaction, task_id)
         if previous and previous.get('protocol') == LEGACY_PROTOCOL and _current(transaction, task_id, previous):
@@ -47,7 +47,8 @@ def request_verification(store, ids, task_id, report, *, evidence=None):
         if previous and previous_inputs == list(inputs) and previous['epoch'] == epoch:
             if (previous.get('authority', authority(task)) == authority(task)
                     and previous.get('source_packets', ports) == ports
-                    and previous.get('process_facts') == facts):
+                    and _facts_without_publication(previous.get('process_facts'))
+                    == _facts_without_publication(facts)):
                 return _recover(transaction, ids, task_id, previous, evidence)
         _create_verification(transaction, ids, task, originals, facts, ports, epoch, protocol, evidence)
         return True
@@ -84,7 +85,7 @@ def _process_facts(store, task_id):
 
 
 def _report_ready(store, ids, task_id, evidence):
-    from plumb.kernel.limited_report import ensure_request
+    from plumb.kernel.limited_report import PURPOSE_CLOSURE_REPORT, ensure_request
     from plumb.kernel.report_closure import report_state
     from plumb.workflow.conductor.convergence import product_report_required
 
@@ -92,12 +93,15 @@ def _report_ready(store, ids, task_id, evidence):
         return True, False
     if report_state(store, task_id)['reviewed']:
         return True, False
-    request = ensure_request(store, ids, evidence, task_id,
-        'The product research needs an exact independently reviewed report before original-Goal assessment.')
+    request = ensure_request(
+        store, ids, evidence, task_id,
+        'The product research needs an exact independently reviewed report before original-Goal assessment.',
+        purpose=PURPOSE_CLOSURE_REPORT,
+    )
     return False, bool(request)
 
 
-def _request_ready(store, task_id):
+def _request_ready(store, task_id, *, evidence=None):
     from plumb.kernel.limited_report import family_ids
     from plumb.workflow.conductor import goal
 
@@ -107,7 +111,8 @@ def _request_ready(store, task_id):
         return False
     orders = [row.record for row in store.list_work_orders(task_id)]
     if _active_work(store, task_id, allow_optional=True):
-        return False
+        if not _can_arbitrate_exploratory_waits(store, task_id, evidence=evidence):
+            return False
     plan = latest_plan(store, task_id)
     if plan is None:
         return False
@@ -168,20 +173,42 @@ def _current(store, task_id, request):
         return True  # Interpret old receipts by their original epoch contract.
     task = store.load_task(task_id).record
     if request['protocol'] == PROTOCOL:
+        closed_wait_ids = {
+            row['work_order_id']
+            for row in store.list_events(task_id, kinds=('exploratory_wait_closed_on_goal_verified',))
+            if row.get('goal_verification_work_order_id') == request['work_order_id']
+            and row.get('work_order_id')
+        }
         return (request['authority'] == authority(task)
                 and request['raw_inputs'] == list(raw_inputs(store, task_id))
-                and _research_process(request['process_facts']) == _research_process(_process_facts(store, task_id))
+                and _research_process(request['process_facts'], closed_wait_ids=closed_wait_ids)
+                == _research_process(_process_facts(store, task_id), closed_wait_ids=closed_wait_ids)
                 and request['source_packets'] == _source_packets(store, task_id, request['raw_inputs']))
     return (request['authority'] == authority(task)
             and request['inputs'] == list(raw_inputs(store, task_id, version=1))
             and request['source_packets'] == _source_packets(store, task_id, request['inputs']))
 
 
-def _research_process(facts):
-    # Cleanup has its own live completion gate. Later operator cleanup does not
-    # withdraw an assessment of the frozen research; a valid negative may still
-    # request a new snapshot when these independently recorded facts change.
-    return {key: value for key, value in facts.items() if key != 'cleanup'}
+def _facts_without_publication(facts):
+    if not isinstance(facts, dict):
+        return facts
+    return {key: value for key, value in facts.items() if key != 'publication'}
+
+
+def _research_process(facts, *, closed_wait_ids=()):
+    # Cleanup and 0day publication each have their own independent lifecycle.
+    # Later operator cleanup or post-Goal publication/retry must never withdraw
+    # or invalidate an assessment of the frozen research; a valid negative may
+    # still request a new snapshot when independently recorded research facts change.
+    # Exploratory waits atomically closed by this exact Goal verification settle
+    # into CANCELLED without invalidating the assessment that closed them.
+    projected = {key: value for key, value in facts.items() if key not in ('cleanup', 'publication')}
+    if closed_wait_ids and isinstance(projected.get('unresolved_waits'), list):
+        projected['unresolved_waits'] = [
+            row for row in projected['unresolved_waits']
+            if not (isinstance(row, dict) and row.get('work_order_id') in closed_wait_ids)
+        ]
+    return projected
 
 
 def _source_packets(store, task_id, inputs):
@@ -224,6 +251,8 @@ def settle_verification(store, ids, task_id, *, evidence=None):
         if not (met and current and _completion_ready(transaction, task_id, evidence,
                                                       protocol=request.get('protocol'))):
             return False
+        _close_exploratory_waits_on_goal_verified(transaction, ids, task_id, work.work_order_id,
+                                                  delivery['delivery_id'], evidence=evidence)
         transaction.save_task(Stored(task.record.with_status(statuses.COMPLETED), task.revision))
         goal._record(transaction, ids, task_id, goal.VERIFIED, work_order_id=work.work_order_id,
                      delivery_id=delivery['delivery_id'], criteria=list(task.record.goal_criteria))
@@ -251,7 +280,8 @@ def _completion_ready(store, task_id, evidence, *, protocol=None):
     if any(row.record.task_id == task_id for row in store.list_inflight_sessions()):
         return False
     if _active_work(store, task_id, allow_optional=protocol == PROTOCOL):
-        return False
+        if not (protocol == PROTOCOL and _can_arbitrate_exploratory_waits(store, task_id, evidence=evidence)):
+            return False
     return cleanup_confirmed(store, task_id, evidence, include_applications=protocol != PROTOCOL)
 
 
@@ -262,6 +292,84 @@ def _active_work(store, task_id, *, allow_optional):
     return any(work.status in ACTIVE and not is_nonblocking_optional_wait(
         store, task_id, work, has_report_bundle=has_report)
         for work in (row.record for row in store.list_work_orders(task_id)))
+
+
+def _exploratory_runtime_wait_orders(store, task_id, *, evidence=None):
+    """Return exploratory waiting work orders that may be independently arbitrated by read-only
+    host:goal_verification, or None when any pending/running work or hard_wait still blocks."""
+    from plumb.kernel.runtime_prerequisites import RUNTIME_PREREQUISITE_WAIT
+    from plumb.workflow.conductor.convergence import has_accepted_report_bundle, is_nonblocking_optional_wait
+    from plumb.workflow.conductor.repair_resolution import repair_candidates
+
+    has_report = has_accepted_report_bundle(store, task_id)
+    if not has_report:
+        return None
+    orders = [row.record for row in store.list_work_orders(task_id)]
+    if any(work.status in (statuses.PENDING, statuses.RUNNING) for work in orders):
+        return None
+    eligible_wait_ids = {
+        row['work_order_id'] for row in repair_candidates(store, task_id, evidence=evidence)
+        if row.get('accepted_candidates')
+    }
+    exploratory = []
+    for work in orders:
+        if work.status != statuses.WAITING:
+            continue
+        if is_nonblocking_optional_wait(store, task_id, work, has_report_bundle=True):
+            continue
+        if work.waiting_for != RUNTIME_PREREQUISITE_WAIT:
+            return None  # Hard wait (external_input, host_control, prerequisite, format, exit_gate).
+        if work.work_order_id in eligible_wait_ids:
+            return None  # An eligible repair candidate exists; Lead must assess it first.
+        exploratory.append(work)
+    return exploratory
+
+
+def _can_arbitrate_exploratory_waits(store, task_id, *, evidence=None):
+    """Narrow gate: allow read-only host:goal_verification when formal report is reviewed,
+    Lead recommended stop (without rejection), no pending/running/hard_wait exists, and only
+    unresolvable exploratory runtime_prerequisite_gap waits remain."""
+    plan = latest_plan(store, task_id)
+    if not (plan and plan.get('stop_recommendation') and not plan.get('rejected')):
+        return False
+    if any(row.record.task_id == task_id for row in store.list_inflight_sessions()):
+        return False
+    exploratory = _exploratory_runtime_wait_orders(store, task_id, evidence=evidence)
+    return bool(exploratory)
+
+
+def _close_exploratory_waits_on_goal_verified(store, ids, task_id, goal_wo_id, goal_del_id, *, evidence=None):
+    """Inside the goal_verified transaction, atomically settle remaining exploratory waiting
+    branches to CANCELLED (preserving unresolved coverage; never marking criteria met)."""
+    exploratory = _exploratory_runtime_wait_orders(store, task_id, evidence=evidence)
+    if not exploratory:
+        return
+    reason = (
+        f'Exploratory runtime_prerequisite_gap wait closed after independent original-Goal '
+        f'verification ({goal_wo_id}/{goal_del_id}); branch criteria remain unresolved.'
+    )
+    for work in exploratory:
+        stored = store.load_work_order(work.work_order_id)
+        if stored is None or stored.record.status != statuses.WAITING:
+            continue
+        updated = replace(
+            stored.record,
+            status=statuses.CANCELLED,
+            waiting_for='',
+            wait_reason=reason,
+            wait_generation=None,
+        )
+        store.save_work_order(Stored(updated, stored.revision))
+        store.append_event(ids.mint('evt'), {
+            'kind': 'exploratory_wait_closed_on_goal_verified',
+            'task_id': task_id,
+            'work_order_id': work.work_order_id,
+            'goal_verification_work_order_id': goal_wo_id,
+            'goal_verification_delivery_id': goal_del_id,
+            'reason': reason,
+            'criteria_marked_met': False,
+            'simulation': True,
+        })
 
 
 def goal_summary(store, task_id):
@@ -300,7 +408,7 @@ def _current_feedback(store, task_id, delivery):
     for event in store.list_events(task_id):
         if event.get('kind') == 'recovery' and event.get('resumed'):
             feedback = None
-        elif event.get('kind') in ('goal_blocked', 'goal_no_action', RESULT):
+        elif event.get('kind') == RESULT:
             feedback = event['reason']
     return feedback or (delivery['reason'] if delivery else None)
 

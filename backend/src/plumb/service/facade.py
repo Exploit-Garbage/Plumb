@@ -282,11 +282,43 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         """Poll task standing and file metadata without the report's coverage or artifact reads."""
         from plumb.service.research_start import research_start_summary
         from plumb.service.stage_deliveries import stage_deliveries
+        from plumb.kernel.publication_status import PUBLICATION_EVENTS, publication_status
+        from plumb.service.public_summary import _environment as public_environment
+        from plumb.service.task_health import build_task_observability
+        from plumb.workflow.constrained_state import blocking_state
 
         task = self._require_task(task_id).record
         research = registration(self._store, task_id)
         execution = work_execution_context(self._store, task_id)
         failures = execution['failures']
+        stage_rows = stage_deliveries(self._store, task_id)
+        pub_events = self._store.list_events(task_id, kinds=PUBLICATION_EVENTS)
+        zero_days = _active_zero_day_outputs(self._store, task_id, events=pub_events)
+        pub_status = publication_status(self._store, task_id, events=pub_events, include_basis=False)
+        env_summary = public_environment(self._store, task_id, [], [])
+        blocking = blocking_state(self._store, task_id, publication=pub_status)
+        conv_audit = None
+        if task.status in ('blocked', 'paused', 'cancelled'):
+            for dec in reversed(self._store.list_decisions(task_id)):
+                if isinstance(dec.get('convergence_audit'), dict):
+                    conv_audit = dict(dec['convergence_audit'])
+                    break
+            if conv_audit is None:
+                from plumb.workflow.conductor.goal import build_convergence_audit
+
+                conv_audit = build_convergence_audit(self._store, task_id)
+        observability = build_task_observability(
+            self._store,
+            task_id,
+            execution=execution,
+            environment=env_summary,
+            current_blockers=blocking['current_blockers'],
+            convergence_audit=conv_audit,
+            stage_deliveries_rows=stage_rows,
+            publication=pub_status,
+            zero_day_outputs=zero_days,
+            evidence=self._evidence,
+        )
         debug_event = next(
             (event for event in reversed(self._store.list_events(task_id, kinds=('debug_expert_started',)))
              if event.get('kind') == 'debug_expert_started'),
@@ -315,11 +347,19 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
                if task.goal_criteria else {}),
             'stop_reason': stop_reason(self._store, task_id),
             'planning': planning_status(self._store, task_id),
+            'historical_planning_faults': observability['historical_planning_faults'],
             'pause': pause_details(self._store, task),
             'execution_failures': failures,
             'cleanup_pending': execution['cleanup'],
-            'zero_day_outputs': _active_zero_day_outputs(self._store, task_id),
-            'stage_deliveries': stage_deliveries(self._store, task_id),
+            'environment': env_summary,
+            'current_blockers': blocking['current_blockers'],
+            **({'convergence_audit': conv_audit} if conv_audit is not None else {}),
+            'progress_axes': observability['progress_axes'],
+            'settlement': observability['settlement'],
+            'health': observability['health'],
+            'publication': pub_status,
+            'zero_day_outputs': zero_days,
+            'stage_deliveries': stage_rows,
             'leader_inputs': list_leader_inputs(self._store, task_id),
             'leader_input_recording_reason': leader_input_recording_reason(self._store, task_id),
             'debug': bool(debug_event),
@@ -358,9 +398,13 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         usage = self._metering.by_session(task_id) if self._metering is not None else None
         report = convergence_report(self._store, task_id, metering=self._metering,
                                     usage_records=usage.values() if usage is not None else None).as_dict()
+        from plumb.service.task_health import build_task_observability, usage_by_role
+
         if report['usage'] is not None:
             report['usage']['diagnostics'] = diagnostic_summary(
                 self._store, self._evidence, task_id, usage)
+            if role_split := usage_by_role(self._store, task_id, usage):
+                report['usage']['by_role'] = role_split
         from plumb.service.public_summary import research_summary
 
         execution = work_execution_context(self._store, task_id, failures=report.get('execution_failures'))
@@ -376,6 +420,25 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         report['stage_deliveries'] = stage_report(self._store, self._evidence, task_id)
         report['publication'] = publication_status(self._store, task_id)
         report['converged'] = self._task_converged(task_id)
+        summary = report['research_summary']
+        observability = build_task_observability(
+            self._store,
+            task_id,
+            execution=execution,
+            environment=summary.get('environment'),
+            current_blockers=summary.get('current_blockers'),
+            constrained_report=summary.get('constrained_report'),
+            convergence_audit=summary.get('convergence_audit'),
+            goal=report.get('goal'),
+            stage_deliveries_rows=report['stage_deliveries'],
+            publication=report['publication'],
+            zero_day_outputs=_active_zero_day_outputs(self._store, task_id),
+            evidence=self._evidence,
+        )
+        report['historical_planning_faults'] = observability['historical_planning_faults']
+        report['progress_axes'] = observability['progress_axes']
+        report['settlement'] = observability['settlement']
+        report['health'] = observability['health']
         debug_event = next(
             (event for event in reversed(self._store.list_events(task_id, kinds=('debug_expert_started',)))
              if event.get('kind') == 'debug_expert_started'),

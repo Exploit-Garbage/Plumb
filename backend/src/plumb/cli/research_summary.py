@@ -19,7 +19,12 @@ def summary_lines(controller, width=80):
     # which silently turns the visible members into the task's whole population.
     lines = [_clip(question, width), _clip(meaning, width), _population(counts, len(agents), width)]
     if deliveries := state.get('stage_deliveries'):
-        lines.append(f'已有阶段成果：{len(deliveries)} 份 · 输入 /report 查看文件和成果包')
+        positive = [row for row in deliveries if row.get('publication_scope') != 'limited_report']
+        limited = [row for row in deliveries if row.get('publication_scope') == 'limited_report']
+        if positive:
+            lines.append(f'已有阶段成果：{len(positive)} 份 · 输入 /report 查看文件和成果包')
+        if limited:
+            lines.append(f'受限阻塞快照：{len(limited)} 份（非研究结论，原 Goal 未验收）· 输入 /report 查看')
     for row in _controller_zero_days(controller, state):
         lines.append(
             f'0day 已落盘：{row["directory_path"]}/（含 poc.py、{row["vul_name"]}.md、evidence/）'

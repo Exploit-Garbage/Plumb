@@ -14,6 +14,7 @@ not confirm. This module reads; it never judges (the gate already did that, docs
 from dataclasses import dataclass
 
 from plumb.contracts.delivery import MET, UNMET, UNRESOLVED
+from plumb.kernel import statuses
 from plumb.kernel.gates import ACCEPTED, PARTIAL
 
 # A criterion nobody has delivered against yet — no attempt, as opposed to an attempt that fell short.
@@ -50,11 +51,18 @@ def coverage_matrix(store, task_id: str) -> list[CoverageRow]:
     from plumb.kernel.work_replacement import replacements
 
     successors = replacements(store, task_id)
+    closed_exploratory = {
+        row['work_order_id']
+        for row in store.list_events(task_id, kinds=('exploratory_wait_closed_on_goal_verified',))
+        if isinstance(row, dict) and row.get('work_order_id')
+    }
     latest = store.latest_deliveries_for_task(task_id)
     for stored in store.list_work_orders(task_id):
         work_order = stored.record
-        if work_order.exit_review_for:
-            continue  # Its verdict settles the source work; it is not a new research obligation.
+        if work_order.exit_review_for or work_order.research_stage == 'host:limited_report':
+            continue  # Exit reviews and blocked-state snapshots are not open research obligations.
+        if work_order.status == statuses.CANCELLED and work_order.work_order_id in closed_exploratory:
+            continue  # Exploratory waits explicitly closed after independent Goal verification.
         delivery = latest.get(work_order.work_order_id)
         supporting_fact = _supporting_fact_recorded(store, work_order)
         deliveries = [delivery] if delivery is not None else []

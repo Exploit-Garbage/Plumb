@@ -57,7 +57,7 @@ def _context(conductor, store, session_id, review_only):
     notes, advice, input_ids, count, review_only = conductor._lead_input_snapshot(
         task_id, session, review_only, store=store)
     context = {'session': session, 'now': now, 'results': planning_results(store, session),
-        'choices': freeze_choices(store, session),
+        'choices': freeze_choices(store, session, evidence=getattr(conductor._kernel, '_evidence', None)),
         'supervision': planning_context(store, session, now, conductor._supervision_interval_s),
         'dialogue': input_snapshot(store, task_id),
         'generation': (environment_for(store, task_id) or {}).get('generation'),
@@ -84,7 +84,12 @@ def _brief(conductor, store, report, context, immutable, feedback):
     if review_only:
         pack = replace(pack, inputs=(*pack.inputs, REVIEW_ONLY_BRIEF, product_phase_line(store, task_id)))
     if feedback:
-        prefix = '' if feedback.startswith('Host Lead execution recovery:') else 'Previous planning output was rejected; correct its format: '
+        _recovery_prefixes = (
+            'Host Lead execution recovery:',
+            'Host Lead empty-output recovery:',
+            'Host Lead malformed-output recovery:',
+        )
+        prefix = '' if feedback.startswith(_recovery_prefixes) else 'Previous planning output was rejected; correct its format: '
         pack = replace(pack, inputs=(*pack.inputs, prefix + feedback))
     pack = replace(pack, delivery_contract_version=session.delivery_contract_version)
     if context['choices'] is not None:

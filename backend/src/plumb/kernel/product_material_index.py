@@ -429,9 +429,12 @@ def accepted_material_scope_candidates(store, task_id, evidence=None, *, limit=6
                 path, source, 'accepted_material')
         for artifact in record.get('artifacts', ()):
             for path in artifact.get('absolute_path_hints', ()):
+                artifact_source = dict(source)
+                if artifact.get('artifact_ref'):
+                    artifact_source['artifact_ref'] = artifact['artifact_ref']
                 add(f"{record_key}.{artifact.get('relative_path', '')}",
                     artifact.get('relative_path', ''), 'accepted_artifact_path',
-                    path, {**source, 'artifact_ref': artifact['artifact_ref']}, 'accepted_material')
+                    path, artifact_source, 'accepted_material')
     candidates.sort(key=lambda row: (row['origin'], row['key'], row['absolute_path']))
     return {'count': len(candidates[:limit]), 'candidates': candidates[:limit]}
 

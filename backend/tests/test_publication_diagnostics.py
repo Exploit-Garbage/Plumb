@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+import importlib.util
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -108,6 +109,7 @@ class PublicationDiagnosticsTest(unittest.TestCase):
         self.assertEqual(event['publication_status'], 'outdated')
         self.assertEqual(event['diagnostics'][0]['code'], 'publication_sources_changed')
 
+    @unittest.skipIf(importlib.util.find_spec('fastapi') is None, 'fastapi is not installed')
     def test_api_and_native_cli_retry_publication_without_resuming_or_crossing_product_boundary(self):
         from fastapi.testclient import TestClient
         from plumb.api.app import create_app

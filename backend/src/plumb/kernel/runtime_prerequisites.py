@@ -154,15 +154,26 @@ def pending_gap_requests(store, task_id):
     currently pending. Historical rechecks for older request IDs must not clear a newer
     re-request.
     """
+    from plumb.kernel.work_replacement import MICRO_BATCH_SUPERSEDED_EVENT, replacements
+
     legacy = _legacy_gap_requests(store, task_id)
+    superseded = replacements(store, task_id)
     requests: dict[str, dict] = {}
     events = store.list_events(task_id, kinds=(
-        RECORDED, RECHECK, RESOLVED, 'external_input_recheck_requested'))
+        RECORDED, RECHECK, RESOLVED, 'external_input_recheck_requested',
+        'exploratory_wait_closed_on_goal_verified', MICRO_BATCH_SUPERSEDED_EVENT))
     for event in events:
         kind = event.get('kind')
         work_id = event.get('work_order_id')
         if kind == RECORDED:
             requests[work_id] = event
+        elif kind == 'exploratory_wait_closed_on_goal_verified':
+            stored = store.load_work_order(work_id) if work_id else None
+            if stored is not None and stored.record.status == 'cancelled':
+                requests.pop(work_id, None)
+        elif kind == MICRO_BATCH_SUPERSEDED_EVENT:
+            if work_id in superseded:
+                requests.pop(work_id, None)
         elif kind in (RECHECK, RESOLVED, 'external_input_recheck_requested'):
             current = requests.get(work_id)
             if current and event.get('request_id') == current['request_id']:
@@ -178,6 +189,9 @@ def pending_gap_requests(store, task_id):
         )
         if work_id not in requests and not cleared:
             requests[work_id] = source
+    for work_id in list(requests):
+        if work_id in superseded:
+            requests.pop(work_id, None)
     return requests
 
 

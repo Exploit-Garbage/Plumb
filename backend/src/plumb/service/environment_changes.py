@@ -584,6 +584,27 @@ def _owner_cleanup_confirmed(store, hold):
     return True
 
 
+_PRE_EXECUTION_VALIDATION_ERROR_PREFIXES = (
+    'Remote path must be absolute and must not traverse parents.',
+    'cleanup_paths must be an array of nonempty path strings without NUL bytes.',
+    'Lab command must be nonempty text without NUL bytes.',
+    'execution_timeout_s must be ',
+    'plumb_lab_run arguments must be an object.',
+)
+
+
+def _is_pre_execution_validation_failure(call, result):
+    if call.get('status') != 'finished' or result.get('status') != 'failed':
+        return False
+    if call.get('observed_at') is not None:
+        return False
+    raw_result = call.get('raw_result') or {}
+    if result.get('operation_id') or raw_result.get('operation_id'):
+        return False
+    err = str(result.get('error') or '')
+    return any(err.startswith(prefix) for prefix in _PRE_EXECUTION_VALIDATION_ERROR_PREFIXES)
+
+
 def _call_cleanup_confirmed(store, call):
     # The original host-tool reply is one settlement point, not the only one. An interruption can
     # leave ``cleanup_confirmed=false`` in that reply while the durable lab operation is later
@@ -595,6 +616,8 @@ def _call_cleanup_confirmed(store, call):
     if 'invoked_at' in call and call['invoked_at'] is None:
         return True
     if call.get('remote_call_started') is False or result.get('remote_call_started') is False:
+        return True
+    if _is_pre_execution_validation_failure(call, result):
         return True
     prerequisite = result.get('prerequisite') or {}
     operation_ids = []

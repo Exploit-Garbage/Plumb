@@ -26,10 +26,8 @@ def _state(row):
     return '交付尚未接纳'
 
 
-def stage_delivery_text(rows, *, details=False):
-    if not rows:
-        return ''
-    lines = ['已有阶段成果（原 Goal 与严格发布另行验收）：']
+def _stage_delivery_block(header, rows, *, details=False):
+    lines = [header]
     for row in rows:
         lines.append(f'- {row["title"]} · {row["delivery_id"]} · {len(row["artifacts"])} 个文件')
         lines.append('  ' + row['directory'])
@@ -43,6 +41,24 @@ def stage_delivery_text(rows, *, details=False):
         if details:
             lines.extend('  ' + artifact['path'] for artifact in row['artifacts'])
     return '\n'.join(lines)
+
+
+def stage_delivery_text(rows, *, details=False):
+    if not rows:
+        return ''
+    positive = [row for row in rows if row.get('publication_scope') != 'limited_report']
+    limited = [row for row in rows if row.get('publication_scope') == 'limited_report']
+    blocks = []
+    if positive:
+        blocks.append(_stage_delivery_block(
+            '已有阶段成果（原 Goal 与严格发布另行验收）：', positive, details=details,
+        ))
+    if limited:
+        blocks.append(_stage_delivery_block(
+            '受限阻塞快照（仅记录阻塞现场，acceptance_effect=none；原 Goal 与正式报告另行验收）：',
+            limited, details=details,
+        ))
+    return '\n\n'.join(blocks)
 
 
 def publication_text(publication):

@@ -15,9 +15,10 @@ import base64
 import csv
 import hashlib
 import json
+from typing import Sequence
 
 from plumb.contracts.environment import environment_for
-from plumb.contracts.deployment_policy import lead_managed
+from plumb.contracts.deployment_policy import isolated_planning, lead_managed, policy_for
 from plumb.contracts.host_tools import grant_for
 from plumb.contracts.io_registry import PortType
 from plumb.contracts.provider_error import is_quota_exhausted, quota_exhausted_failure, rate_limit_failure
@@ -183,17 +184,33 @@ def register_dag_research(
     bootstrapped: list[str] = []
     if bootstrap and not store.list_work_orders(task_id):
         env_state = environment_for(store, task_id)
+        grant = grant_for(store, task_id) or {}
+        effective_policy = (env_state or {}).get('deployment_policy') or policy_for(store, task_id)
+        is_isolated_deploy_first = bool(
+            isolated_planning({'deployment_policy': effective_policy})
+            and (effective_policy or {}).get('research_order') == 'deployment_first'
+        )
         has_container_contract = any(
             ev.get('kind') == 'application_authorized' for ev in store.list_events(task_id)
         )
         runtime_ready = _has_ready_runtime_env(store, task_id) or bool(
             env_state is not None and env_state.get('status') == 'ready'
         )
+        host_owns_deploy_first = bool(
+            is_isolated_deploy_first
+            and not has_container_contract
+            and not runtime_ready
+            and grant.get('environment_workflow')
+        )
         needs_deploy_first = (
             has_deployment
             and not has_container_contract
             and not runtime_ready
-            and (env_state is None or lead_managed(env_state))
+            and (
+                (env_state is None and not host_owns_deploy_first)
+                or lead_managed(env_state)
+                or (is_isolated_deploy_first and not grant.get('environment_workflow'))
+            )
         )
 
         if needs_deploy_first:
@@ -223,7 +240,7 @@ def register_dag_research(
                 'reason': 'T=0 strict deploy-first bootstrap: verify live target before static extraction.',
             })
             bootstrapped.append(deploy_id)
-        elif pkg_artifacts or task.read_roots:
+        elif (pkg_artifacts or task.read_roots) and not host_owns_deploy_first:
             extractor_id = ids.mint('wo')
             extractor_work = WorkOrder(
                 work_order_id=extractor_id,
@@ -344,6 +361,7 @@ def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str 
         or bool(task_stored.record.read_roots)
         or bool(manifest_body.get('inputs'))
         or bool(remote_grant.get('remote_target'))
+        or bool(remote_grant.get('node') and not remote_grant.get('lab_observation'))
     )
     if not has_material:
         return None
@@ -509,6 +527,38 @@ def _is_non_cloneable_auto_verify_block(store, task_id: str, work) -> bool:
     return False
 
 
+_DISRUPTIVE_CANDIDATE_TOKENS = (
+    'supervisor',
+    'restart',
+    'reboot',
+    'vmoptions',
+    'jvm_arg',
+    'argv',
+    'lifecycle',
+    'daemon_reload',
+    'container_restart',
+)
+
+
+def _is_disruptive_candidate_entry(entry) -> bool:
+    """Return True if a candidate ledger entry indicates lifecycle/service-restart mutation."""
+    if entry is None:
+        return False
+    parts = [
+        str(getattr(entry, 'point_id', '') or ''),
+        str(getattr(entry, 'vuln_key', '') or ''),
+        str(getattr(entry, 'summary', '') or ''),
+    ]
+    conds = getattr(entry, 'exploitation_conditions', ()) or ()
+    if isinstance(conds, (list, tuple)):
+        parts.extend(str(c) for c in conds)
+    blocking = str(getattr(entry, 'blocking_condition', '') or '')
+    if blocking:
+        parts.append(blocking)
+    haystack = ' '.join(parts).lower()
+    return any(tok in haystack for tok in _DISRUPTIVE_CANDIDATE_TOKENS)
+
+
 def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float | None = None) -> str | None:
     """Auto-dispatch a high-priority delta ``dynamic_prober`` micro-batch with zero Lead latency."""
     if store is None or ids is None:
@@ -581,18 +631,49 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
             if digest:
                 orders_by_digest.setdefault(digest, []).append(w)
 
+        from plumb.kernel.vuln_ledger import _parse_qualified_point
+
+        def _normalize_bound_key(raw_key: str) -> str:
+            text = str(raw_key or '').strip()
+            if not text:
+                return ''
+            src, pid = _parse_qualified_point(text)
+            if src and pid:
+                return f'{src}:{pid}'
+            return text
+
+        active_bound_keys: set[str] = set()
+        for w in orders:
+            if (w.expert_id == 'dynamic_prober'
+                    and not w.exit_review_for
+                    and w.status in (statuses.PENDING, statuses.RUNNING, statuses.WAITING)):
+                raw_keys = (getattr(w, 'port_bindings', None) or {}).get('unverified_vuln_keys')
+                if isinstance(raw_keys, (list, tuple)):
+                    for k in raw_keys:
+                        nk = _normalize_bound_key(k)
+                        if nk:
+                            active_bound_keys.add(nk)
+
         exhausted_keys: set[str] = set()
         for digest, group in orders_by_digest.items():
             if len(group) >= MAX_AUTO_VERIFY_CLONES_PER_DIGEST:
                 for w in group:
                     raw_keys = (getattr(w, 'port_bindings', None) or {}).get('unverified_vuln_keys')
                     if isinstance(raw_keys, (list, tuple)):
-                        exhausted_keys.update(
-                            str(k).strip() for k in raw_keys if str(k).strip()
-                        )
+                        for k in raw_keys:
+                            nk = _normalize_bound_key(k)
+                            if nk:
+                                exhausted_keys.add(nk)
 
-        all_sorted_keys = sorted(dict.fromkeys(e.vuln_key for e in unverified_tx))
-        remaining_keys = [k for k in all_sorted_keys if k not in exhausted_keys]
+        entry_by_key = {e.vuln_key: e for e in unverified_tx}
+        all_sorted_keys = sorted(
+            dict.fromkeys(e.vuln_key for e in unverified_tx),
+            key=lambda k: (1 if _is_disruptive_candidate_entry(entry_by_key.get(k)) else 0, k),
+        )
+        remaining_keys = [
+            k for k in all_sorted_keys
+            if k not in exhausted_keys and k not in active_bound_keys
+        ]
         sorted_keys: list[str] = []
         batch_keys_digest = ''
         while remaining_keys:
@@ -620,6 +701,18 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
         )
 
         indep_reason = f'auto_delta_batch:{batch_keys_digest}'
+        from plumb.kernel.work_replacement import replacements as current_replacements
+
+        existing_repl = current_replacements(tx, task_id)
+        prior_blocked = next(
+            (
+                prior for prior in reversed(orders_by_digest.get(batch_keys_digest, ()))
+                if prior.status == statuses.BLOCKED
+                and prior.work_order_id not in existing_repl
+                and not any(o.replacement_of == prior.work_order_id for o in orders)
+            ),
+            None,
+        )
         wo_id = ids.mint('wo')
         prober_work = WorkOrder(
             work_order_id=wo_id,
@@ -637,6 +730,11 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
             operation='research',
             priority=1,
             research_stage=f'dag:{epoch}:auto_verify',
+            replacement_of=prior_blocked.work_order_id if prior_blocked is not None else '',
+            replacement_reason=(
+                f'Streaming auto-verify retry superseding blocked micro-batch {prior_blocked.work_order_id} ({indep_reason}).'
+                if prior_blocked is not None else ''
+            ),
             port_bindings={
                 'unverified_vuln_keys': list(sorted_keys),
                 'batch_keys_digest': batch_keys_digest,
@@ -980,15 +1078,33 @@ def publish_dag_final_outputs(*, store, evidence, ids, task_id: str, cleanup: di
     if reg is None and not has_port_bus(store, task_id) and not has_chain_or_poc and not orders:
         return None
     findings_doc = _publish_task_findings(store, evidence, ids, task_id, registered=reg is not None)
-    if findings_doc is None:
-        return None
-    from plumb.kernel.port_publication import export_and_record_zero_days
+    if findings_doc is not None:
+        from plumb.kernel.port_publication import export_and_record_zero_days
 
-    export_and_record_zero_days(store, evidence, ids, task_id)
+        export_and_record_zero_days(store, evidence, ids, task_id)
+    from plumb.kernel.publication_status import blocking_packaging_diagnostics
+
+    blocking_unpublished = blocking_packaging_diagnostics(
+        (findings_doc or {}).get('unpublished_rows') or ()
+    )
     with store.transaction() as tx:
-        should_project_final = reg is not None or int(findings_doc.get('finding_count', 0)) > 0
+        should_project_final = (
+            findings_doc is not None
+            and (
+                reg is not None
+                or int(findings_doc.get('finding_count', 0)) > 0
+                or bool(blocking_unpublished)
+            )
+        )
         if should_project_final:
-            _publish_host_final_output(tx, ids, task_id, registered=reg is not None)
+            _publish_host_final_output(
+                tx,
+                ids,
+                task_id,
+                registered=reg is not None,
+                finding_count=int(findings_doc.get('finding_count', 0)),
+                blocking_unpublished=blocking_unpublished,
+            )
 
         from plumb.workflow.report_cleanup import recorded_cleanup
 
@@ -1001,7 +1117,7 @@ def publish_dag_final_outputs(*, store, evidence, ids, task_id: str, cleanup: di
         if constrained_info is not None:
             report['constrained_report'] = constrained_info
         if reg is None:
-            return read_product_findings(tx, task_id)
+            return read_product_findings(tx, task_id) if findings_doc is not None else None
         prior = latest_source_report(tx, evidence, task_id, kind='product_research_report')
         if prior and {k: v for k, v in prior.items() if k != 'artifact_refs'} == report:
             return prior
@@ -1023,18 +1139,58 @@ def _publish_task_findings(store, evidence, ids, task_id, *, registered):
         expected = (OSError, UnicodeError, json.JSONDecodeError, csv.Error, ProductFindingsError)
         if registered or not isinstance(error, expected):
             raise
+        prior_pub = next(
+            iter(reversed(store.list_events(task_id, kinds=(
+                'research_report_publication_failed', 'research_report_publication_succeeded',
+            )))),
+            None,
+        )
+        if (prior_pub is None or prior_pub.get('kind') != 'research_report_publication_failed'
+                or prior_pub.get('reason') != str(error)):
+            store.append_event(ids.mint('evt'), {
+                'kind': 'research_report_publication_failed', 'task_id': task_id,
+                'reason': str(error), 'error_type': type(error).__name__,
+                'original_goal_settlement_unchanged': True, 'simulation': True,
+            })
         return None
 
 
-def _publish_host_final_output(store, ids, task_id, *, registered):
-    try:
-        final_output = publish_final_product_outputs(store=store, task_id=task_id)
-        final_issue = ''
-    except (ProductFinalOutputError, OSError) as error:
+def _publish_host_final_output(
+    store,
+    ids,
+    task_id,
+    *,
+    registered,
+    finding_count: int = 0,
+    blocking_unpublished: Sequence[dict] = (),
+):
+    unpub_issue = ''
+    if blocking_unpublished:
+        reasons = '; '.join(
+            dict.fromkeys(str(row.get('reason') or '') for row in blocking_unpublished if row.get('reason'))
+        )
+        unpub_issue = (
+            'Eligible unauth_rce findings were blocked from packaging: '
+            + (reasons or 'packaging contract violation')
+        )
+
+    if finding_count == 0 and unpub_issue:
         final_output = None
-        final_issue = str(error)
+        final_issue = unpub_issue
+        status = 'failed'
+    else:
+        try:
+            final_output = publish_final_product_outputs(store=store, task_id=task_id)
+            final_issue = ''
+        except (ProductFinalOutputError, OSError) as error:
+            final_output = None
+            final_issue = str(error)
+        if unpub_issue:
+            final_issue = f'{final_issue}; {unpub_issue}' if final_issue else unpub_issue
+            status = 'failed'
+        else:
+            status = 'published' if not final_issue else ('failed' if registered else 'skipped')
     prior = next(iter(reversed(store.list_events(task_id, kinds=(FINAL_OUTPUT_EVENT,)))), None)
-    status = 'published' if not final_issue else ('failed' if registered else 'skipped')
     payload = {'status': status, 'reason': final_issue, 'result': final_output}
     if prior is None or any(prior.get(key) != value for key, value in payload.items()):
         store.append_event(ids.mint('evt'), {
@@ -1236,8 +1392,12 @@ def _build_dag_report(store, task_id: str) -> dict:
     }
 
 
-def _active_zero_day_outputs(store, task_id: str) -> dict:
-    events = store.list_events(task_id, kinds=('zero_day_exported', 'zero_day_retracted'))
+def _active_zero_day_outputs(store, task_id: str, *, events=None) -> dict:
+    events = (
+        list(events)
+        if events is not None
+        else store.list_events(task_id, kinds=('zero_day_exported', 'zero_day_retracted'))
+    )
     active: dict[str, dict] = {}
     output_root = ''
     for ev in events:

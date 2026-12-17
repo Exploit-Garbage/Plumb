@@ -20,6 +20,7 @@ import errno
 import json
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -32,7 +33,13 @@ from plumb.contracts import SessionRequest, SessionResult, UsageRecord
 from plumb.context.accounting import input_accounting, prompt_breakdown
 from plumb.executor.base import Executor, ExecutorError
 from plumb.executor.bounded_process_io import communicate_bounded
+from plumb.executor.codex_environment import (
+    auth_denied_paths,
+    prepare_isolated_codex_home,
+    reconcile_shadow_auth_on_close,
+)
 from plumb.executor.exec_usage_diagnostics import exec_usage_diagnostics
+from plumb.executor.output_schema import provider_output_schema_mode, resolve_wire_output_schema
 from plumb.executor.provider import CodexProvider
 from plumb.executor.structured_output import OutputFormatError, parse_object
 # Keep the historical helper imports available for existing integrations.
@@ -116,27 +123,53 @@ class CodexExecutor(Executor):
             require_capability(request, self.executable, model, self.provider, 'exec')
         _validate_provider(self.provider, model, request.task_id)
         session_dir = Path(request.session_dir)
+        wire_schema = resolve_wire_output_schema(request.output_schema, provider=self.provider)
         schema_path = session_dir / '.plumb_output_schema.json'
-        if request.output_schema is not None:
-            schema_path.write_text(json.dumps(request.output_schema), encoding='utf-8')
+        if wire_schema is not None:
+            schema_path.write_text(json.dumps(wire_schema, ensure_ascii=False), encoding='utf-8')
+        else:
+            schema_path.unlink(missing_ok=True)
 
-        prompt = _prepare_prompt(request)
+        prompt = _prepare_prompt(request, wire_schema=wire_schema)
+        runtime_dir = session_dir / '.codex-runtime'
+        codex_home, isolation_info = prepare_isolated_codex_home(
+            runtime_dir,
+            provider=self.provider,
+            secret_env_names=request.secret_env_names,
+            include_user_config=False,
+            copy_models_cache=True,
+        )
+        denied_paths = tuple(dict.fromkeys((
+            *request.denied_read_paths,
+            *auth_denied_paths(Path(isolation_info['host_codex_home']), codex_home),
+        )))
         args = _build_args(
             self.executable, model,
-            schema_path if request.output_schema is not None else None,
+            schema_path if wire_schema is not None else None,
             request.allowed_read_roots,
             role=request.role,
             provider=self.provider,
-            denied_paths=request.denied_read_paths,
+            denied_paths=denied_paths,
             documentation_search=request.documentation_search,
             tool_profile=request.tool_profile,
             cwd=session_dir, network_access=request.network_access, secret_env_names=request.secret_env_names,
         )
         reason = _interruption_reason(request, deadline)
         if reason is not None:
+            _cleanup_exec_runtime_dir(runtime_dir, codex_home if isolation_info['isolated'] else None)
             return _unstarted_result(request.task_id, reason)
-        raw, stopped, diagnostics = _invoke(
-            args, cwd=session_dir, prompt=prompt, request=request, deadline=deadline)
+        cleanup_confirmed = True
+        try:
+            raw, stopped, diagnostics = _invoke(
+                args, cwd=session_dir, prompt=prompt, request=request, deadline=deadline,
+                codex_home=codex_home,
+            )
+        except CodexError as error:
+            cleanup_confirmed = bool(getattr(error, 'cleanup_confirmed', True))
+            raise
+        finally:
+            if cleanup_confirmed:
+                _cleanup_exec_runtime_dir(runtime_dir, codex_home if isolation_info['isolated'] else None)
         try:
             return _session_result(request, raw, stopped)
         except CodexError as error:
@@ -151,10 +184,10 @@ def _reject_native_goal_exec(request):
 
 
 def _validate_provider(provider, model, task_id):
-    if provider is None:
-        return
     try:
-        provider.validate_for_run(model)
+        if provider is not None:
+            provider.validate_for_run(model)
+        provider_output_schema_mode(provider)
     except ValueError as error:
         raise CodexError(str(error), partial_result=_unstarted_result(task_id, 'executor_error'),
                          raw_stdout='', diagnostics={'phase': 'provider_config', 'process_started': False}) from error
@@ -245,7 +278,10 @@ def _compose_prompt(session_dir: Path, prompt: str, *, network_access=False, com
     return profile + prompt + '\n\n' + policy
 
 
-def _prepare_prompt(request, *, current_attempt=False, include_schema=True):
+_UNSET = object()
+
+
+def _prepare_prompt(request, *, current_attempt=False, include_schema=True, wire_schema=_UNSET):
     components = {}
     prompt = (request.prompt if request.tool_profile == 'format_repair' else
               _compose_prompt(Path(request.session_dir), request.prompt,
@@ -261,12 +297,15 @@ def _prepare_prompt(request, *, current_attempt=False, include_schema=True):
         directive = '\n\n' + _schema_directive(request.output_schema)
         prompt += directive
         components['output_schema_prompt_bytes'] = len(directive.encode('utf-8'))
-    _record_context_size(request, prompt, components=components)
+    accounted_schema = (resolve_wire_output_schema(request.output_schema)
+                        if wire_schema is _UNSET else wire_schema)
+    _record_context_size(request, prompt, components=components, wire_schema=accounted_schema)
     return prompt
 
 
-def _record_context_size(request, prompt, *, components=None):
-    accounting = input_accounting(prompt, request.output_schema, request.dynamic_tools)
+def _record_context_size(request, prompt, *, components=None, wire_schema=_UNSET):
+    schema = request.output_schema if wire_schema is _UNSET else wire_schema
+    accounting = input_accounting(prompt, schema, request.dynamic_tools)
     if components is not None:
         taskpack = Path(request.taskpack_path)
         text = (taskpack.read_text(encoding='utf-8') if request.role == 'lead'
@@ -404,9 +443,25 @@ def _build_args(
     return tuple(args)
 
 
+def _cleanup_exec_runtime_dir(runtime_dir: Path, isolated_home: Path | None) -> None:
+    if isolated_home is not None:
+        reconcile_shadow_auth_on_close(isolated_home)
+        shadow_auth = Path(isolated_home) / 'auth.json'
+        try:
+            if shadow_auth.is_symlink():
+                shadow_auth.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if runtime_dir.name == '.codex-runtime' and not runtime_dir.is_symlink() and runtime_dir.is_dir():
+        try:
+            shutil.rmtree(runtime_dir)
+        except OSError:
+            pass
+
+
 def _invoke(
     args: tuple[str, ...], *, cwd: Path, prompt: str, request: SessionRequest,
-    deadline: float | None,
+    deadline: float | None, codex_home: Path | None = None,
 ) -> tuple[str, str | None, dict]:
     """Own the whole process group until normal completion or confirmed interruption."""
     guarded = request.resource_lock_fd is not None
@@ -418,7 +473,7 @@ def _invoke(
             command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, start_new_session=True,
             pass_fds=(request.resource_lock_fd,) if guarded else (),
-            env=subprocess_environment(request),
+            env=subprocess_environment(request, codex_home=codex_home),
         )
     except FileNotFoundError as error:
         raise CodexError(f'Codex executable not found: {args[0]}') from error

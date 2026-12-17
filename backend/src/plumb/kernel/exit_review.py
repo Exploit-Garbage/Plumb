@@ -81,7 +81,15 @@ def _review_order(ids, work, session_id, delivery_id, output, artifacts, *, stor
             '原始观测仍是事实依据，交付正文只是被审对象，不能自证其结论。'
             '只判断合同兑现，不新增研究findings、不重新研究或修改目标。'
             '关键缺失或明显冲突时判unmet/unresolved；次要、长尾或超出当前合同的问题写到open_items，不要因此推翻已完成的主要目标。'
-            '只提交核验结果，artifacts必须为[]；不得代作者重写文件。\n'
+            + (
+                '特别强约束（report_writer 0day 导出硬门禁）：当存在已接纳 PoC 时，report.json.findings[] 中每条 '
+                'unauth_rce/auth_rce 记录的 report_path 必须逐字节等于 '
+                'reports/<auth_mode>/<chain_id>/<poc_id>/analysis_report.md 且与已提交文件索引完全一致，'
+                '同时 {poc_id, chain_id, auth_mode} 须与上游 poc_index.csv 对齐；'
+                '任一规范路径偏离（如自定义目录、空格、改名或缺失）均会直接阻断下游 0day 导出，必须判 unmet，严禁降级写入 open_items。'
+                if work.expert_id == 'report_writer' else ''
+            )
+            + '只提交核验结果，artifacts必须为[]；不得代作者重写文件。\n'
             f'被审工单是 {work.work_order_id}，被审交付是 {delivery_id}；'
             '被审文件保留作者原工单身份，审核回复使用本次审核工单身份。\n'
             '被审作者输出合同（不是审查者的产物要求；conditional_paths按原门判断适用性）：'

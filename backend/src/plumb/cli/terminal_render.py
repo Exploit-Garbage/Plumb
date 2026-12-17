@@ -73,12 +73,120 @@ def agent_description(agent):
     return ' · '.join((agent_name(agent), role, status_label(agent['status']), scope, conversation))
 
 
+_SPINE_STAGE_LABELS = {
+    'unobserved': '尚未开始',
+    'deploying': '部署中',
+    'deployment_ready': '部署已就绪（待材料提取）',
+    'extracted': '材料已提取',
+    'restored': '源码已恢复',
+    'routes_mapped': '接口已映射',
+    'static_audited': '静态审计已产出',
+    'dynamically_probed': '动态验证已产出',
+    'chained': '攻击链已产出',
+    'poc_verified': 'PoC 已验证',
+    'report_reviewed': '正式报告已复核',
+}
+_TERMINAL_CLASS_LABELS = {
+    'goal_achieved': '目标已通过独立验收',
+    'completed_unverified': '任务结束（目标未独立验收）',
+    'blocked_exhausted': '受阻停机（研究主链已穷尽，未发现可验证目标链路）',
+    'blocked_unexhausted': '受阻未收敛（研究主链尚未穷尽，存在未解除阻塞）',
+    'waiting_external': '等待外部条件',
+    'model_output_fault': '上游模型输出异常阻塞（空响应或损坏 JSON）',
+    'internal_fault': '控制面或执行异常阻塞',
+    'paused': '已暂停',
+    'cancelled': '已停止',
+    'running': '运行中',
+}
+
+
+def health_summary_lines(state) -> list[str]:
+    """Pure read-only rendering of 3D progress, 4-way settlement, and health warnings (F03/F04/F07/F08)."""
+    lines: list[str] = []
+    health = state.get('health')
+    if isinstance(health, dict) and health.get('terminal_classification'):
+        tclass = health['terminal_classification']
+        if tclass != 'running':
+            lines.append('运行定性：' + _TERMINAL_CLASS_LABELS.get(tclass, tclass))
+    axes = state.get('progress_axes')
+    if isinstance(axes, dict):
+        act = axes.get('activity') or {}
+        wrk = axes.get('work') or {}
+        gl = axes.get('goal') or {}
+        lab = act.get('lab_operations') or {}
+        lab_str = (
+            f'；实验操作 {lab["total"]}（成功 {lab.get("succeeded", 0)} · '
+            f'失败 {lab.get("failed", 0)} · 取消 {lab.get("cancelled", 0)}）'
+            if lab.get('total') else ''
+        )
+        stage_label = _SPINE_STAGE_LABELS.get(wrk.get('spine_stage', ''), wrk.get('spine_stage', '未知'))
+        waiting_zero = wrk.get('waiting_unexecuted_work_orders') or []
+        wait_str = f' · 未执行等待 {len(waiting_zero)}（{", ".join(waiting_zero[:3])}）' if waiting_zero else ''
+        exh = gl.get('exhaustion_proven')
+        exh_str = (
+            ' · 穷尽证明=是' if exh is True else ' · 穷尽证明=否' if exh is False else ''
+        )
+        lines.append(
+            f'三维进度：系统活动 Lead {act.get("lead_sessions", 0)} / 研究专家 {act.get("research_sessions", 0)} '
+            f'/ 报告复核 {act.get("report_review_sessions", 0)}{lab_str}'
+            f' ｜ 工作进度 {stage_label} · 已执行非环境研究 {wrk.get("executed_research_work_orders", 0)} 项{wait_str}'
+            f' ｜ 目标进度 候选 {gl.get("static_candidates", 0)} / 确诊 {gl.get("dynamic_confirmed", 0)} '
+            f'/ 0day {gl.get("zero_days_exported", 0)}{exh_str}'
+        )
+    settlement = state.get('settlement')
+    if isinstance(settlement, dict):
+        og = settlement.get('original_goal') or {}
+        fr = settlement.get('formal_report') or {}
+        bs = settlement.get('blocked_snapshot') or {}
+        cl = settlement.get('cleanup') or {}
+        og_str = '已通过独立验收' if og.get('verified') else '未通过验收'
+        fr_map = {
+            'reviewed': '已通过独审',
+            'present_unreviewed': '已提交待独审',
+            'stale': '已过期（需重新复核）',
+            'absent': '无',
+        }
+        fr_label = fr_map.get(fr.get('status', 'absent'), str(fr.get('status')))
+        fr_str = f'{fr_label} {fr["delivery_id"]}' if fr.get('delivery_id') else fr_label
+        if bs.get('delivery_id') and bs.get('current', True):
+            bs_str = f'已接纳 {bs["delivery_id"]}（非研究结论，acceptance_effect=none）'
+        elif bs.get('delivery_id'):
+            bs_str = f'历史快照 {bs["delivery_id"]}（已过期，非研究结论）'
+        else:
+            bs_str = '无'
+        cl_map = {'confirmed': '已登记回执确认', 'unconfirmed': '存在未确认项', 'unknown': '未知/无记录'}
+        cl_str = cl_map.get(cl.get('status', 'unknown'), str(cl.get('status')))
+        lines.append(
+            f'四维结算：原 Goal {og_str} · 正式报告 {fr_str} · 受限快照 {bs_str} '
+            f'· 资源清理 {cl_str}（未跟踪远端应用：{cl.get("untracked_remote_applications", "unknown")}）'
+        )
+    hist_faults = state.get('historical_planning_faults') or (
+        (state.get('research_summary') or {}).get('historical_planning_faults')
+        if isinstance(state.get('research_summary'), dict) else None
+    )
+    if hist_faults:
+        latest = hist_faults[-1]
+        lines.append(
+            f'历史规划故障（已解除）：{latest.get("session_id") or "lead"} · '
+            f'{latest.get("failure_kind", "planning_rejected")}（共 {len(hist_faults)} 条，不构成当前阻塞）'
+        )
+    if isinstance(health, dict) and health.get('warnings'):
+        warn_texts = [
+            f'[{"告警" if w.get("severity") in ("warn", "error") else "提示"}] {w.get("message", "")}'
+            for w in health['warnings']
+        ]
+        lines.append('运行健康：' + ' · '.join(warn_texts))
+    return lines
+
+
 def status_text(state):
     groups = state.get('work_orders_by_status', {})
     counts = [f'{status_label(display_work_status(name, state.get("status")))} {len(items)}'
               for name, items in groups.items() if items]
     capacity = concurrency_text(state)
     text = ' · '.join([status_label(display_status(state)), *([capacity] if capacity else []), *counts])
+    if extra := health_summary_lines(state):
+        text += '\n' + '\n'.join(extra)
     if cleanup := cleanup_text(state):
         text += '\n' + cleanup
     if planning := planning_text(state):
@@ -124,6 +232,7 @@ def report_text(report):
     from plumb.cli.constrained_display import constrained_lines
 
     lines = [f'任务 {report["task_id"]} · {status_label(display_status(report))}']
+    lines.extend(health_summary_lines(report))
     lines.extend(_delivery_sections(report, details=True))
     if planning := planning_text(report):
         lines.append(planning)
@@ -166,8 +275,13 @@ def conversation_reply(report):
     lines.extend(_research_results(summary, include_outstanding=False))
     if planning := planning_text(report):
         lines.append(planning)
-    if not summary.get('results') and not report.get('stage_deliveries'):
+    has_positive_stage = any(
+        row.get('publication_scope') != 'limited_report'
+        for row in report.get('stage_deliveries', ())
+    )
+    if not summary.get('results') and not has_positive_stage:
         lines.insert(0, '当前尚无已接纳并附证据引用的研究结论。')
+    lines.extend(health_summary_lines(report))
     if zd := zero_day_text(report):
         lines.append(zd)
     lines.extend(_outstanding_summary(summary, False))

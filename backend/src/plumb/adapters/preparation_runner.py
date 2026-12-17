@@ -594,8 +594,7 @@ def selected_members(rows, names, request):
         member_path(name, Path(request['output_root']) / 'files', archive_member=True)
         if size > MAX_FILE:
             raise ArchiveSelectionError('member_capture_limit',
-                f'Selected member {name!r} is {size} bytes; fixed per-file limit is {MAX_FILE} bytes. '
-                'Select a smaller member; splitting requests or changing offsets cannot capture this file.',
+                member_capture_limit_message(name, size, MAX_FILE, disk=False, at_least=False),
                 member=name, bytes=size, limit_bytes=MAX_FILE)
         total += size
         if total > MAX_TOTAL:
@@ -606,6 +605,23 @@ def selected_members(rows, names, request):
         selected.append(item)
     # No selected output is written until every name, type, path and size has passed.
     return selected
+
+
+def member_capture_limit_message(name: str, size: int, limit: int, *, disk: bool = False,
+                                 at_least: bool = False) -> str:
+    size_phrase = f'at least {size}' if at_least else str(size)
+    guidance = (
+        ''
+        if disk
+        else ' For a file needed on disk, archive_extract_disk can stream one evidenced member up to 64 MiB; '
+             'read its output in pages. If plumb_lab_run is available, inspect or unpack read-only under $PLUMB_SESSION_WORK instead.'
+    )
+    return (
+        f'Selected member {name!r} is {size_phrase} bytes; the fixed per-file limit for this action is {limit} bytes. '
+        'Select a smaller evidenced member or report this capability blocker. '
+        'Splitting requests or changing offsets cannot capture this oversized file.'
+        + guidance
+    )
 
 
 def source_map(parameters, request):

@@ -389,6 +389,243 @@ def _close_replaced_queue(store, ids, replacement, proposal):
             })
 
 
+MICRO_BATCH_SUPERSEDED_EVENT = 'work_micro_batch_superseded'
+
+
+def _numeric_id_order(identifier: str) -> tuple[int, str]:
+    text = str(identifier or '')
+    tail = text.rsplit('-', 1)[-1]
+    return (int(tail) if tail.isdigit() else 0, text)
+
+
+def _work_order_cleanup_confirmed(store, task_id: str, work_order_id: str, inflight_wos: set[str]) -> bool:
+    """Fail-closed cleanup check for a single superseded micro-batch work order."""
+    if work_order_id in inflight_wos:
+        return False
+    repo = getattr(store, '_repo', None)
+    if repo is None:
+        return False
+    for _sid, srow, _rev in repo.list_collection('sessions', task_id=task_id):
+        if not isinstance(srow, dict) or srow.get('work_order_id') != work_order_id:
+            continue
+        if srow.get('status') == statuses.SESSION_RUNNING:
+            return False
+        sid = str(srow.get('session_id') or '')
+        if sid:
+            loaded_fail = repo.load('runtime_failures', sid)
+            if loaded_fail and isinstance(loaded_fail[0], dict) and loaded_fail[0].get('cleanup_confirmed') is False:
+                return False
+    for _op_id, op_row, _rev in repo.list_collection('lab_operations', task_id=task_id):
+        if isinstance(op_row, dict) and op_row.get('work_order_id') == work_order_id:
+            if op_row.get('cleanup_confirmed') is not True:
+                return False
+    for _app_id, app_row, _rev in repo.list_collection('application_resources', task_id=task_id):
+        if isinstance(app_row, dict) and app_row.get('work_order_id') == work_order_id:
+            if app_row.get('cleanup_confirmed') is not True:
+                return False
+    return True
+
+
+def _ledger_settled_prober_details(store, task_id: str) -> dict[str, dict]:
+    """7-point fail-closed ledger-settled micro-batch supersession audit (kernel-only).
+
+    A non-completed ``dynamic_prober`` micro-batch work order ``W`` is eligible for
+    explicit supersession by a completed sibling ``W_s != W`` iff ALL 7 invariants hold:
+    1. Explicit fixed non-empty ``port_bindings['unverified_vuln_keys']`` on a research
+       non-exit-review ``dynamic_prober`` work order.
+    2. Unambiguous resolution of every key to an existing ``vuln_ledger`` entry.
+    3. 100% of keys are in ``SETTLED_CANDIDATE_STATES`` (strictly excluding
+       ``CONDITION_BLOCKED``, ``STATIC_CANDIDATE``, and ``VERIFYING``).
+    4. Every key's ``last_delivery_id`` is an ``accepted`` delivery belonging to a
+       ``COMPLETED`` work order ``W_s != W`` in ``task_id``.
+    5. Confirmed resource cleanup on ``W`` (no inflight session, no unconfirmed
+       ``runtime_failures``, ``lab_operations``, or ``application_resources``).
+    6. ``W`` has no existing explicit ``replacement_of`` successor.
+    7. Evaluated live against current ``vuln_ledger`` so no obligation can evaporate.
+    """
+    repo = getattr(store, '_repo', None)
+    if repo is None:
+        return {}
+    from plumb.kernel.port_selection import SETTLED_CANDIDATE_STATES
+    from plumb.kernel.vuln_ledger import VulnLedgerReducer, vuln_record_id
+
+    stored_orders = store.list_work_orders(task_id)
+    if not stored_orders:
+        return {}
+    orders = [row.record for row in stored_orders]
+    explicit = {w.replacement_of: w.work_order_id for w in orders if w.replacement_of}
+    completed_wos = {w.work_order_id for w in orders if w.status == statuses.COMPLETED}
+    if not completed_wos:
+        return {}
+    entries = VulnLedgerReducer.list_entries(store, task_id)
+    if not entries:
+        return {}
+
+    entries_by_alias: dict[str, tuple[str, object]] = {}
+    ambiguous_aliases: set[str] = set()
+    for entry in entries:
+        canonical_id = vuln_record_id(entry.task_id, entry.source_expert_id, entry.point_id)
+        aliases = {
+            str(entry.vuln_key or '').strip(),
+            canonical_id,
+            f'{entry.source_expert_id}:{entry.point_id}',
+            f'{entry.source_expert_id}::{entry.point_id}',
+        }
+        for alias in aliases:
+            if not alias:
+                continue
+            existing = entries_by_alias.get(alias)
+            if existing is not None and existing[0] != canonical_id:
+                ambiguous_aliases.add(alias)
+            else:
+                entries_by_alias[alias] = (canonical_id, entry)
+
+    packets_by_id: dict[str, dict] = {
+        pid: prow
+        for pid, prow, _rev in repo.list_collection('port_packets', task_id=task_id)
+        if isinstance(prow, dict)
+    }
+
+    inflight_wos = {
+        s.record.work_order_id for s in store.list_inflight_sessions()
+        if s.record.task_id == task_id
+    }
+    deliveries_cache: dict[str, dict | None] = {}
+    out: dict[str, dict] = {}
+
+    for work in orders:
+        if work.status == statuses.COMPLETED or work.work_order_id in explicit:
+            continue
+        if (work.expert_id != 'dynamic_prober'
+                or work.exit_review_for
+                or work.parent_delivery):
+            continue
+        bindings = work.port_bindings if isinstance(work.port_bindings, dict) else {}
+        raw_keys = bindings.get('unverified_vuln_keys')
+        if not isinstance(raw_keys, (list, tuple)) or not raw_keys:
+            continue
+        norm_keys = [str(k).strip() for k in raw_keys if isinstance(k, str) and str(k).strip()]
+        if len(norm_keys) != len(raw_keys):
+            continue
+
+        settling_pairs: list[tuple[str, str]] = []
+        all_settled = True
+        for key in norm_keys:
+            lookup_key = key
+            if lookup_key not in entries_by_alias and ':' in lookup_key:
+                parts = [p for p in lookup_key.split(':') if p]
+                if len(parts) == 3 and parts[1].startswith('pkt-'):
+                    pkt_row = packets_by_id.get(parts[1])
+                    if pkt_row is not None and str(pkt_row.get('producer_expert_id') or '').strip() != parts[0]:
+                        all_settled = False
+                        break
+                    lookup_key = f'{parts[0]}:{parts[2]}'
+            if lookup_key in ambiguous_aliases or lookup_key not in entries_by_alias:
+                all_settled = False
+                break
+            _cid, entry = entries_by_alias[lookup_key]
+            if entry.state not in SETTLED_CANDIDATE_STATES:
+                all_settled = False
+                break
+            del_id = str(entry.last_delivery_id or '').strip()
+            if not del_id:
+                all_settled = False
+                break
+            if del_id not in deliveries_cache:
+                loaded_del = repo.load('deliveries', del_id)
+                deliveries_cache[del_id] = loaded_del[0] if loaded_del and isinstance(loaded_del[0], dict) else None
+            del_row = deliveries_cache[del_id]
+            if (not del_row
+                    or (del_row.get('task_id') and del_row.get('task_id') != task_id)
+                    or del_row.get('disposition') != 'accepted'):
+                all_settled = False
+                break
+            settling_wo_id = str(del_row.get('work_order_id') or '').strip()
+            if (not settling_wo_id
+                    or settling_wo_id == work.work_order_id
+                    or settling_wo_id not in completed_wos):
+                all_settled = False
+                break
+            settling_pairs.append((settling_wo_id, del_id))
+
+        if not all_settled or not settling_pairs:
+            continue
+        if not _work_order_cleanup_confirmed(store, task_id, work.work_order_id, inflight_wos):
+            continue
+        latest_wo_id = max(
+            settling_pairs,
+            key=lambda pair: (_numeric_id_order(pair[1]), _numeric_id_order(pair[0])),
+        )[0]
+        out[work.work_order_id] = {
+            'superseded_by': latest_wo_id,
+            'unverified_vuln_keys': list(norm_keys),
+            'settling_work_order_ids': sorted({pair[0] for pair in settling_pairs}),
+            'settling_delivery_ids': sorted({pair[1] for pair in settling_pairs}),
+        }
+    return out
+
+
+def ledger_settled_prober_supersessions(store, task_id: str) -> dict[str, str]:
+    """Return ``{superseded_work_order_id: settling_work_order_id}`` under the 7-point contract."""
+    return {
+        work_id: info['superseded_by']
+        for work_id, info in _ledger_settled_prober_details(store, task_id).items()
+    }
+
+
+def reconcile_settled_prober_micro_batches(store, ids, task_id: str) -> dict[str, str]:
+    """Record auditable supersession events and close non-terminal settled micro-batches."""
+    details = _ledger_settled_prober_details(store, task_id)
+    if not details:
+        return {}
+    existing_events = {
+        (str(ev.get('work_order_id') or ''), str(ev.get('superseded_by') or ''))
+        for ev in store.list_events(task_id, kinds=(MICRO_BATCH_SUPERSEDED_EVENT,))
+    }
+    reconciled: dict[str, str] = {}
+    for work_id, info in sorted(details.items()):
+        settling_wo_id = info['superseded_by']
+        stored = store.load_work_order(work_id)
+        if stored is None or stored.record.status == statuses.COMPLETED:
+            continue
+        if ids is not None and (work_id, settling_wo_id) not in existing_events:
+            store.append_event(ids.mint('evt'), {
+                'kind': MICRO_BATCH_SUPERSEDED_EVENT,
+                'task_id': task_id,
+                'work_order_id': work_id,
+                'superseded_by': settling_wo_id,
+                'unverified_vuln_keys': info['unverified_vuln_keys'],
+                'settling_work_order_ids': info['settling_work_order_ids'],
+                'settling_delivery_ids': info['settling_delivery_ids'],
+                'reason': (
+                    f'All {len(info["unverified_vuln_keys"])} fixed dynamic_prober candidate key(s) '
+                    f'were settled in vuln_ledger by accepted delivery '
+                    f'{", ".join(info["settling_delivery_ids"])} ({settling_wo_id}).'
+                ),
+                'simulation': True,
+            })
+            existing_events.add((work_id, settling_wo_id))
+        if stored.record.status in (statuses.WAITING, statuses.PENDING):
+            store.save_work_order(Stored(
+                replace(
+                    stored.record,
+                    status=statuses.CANCELLED,
+                    waiting_for='',
+                    wait_reason=(
+                        f'微批次全部候选键已由已接纳工单 {settling_wo_id} '
+                        f'（{", ".join(info["settling_delivery_ids"])}）在账本结算，显式替代关闭。'
+                    ),
+                    wait_generation=None,
+                ),
+                stored.revision,
+            ))
+        reconciled[work_id] = settling_wo_id
+    return reconciled
+
+
 def replacements(store, task_id):
-    return {row.record.replacement_of: row.record.work_order_id for row in store.list_work_orders(task_id)
-            if row.record.replacement_of}
+    out = {row.record.replacement_of: row.record.work_order_id for row in store.list_work_orders(task_id)
+           if row.record.replacement_of}
+    for work_id, settling_wo_id in ledger_settled_prober_supersessions(store, task_id).items():
+        out.setdefault(work_id, settling_wo_id)
+    return out

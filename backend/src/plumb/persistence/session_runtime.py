@@ -306,8 +306,15 @@ class SessionRuntime:
         self._streams_dir_ready = False
         self._stream_lock = threading.Lock()
 
+    @staticmethod
+    def lock_path_for(evidence_root: Path, task_id: str, session_id: str) -> Path:
+        return Path(evidence_root) / task_id / f'.{session_id}-process.lock'
+
+    def lock_path(self) -> Path:
+        return self.lock_path_for(self.evidence.root, self.task_id, self.session_id)
+
     def lock(self):
-        return execution_lock(self.evidence.root / self.task_id / f'.{self.session_id}-process.lock')
+        return execution_lock(self.lock_path())
 
     def _stream_path(self) -> Path:
         if not _SAFE_ID.fullmatch(self.task_id) or not _SAFE_ID.fullmatch(self.session_id):

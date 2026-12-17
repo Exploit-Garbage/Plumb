@@ -29,18 +29,30 @@ class NativeGoalControl:
         runtime.state.goal, runtime.state.goal_observed = goal, True
         return goal
 
-    def pause_and_stop(self):
+    def pause_goal(self):
+        """Pause an active native goal without immediately interrupting in-flight turns."""
         runtime = self.runtime
         runtime.quiescing = True
         pending, runtime.pending_tools = list(runtime.pending_tools), []
         for message in pending:
             runtime._server_request(message)
-        goal = self.get()
-        if goal and goal['status'] == 'active':
+        observed = runtime.state.goal
+        if isinstance(observed, dict) and observed.get('status') == 'active':
+            # Skip redundant pre-pause thread/goal/get round-trip that gives app-server a
+            # window to auto-start an extra continuation turn before pause takes effect.
             self.set('paused')
             goal = self.get()
+        else:
+            goal = self.get()
+            if goal and goal['status'] == 'active':
+                self.set('paused')
+                goal = self.get()
         if goal and goal['status'] == 'active':
             raise CodexError('Native goal remained active after host pause', cleanup_confirmed=False)
+        return goal
+
+    def pause_and_stop(self):
+        self.pause_goal()
         self._interrupt_active()
 
     def _interrupt_active(self):

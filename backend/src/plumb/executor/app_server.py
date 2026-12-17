@@ -21,6 +21,8 @@ from plumb.executor.codex import (
     MODEL_ENV, CodexError, _parse_events, _policy_config, _preflight_reason,
     _prepare_prompt, _unstarted_result, _web_search_mode,
 )
+from plumb.executor.codex_environment import auth_denied_paths, prepare_isolated_codex_home
+from plumb.executor.output_schema import provider_output_schema_mode, resolve_wire_output_schema
 from plumb.executor.provider import CodexProvider
 from plumb.executor.app_server_protocol import Notification
 from plumb.executor.app_server_state import TurnState
@@ -118,8 +120,24 @@ def _looks_like_strict_config_error(message: str, stderr: str) -> bool:
         'error loading config',
         'invalid configuration',
         'invalid config',
+        'invalid transport',
+        'url is not supported for stdio',
+        'mcp_servers',
     )
     return any(marker in combined for marker in markers)
+
+
+def _extract_stderr_error_detail(stderr: str) -> str | None:
+    lines = (stderr or '').splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith('Error: '):
+            detail = line.removeprefix('Error: ').strip()
+            if index + 1 < len(lines):
+                context = lines[index + 1].strip()
+                if context.startswith('in `'):
+                    detail = f'{detail} ({context})'
+            return detail
+    return None
 
 
 def _native_goal_active(request):
@@ -225,20 +243,25 @@ class AppServerExecutor(Executor):
             # _summarize_probe still fails closed if the provider catalog or child lifecycle
             # evidence is missing.
             request = replace(request, capability_receipt={'features': ['subagents']})
-        if self.provider is not None:
-            try:
+        try:
+            if self.provider is not None:
                 self.provider.validate_for_run(model)
-            except ValueError as error:
-                raise CodexError(str(error), partial_result=_unstarted_result(
-                    request.task_id, 'executor_error'), diagnostics={
-                        'phase': 'pre_start', 'process_started': False,
-                        'turn_start_attempted': False, 'retryable_startup': False,
-                        'error_kind': 'executor_config_invalid',
-                    }) from error
+            output_schema_mode = provider_output_schema_mode(self.provider)
+        except ValueError as error:
+            raise CodexError(str(error), partial_result=_unstarted_result(
+                request.task_id, 'executor_error'), diagnostics={
+                    'phase': 'pre_start', 'process_started': False,
+                    'turn_start_attempted': False, 'retryable_startup': False,
+                    'error_kind': 'executor_config_invalid',
+                }) from error
         native_goal_active = _native_goal_active(request)
         native_subagents_active = _native_subagents_active(request)
-        prompt = _prepare_prompt(request, current_attempt=True, include_schema=not native_goal_active)
-        precheck = provider_input_precheck(prompt, request.output_schema, request.dynamic_tools)
+        wire_schema = resolve_wire_output_schema(request.output_schema, mode=output_schema_mode)
+        prompt = _prepare_prompt(
+            request, current_attempt=True, include_schema=not native_goal_active,
+            wire_schema=wire_schema,
+        )
+        precheck = provider_input_precheck(prompt, wire_schema, request.dynamic_tools)
         if not precheck['within_limit']:
             raise CodexError(
                 'Codex app-server input exceeds the 1,048,576-character provider limit before transport start.',
@@ -248,22 +271,43 @@ class AppServerExecutor(Executor):
                              'observed_utf8_bytes': precheck['total_bytes']})
         runtime_dir = Path(request.agent_dir or request.session_dir) / '.codex-runtime'
         runtime_dir.mkdir(parents=True, exist_ok=True)
+        codex_home, isolation_info = prepare_isolated_codex_home(
+            runtime_dir,
+            provider=self.provider,
+            secret_env_names=request.secret_env_names,
+            include_user_config=True,
+            migrate_thread_id=(request.thread_id if request.native_goal_resume else None),
+        )
+        denied_paths = tuple(dict.fromkeys((
+            *request.denied_read_paths,
+            *auth_denied_paths(Path(isolation_info['host_codex_home']), codex_home),
+        )))
         args = _build_args(self.executable, request.allowed_read_roots, request.role, self.provider,
-                           runtime_dir=runtime_dir, denied_paths=request.denied_read_paths,
+                           runtime_dir=runtime_dir, denied_paths=denied_paths,
                            documentation_search=request.documentation_search, tool_profile=request.tool_profile,
                            cwd=request.session_dir, secret_env_names=request.secret_env_names,
                            native_subagents=native_subagents_active,
                            native_goal=native_goal_active, network_access=request.network_access)
-        runtime = _runtime_type(request)(AppServerTransport(args, request), request, model, self.policy,
+        transport = AppServerTransport(
+            args, request,
+            codex_home=codex_home,
+            isolated_codex_home=(codex_home if isolation_info['isolated'] else None),
+            codex_home_info=isolation_info,
+            runtime_dir=runtime_dir,
+        )
+        runtime = _runtime_type(request)(transport, request, model, self.policy,
                            enable_native_subagents=(not self._capability_probe or native_probe))
         runtime.probe_setup = self._probe_setup
+        runtime.output_schema_mode = output_schema_mode
         return runtime.run(prompt)
 
 
 class _Runtime:
-    def __init__(self, transport, request, model, policy=None, *, enable_native_subagents=True):
+    def __init__(self, transport, request, model, policy=None, *, enable_native_subagents=True,
+                 output_schema_mode=None):
         validate_request(request, 'app-server')
         self.transport, self.model = transport, model
+        self.output_schema_mode = output_schema_mode
         self.subagent_bridge = None
         self.subagent_runner = None
         self._base_call_tool = request.call_tool
@@ -317,6 +361,7 @@ class _Runtime:
         self.tool_calls_count = 0
         self._last_steer_check = 0.0
         self._bypass_deadline_for_child_stop = False
+        self.codex_home_breach = None
 
     def _call_tool(self, name, arguments, call_id):
         from plumb.contracts.subagent import SUBAGENT_TOOLS
@@ -442,10 +487,9 @@ class _Runtime:
             pass
         partial = self.state.result(self.transport.raw, 'executor_error')
         message = str(error)
-        detail = next((line for line in self.transport.diagnostics['stderr'].splitlines()
-                       if line.startswith('Error: ')), None)
+        detail = _extract_stderr_error_detail(self.transport.diagnostics.get('stderr', ''))
         if detail and 'closed' in message:
-            message += ': ' + detail.removeprefix('Error: ')
+            message += ': ' + detail
         diagnostics = {**getattr(error, 'diagnostics', {}), **self.transport.diagnostics,
                        'phase': self.phase,
                        'rpc': self.rpc,
@@ -499,22 +543,56 @@ class _Runtime:
         if self.model:
             params['model'] = self.model
         method = 'thread/resume' if resume else 'thread/start'
+        ephemeral = self.request.tool_profile == 'format_repair'
         if resume:
             params.update(threadId=self.request.thread_id, excludeTurns=True)
         else:
-            params['ephemeral'] = False
+            params['ephemeral'] = ephemeral
             if self.request.dynamic_tools:
                 params['dynamicTools'] = list(self.request.dynamic_tools)
-        result, resume = self._open_thread(method, params, resume)
+        result, resume = self._open_thread(method, params, resume, ephemeral=ephemeral)
         self.thread_info = result['thread']
         self.state.thread_id = result['thread']['id']
         if resume and self.state.thread_id != self.request.thread_id:
             raise CodexError('Codex app-server resumed a different thread')
+        if not ephemeral:
+            self._verify_rollout_isolation(result['thread'].get('path'))
         self.transport.publish({'phase': 'thread', 'agent_id': self.request.agent_id,
                                 'thread_id': self.state.thread_id, 'tool_contract': contract,
                                 'previous_thread_id': self.request.thread_id if not resume else None})
 
-    def _open_thread(self, method, params, resume):
+    def _verify_rollout_isolation(self, rollout_path):
+        expected_home = getattr(self.transport, 'isolated_codex_home', None)
+        if expected_home is None or not isinstance(rollout_path, str) or not rollout_path.strip():
+            return
+        try:
+            expected_root = Path(expected_home).resolve()
+            observed = Path(rollout_path).resolve()
+            contained = observed.is_relative_to(expected_root)
+        except OSError:
+            return
+        if contained:
+            return
+        breach = {
+            'error_kind': 'codex_home_isolation_breached',
+            'expected_codex_home': str(expected_root),
+            'observed_rollout_path': str(rollout_path),
+            'remediation_hint': (
+                '检测到 codex 启动脚本覆盖了 CODEX_HOME，导致 rollout 写入外部目录；'
+                '请将包装脚本中的 export CODEX_HOME=... 改为 export CODEX_HOME="${CODEX_HOME:-...}"。'
+            ),
+        }
+        self.codex_home_breach = breach
+        if hasattr(self.transport, 'isolation_breach'):
+            self.transport.isolation_breach = breach
+        self.transport.publish({'phase': 'isolation-warning', **breach})
+        if os.environ.get('PLUMB_STRICT_CODEX_HOME_ISOLATION') == '1':
+            raise CodexError(
+                'Isolated CODEX_HOME was overridden by the executable launcher: ' + breach['remediation_hint'],
+                diagnostics=breach,
+            )
+
+    def _open_thread(self, method, params, resume, *, ephemeral=False):
         try:
             return self._call(method, params), resume
         except RpcError as error:
@@ -525,7 +603,7 @@ class _Runtime:
         # rollout is gone. A replacement thread starts a new usage baseline.
         params = {key: value for key, value in params.items()
                   if key not in ('threadId', 'excludeTurns')}
-        params['ephemeral'] = False
+        params['ephemeral'] = ephemeral
         if self.request.dynamic_tools:
             params['dynamicTools'] = list(self.request.dynamic_tools)
         self.state.select_thread(resumed=False)
@@ -538,8 +616,11 @@ class _Runtime:
                   'approvalPolicy': 'never', 'runtimeWorkspaceRoots': []}
         if self.model:
             params['model'] = self.model
-        if self.request.output_schema is not None:
-            params['outputSchema'] = self.request.output_schema
+        wire_schema = resolve_wire_output_schema(
+            self.request.output_schema, mode=self.output_schema_mode,
+        )
+        if wire_schema is not None:
+            params['outputSchema'] = wire_schema
         self.state.starting = True
         result = self._call('turn/start', params)
         self.state.turn_id = result['turn']['id']

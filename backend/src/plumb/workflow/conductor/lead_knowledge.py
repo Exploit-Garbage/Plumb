@@ -79,6 +79,7 @@ def role_lines(report, roster, *, store=None, task_id=None):
             'on_demand_enrichment': on_demand_enrichment,
             'completed_singleton_ports': view.get('completed_singleton_ports', {}),
             'completed_audits': view.get('completed_audits', {}),
+            **({'publication': view['publication']} if view.get('publication') else {}),
             'coverage_gaps': view.get('coverage_gaps', []),
             'ready_ports': view.get('ready_ports', {}),
             'vuln_ledger': view.get('vuln_ledger', {}),

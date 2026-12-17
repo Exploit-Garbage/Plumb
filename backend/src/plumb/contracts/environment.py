@@ -51,9 +51,21 @@ def material_ready(store, task_id):
     return bool(state and state['material_ready'])
 
 
-def research_order_reason(state, purpose):
-    if (isolated_planning(state) and state['deployment_policy']['research_order'] == 'deployment_first'
-            and purpose in ('static', 'dynamic') and state['status'] != 'ready'):
+def research_order_reason(state, purpose, *, work=None):
+    if not (isolated_planning(state) and state['deployment_policy']['research_order'] == 'deployment_first'):
+        return ''
+    if state['status'] == 'ready':
+        return ''
+    gated_purpose = purpose in ('static', 'dynamic')
+    if not gated_purpose and work is not None:
+        stage = str(getattr(work, 'research_stage', '') or '')
+        if (
+            not getattr(work, 'exit_review_for', '')
+            and getattr(work, 'expert_id', '') not in ENVIRONMENT_EXPERTS
+            and stage.startswith('dag:')
+        ):
+            gated_purpose = True
+    if gated_purpose:
         return '本任务先完成隔离部署与宿主就绪验证；普通研究等待部署主线，环境前置和独立审核继续。'
     return ''
 
@@ -62,9 +74,11 @@ def preparation_pending(store, task_id):
     state = environment_for(store, task_id)
     if lead_managed(state):
         return False
+    if isolated_planning(state):
+        return bool(state and state['status'] not in ('ready', 'blocked', 'static_only'))
     return bool(state and (state['status'] not in ('ready', 'blocked', 'static_only')
                            or state['status'] == 'ready' and
-                           (not state['material_ready'] and not isolated_planning(state) or not has_compatibility_plan(state)
+                           (not state['material_ready'] or not has_compatibility_plan(state)
                             or plan_review_reason(store, state))))
 
 
@@ -72,6 +86,16 @@ def has_unplanned_environment(store, task_id):
     state = environment_for(store, task_id)
     if state is None or lead_managed(state):
         return False
+    if isolated_planning(state):
+        if state['status'] not in ('ready', 'blocked', 'static_only'):
+            return False
+        if any(
+            not row.record.exit_review_for
+            and work_purpose(row.record) == 'environment'
+            and row.record.status in ('pending', 'running')
+            for row in store.list_work_orders(task_id)
+        ):
+            return False
     plans = store.list_events(task_id, kinds=('plan',))
     return not plans or plans[-1].get('environment_generation') != state['generation']
 

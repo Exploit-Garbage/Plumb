@@ -120,7 +120,7 @@ class HostTools:
             return bind_observation(self, task)
         node = self.config.compute_node_public()
         node = node if node and node['dedicated'] and node['authorized'] else None
-        from plumb.contracts.research_target import remote_scope_target
+        from plumb.contracts.research_target import remote_scope_target, scoped_remote_path
         scope_target = remote_scope_target(scope, node) if node else None
         services = self.config.research.get('external_services', [])
         for name in services:
@@ -131,6 +131,16 @@ class HostTools:
         location = scope_target
         if location is None:
             location = remote_location(goal or original)
+        if location is None and node and not task.read_roots and node.get('product_dir'):
+            prod_dir = node.get('product_dir')
+            orig_loc = scoped_remote_path(original, prod_dir)
+            goal_loc = scoped_remote_path(goal, prod_dir) if goal else None
+            if orig_loc and goal_loc and orig_loc != goal_loc:
+                raise ValueError(
+                    f'Conflicting remote paths between original goal ({orig_loc}) '
+                    f'and resolved goal ({goal_loc}).'
+                )
+            location = orig_loc or goal_loc
         target = None if location is None else {'path': location or node.get('product_dir')}
         if node:
             paths = (target['path'],) if target and target['path'] else ()
@@ -253,7 +263,10 @@ class HostTools:
     def _specs(self, grant, work, session):
         from plumb.kernel.limited_report import request_for_work
 
-        limited_report = request_for_work(self.store, work) is not None
+        limited_report = (
+            hasattr(self.store, 'list_events')
+            and request_for_work(self.store, work) is not None
+        )
         if assigned_evidence_review(self.store, work):
             specs = [session_read_spec()]
         elif grant.get('lab_observation'):
@@ -588,11 +601,19 @@ class HostTools:
         except ActionAdmissionError as error:
             return self._finish_refusal(request, name, args, call_id, key, effect, execution_id, error)
         except ToolArgumentError as error:
-            result = error.result()
+            result = {**error.result(), 'cleanup_confirmed': True, 'remote_call_started': False}
         except (ValueError, OSError, ExternalServiceError) as error:
-            if not invoked and enabled(self.store, request.task_id):
-                return self._finish_refusal(request, name, args, call_id, key, effect, execution_id, error)
-            result = {'status': 'failed', 'error': str(error)}
+            from plumb.service.lab import LabPreExecutionValidationError
+
+            if isinstance(error, LabPreExecutionValidationError):
+                if not invoked and enabled(self.store, request.task_id):
+                    return self._finish_refusal(request, name, args, call_id, key, effect, execution_id, error)
+                result = {'status': 'failed', 'error': str(error),
+                          'cleanup_confirmed': True, 'remote_call_started': False}
+            else:
+                if not invoked and enabled(self.store, request.task_id):
+                    return self._finish_refusal(request, name, args, call_id, key, effect, execution_id, error)
+                result = {'status': 'failed', 'error': str(error)}
         return self._finish_call(request, name, args, call_id, key, generation, result, invoked,
                                   effect, execution_id, observed_at=observed_at)
 

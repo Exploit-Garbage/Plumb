@@ -21,6 +21,7 @@ from plumb.executor.tool_profiles import (binary_identity, catalog_problem, insp
 from plumb.executor.tool_contracts import (PROBE_SEMANTICS_VERSION, TOOL_CONTRACT_VERSION, declared_shapes,
     observed_shapes, required_checks)
 from plumb.executor.probe_tools import ArtifactProbe, artifact_probe_inputs
+from plumb.executor.output_schema import provider_output_schema_mode
 from plumb.executor.provider import provider_catalog_identity
 from plumb.executor.dialogue_profile import TOOL_NAME, probe_assessment, probe_prompt as dialogue_probe_prompt
 from plumb.executor.observation_probe import validate_selection
@@ -52,6 +53,7 @@ def probe_capabilities(*, executable, model, provider, profile, dynamic_tools=()
         'features': [SUBAGENT_FEATURE] if native_subagents else [], 'native_subagents': native_subagents,
         'config_identity': receipt_config_identity(config_identity(secret_env_names=secret_env_names), transport),
         'network_access': network_access, 'provider_catalog': provider_catalog_identity(provider),
+        'output_schema_mode': provider_output_schema_mode(provider),
         'declared_tool_shapes': declared_shapes(dynamic_tools),
         **({'lab_observation_mode': True} if lab_observation_mode else {})}
     if refusal := _transport_refusal(receipt, dynamic_tools, native_subagents):
@@ -211,13 +213,22 @@ def _run_probe(receipt, request, provider, checks, events, executable, model, ob
                 receipt['usage'] = result.usage.as_dict()
         except ExecutorError as error:
             phase = error.diagnostics.get('phase')
+            detail = ' '.join(str(error).split())[:400]
+            summary = f'{type(error).__name__}: {detail}' if detail else type(error).__name__
             receipt['reason'] = ('Executor self-check failed' + (f' during {phase}' if phase else '')
-                                 + ': ' + type(error).__name__)
+                                 + ': ' + summary)
             receipt['failure_code'] = ('provider_requires_code_mode' if 'code mode' in str(error).lower()
                                        else error.diagnostics.get('error_kind', 'executor_error'))
-            receipt['executor_diagnostics'] = {key: error.diagnostics[key] for key in (
-                'phase', 'process_started', 'turn_start_attempted', 'turn_id_observed')
+            diag_fields = {key: error.diagnostics[key] for key in (
+                'phase', 'process_started', 'turn_start_attempted', 'turn_id_observed',
+                'error_kind', 'remediation_hint')
                 if key in error.diagnostics}
+            stderr_text = error.diagnostics.get('stderr')
+            if isinstance(stderr_text, str) and stderr_text.strip():
+                excerpt = ' | '.join(line.strip() for line in stderr_text.splitlines() if line.strip())[:400]
+                if excerpt:
+                    diag_fields['stderr_excerpt'] = excerpt
+            receipt['executor_diagnostics'] = diag_fields
             receipt['executor_cleanup_confirmed'] = error.cleanup_confirmed
             if problem := tool_argument_problem(error.diagnostics, request.dynamic_tools):
                 receipt['tool_argument_error'] = problem
@@ -379,6 +390,14 @@ def _exec_checks(result, profile):
 def _local_checks(runtime, checks):
     checks.append({'check': 'runtime_identity', 'status': 'succeeded',
                    'user_agent': runtime.initialize_info.get('userAgent')})
+    breach = getattr(runtime, 'codex_home_breach', None)
+    checks.append({'check': 'codex_home_isolation', 'status': 'failed' if breach else 'succeeded',
+                   **({'breach': breach} if breach else {})})
+    if breach:
+        raise ExecutorError(
+            'Isolated CODEX_HOME was overridden by the executable launcher: ' + breach['remediation_hint'],
+            diagnostics=breach,
+        )
     check = _mcp_check(runtime)
     checks.append(check)
     if check['status'] != 'succeeded':

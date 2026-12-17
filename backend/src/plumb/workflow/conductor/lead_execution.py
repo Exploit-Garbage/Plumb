@@ -197,7 +197,10 @@ def _settle(conductor, report, request, result, elapsed, context, research_input
         remember_observation(store, conductor._ids, session, context['supervision'], outcome,
                              review_only=context['review_only'])
         outcome = replace(outcome, observed_completed=context['completed'])
-        outcome = _finish_protocol(conductor, store, context, outcome, research_inputs, research_stage)
+        outcome = _finish_protocol(
+            conductor, store, context, outcome, research_inputs, research_stage,
+            allow_block=allow_block,
+        )
         if charged:
             spend_round(store, session.task_id)
         task_stop_reason = None if reason == 'timeout' else reason
@@ -209,7 +212,7 @@ def _late_result(conductor, store, session, result, elapsed):
     from plumb.workflow.conductor.loop import PlanRoundResult
     from plumb.workflow.conductor.plan_correction import release_running_correction
 
-    release_running_correction(store, session.task_id, session.session_id)
+    release_running_correction(store, session.task_id, session.repair_of_session_id or session.session_id)
     settle_session_usage(store, session.session_id, session.task_id, result, elapsed,
                          metering=conductor._metering is not None, debit_round=False)
     store.append_event(conductor._ids.mint('evt'), {
@@ -220,13 +223,16 @@ def _late_result(conductor, store, session, result, elapsed):
                             reason='Historical Lead result archived without applying its plan.')
 
 
-def _finish_protocol(conductor, store, context, outcome, research_inputs, research_stage):
+def _finish_protocol(conductor, store, context, outcome, research_inputs, research_stage, *,
+                     allow_block=True):
     from plumb.workflow.conductor import goal
 
     task_id = context['session'].task_id
     state = latest_lead_format(store, task_id)
     exhausted = bool(state and state['state'] == 'exhausted')
-    if exhausted and (outcome.format_error or blocked_input_review(store, task_id)):
+    if (exhausted
+            and not (getattr(outcome, 'malformed_model_output', False) and not allow_block)
+            and (outcome.format_error or blocked_input_review(store, task_id))):
         from plumb.workflow.conductor.plan_correction import release_running_correction
 
         owner_session_id = context['session'].repair_of_session_id or context['session'].session_id

@@ -61,10 +61,12 @@ def _stage_row(delivery, directory, packets, permission):
 
 
 def _limited_permissions(store, task_id):
-    from plumb.kernel.limited_report import current, requests, settlement
+    from plumb.kernel.limited_report import PURPOSE_CLOSURE_REPORT, current, requests, settlement
 
     permissions = {}
     for request in requests(store, task_id):
+        if request.get('purpose') == PURPOSE_CLOSURE_REPORT:
+            continue
         result = settlement(store, request)
         if result and result['state'] == 'accepted' and current(store, request):
             permissions[result['delivery_id']] = request['request_id']
@@ -137,7 +139,8 @@ def _package_files(store, evidence, task_id, delivery):
     work = store.load_work_order(delivery['work_order_id']).record
     consumed = set(work.inputs) | set(work.dependency_inputs)
     sources.extend(_consumed_artifacts(store, task_id, consumed, delivery['delivery_id']))
-    selected, issues = _package_paths(sources, delivery['delivery_id'])
+    is_limited = getattr(work, 'research_stage', '') == 'host:limited_report'
+    selected, issues = _package_paths(sources, delivery['delivery_id'], archival_sources=is_limited)
     files = []
     for path, source, artifact in selected:
         files.append({'package_path': path, 'relative_path': artifact['relative_path'],
@@ -160,7 +163,7 @@ def _consumed_artifacts(store, task_id, consumed, owner_id):
                         if artifact['artifact_ref'] in consumed)
 
 
-def _package_paths(sources, owner_id):
+def _package_paths(sources, owner_id, *, archival_sources=False):
     groups = {}
     for source, artifact in sources:
         groups.setdefault(artifact['relative_path'], {})[artifact['artifact_ref']] = (source, artifact)
@@ -173,7 +176,10 @@ def _package_paths(sources, owner_id):
             output = path
             if ref != root_ref or path.startswith('_plumb/'):
                 output = f'_plumb/sources/{source["delivery_id"]}/{path}'
-                issues.append(f'同路径或保留目录中的原件另存为 {output}；未改写报告引用。')
+                # For host:limited_report snapshots, archiving historical consumed source files
+                # under _plumb/sources/<del-id>/... is expected layout, not a packaging collision.
+                if not (archival_sources and source['delivery_id'] != owner_id):
+                    issues.append(f'同路径或保留目录中的原件另存为 {output}；未改写报告引用。')
             selected.append((output, source, artifact))
     return selected, issues
 

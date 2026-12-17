@@ -95,4 +95,6 @@ def finish_probe(state, spec, checks, result, *, accepted):
                     'evidence_ids': result.get('evidence_ids', [])}
     return {**state, 'stage': 'readiness', 'status': 'ready' if accepted else 'observed',
             'verification': verification,
+            **({'needs_reverify': False, 'invalidated_reason': None,
+                'deployment_failure': None} if accepted else {}),
             'evidence_ids': list(dict.fromkeys([*state['evidence_ids'], *verification['evidence_ids']]))}

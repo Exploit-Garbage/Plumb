@@ -297,18 +297,41 @@ class LabService:
                                  scan_profile_context=material_scan_profile),
                              cancelled=cancelled, on_output=on_output, context=context)
 
+    def validate_run_args(self, task_id, args, *, context=None):
+        """Pure pre-admission validation for ``plumb_lab_run`` before any hold or SSH call."""
+        if not isinstance(args, dict):
+            raise LabPreExecutionValidationError('plumb_lab_run arguments must be an object.')
+        command = args.get('command')
+        if not isinstance(command, str) or not command.strip() or '\x00' in command:
+            raise LabPreExecutionValidationError('Lab command must be nonempty text without NUL bytes.')
+        grant, _node = self._grant(task_id)
+        workspace = self._workspace(grant, context)
+        _validated_cleanup_paths(args.get('cleanup_paths'), workspace=workspace)
+        cwd = args.get('cwd')
+        if cwd is not None:
+            try:
+                remote_path(cwd)
+            except ValueError as error:
+                raise LabPreExecutionValidationError(str(error)) from error
+        timeout = args.get('execution_timeout_s', DEFAULT_LAB_EXECUTION_TIMEOUT_SECONDS)
+        if timeout is not None:
+            _validated_execution_timeout_seconds(timeout)
+
     def run(self, task_id, command, cwd=None, *, cancelled=None, on_output=None, context=None,
             execution_timeout_s=DEFAULT_LAB_EXECUTION_TIMEOUT_SECONDS, effect=None,
             cleanup_paths=None):
         if not isinstance(command, str) or not command.strip() or '\x00' in command:
-            raise ValueError('Lab command must be nonempty text without NUL bytes.')
-        validated_cleanup_paths = _validated_cleanup_paths(cleanup_paths)
+            raise LabPreExecutionValidationError('Lab command must be nonempty text without NUL bytes.')
         grant, node = self._grant(task_id)
         _require_setup(grant)
         target = grant.remote_paths[0] if grant.remote_paths else None
         workspace = self._workspace(grant, context)
+        validated_cleanup_paths = _validated_cleanup_paths(cleanup_paths, workspace=workspace)
         default = str(PurePosixPath(workspace) / 'work') if context and context.session_id else target
-        cwd = remote_path(cwd or default or grant.node.get('product_dir') or grant.workdir)
+        try:
+            cwd = remote_path(cwd or default or grant.node.get('product_dir') or grant.workdir)
+        except ValueError as error:
+            raise LabPreExecutionValidationError(str(error)) from error
         execution_timeout_s = _validated_execution_timeout_seconds(execution_timeout_s)
         request = {'command': command, 'cwd': cwd, 'execution_timeout_s': execution_timeout_s}
         if validated_cleanup_paths is not None:
@@ -610,7 +633,41 @@ class LabService:
                               error_code='runtime_dependency_missing',
                               missing_dependency=error.missing_dependency,
                               cleanup_confirmed=True)
+        if (operation in RUNNER_OPERATIONS
+                and isinstance(result, dict)
+                and result.get('cleanup_confirmed') is False
+                and row.get('runner_protocol') == RUNNER_PROTOCOL
+                and row.get('receipt_path')):
+            result = self._reconcile_unconfirmed_cleanup(node, row, result)
         return self._settle(row, result)
+
+    def _reconcile_unconfirmed_cleanup(self, node, row, result):
+        """Perform at most one bounded read-only reconcile_receipt probe before escalating
+        cleanup_confirmed=False. Never re-executes commands and never fabricates confirmation."""
+        try:
+            with self._open_transport(node) as transport:
+                probe = getattr(transport, 'reconcile_receipt', None)
+                if not callable(probe):
+                    return result
+                receipt = _redact_result(probe(row['receipt_path']), node)
+        except Exception:
+            return result
+        if (isinstance(receipt, dict)
+                and receipt.get('event') == 'finished'
+                and receipt.get('cleanup_confirmed') is True
+                and receipt.get('operation_id') == row['operation_id']
+                and receipt.get('runner_protocol') == RUNNER_PROTOCOL):
+            status = result.get('status', 'failed')
+            if status == 'succeeded':
+                status = 'failed'
+            return {
+                **result,
+                'status': status,
+                'cleanup_confirmed': True,
+                'runner_receipt': receipt,
+                'cleanup_reconciled_inline': True,
+            }
+        return result
 
     def _record_runner_protocol(self, row, transport):
         if row['operation'] not in RUNNER_OPERATIONS or getattr(transport, 'runner_protocol', None) != RUNNER_PROTOCOL:
@@ -730,22 +787,59 @@ def _invoke_transport_material(transport, request, *, cancelled=None, on_output=
         return transport.material(**kwargs, cancelled=cancelled, on_output=on_output)
 
 
-def _validated_cleanup_paths(cleanup_paths):
+class LabPreExecutionValidationError(ValueError):
+    """Local argument/path validation failure raised before any remote SSH operation starts."""
+
+
+def _expand_session_cleanup_path(item, workspace):
+    if not workspace or not isinstance(item, str):
+        return item
+    base = PurePosixPath(workspace)
+    prefixes = (
+        ('${PLUMB_SESSION_WORK}', str(base / 'work')),
+        ('$PLUMB_SESSION_WORK', str(base / 'work')),
+        ('${PLUMB_SESSION_OUT}', str(base / 'out')),
+        ('$PLUMB_SESSION_OUT', str(base / 'out')),
+        ('${PLUMB_SESSION_ROOT}', str(base)),
+        ('$PLUMB_SESSION_ROOT', str(base)),
+        ('${TMPDIR}', str(base / 'tmp')),
+        ('$TMPDIR', str(base / 'tmp')),
+    )
+    for token, replacement in prefixes:
+        if item == token:
+            return replacement
+        if item.startswith(token + '/'):
+            return replacement + item[len(token):]
+    return item
+
+
+def _validated_cleanup_paths(cleanup_paths, *, workspace=None):
     if cleanup_paths is None:
         return None
     if not isinstance(cleanup_paths, (list, tuple)) or not all(
             isinstance(item, str) and item.strip() and '\x00' not in item for item in cleanup_paths):
-        raise ValueError('cleanup_paths must be an array of nonempty path strings without NUL bytes.')
-    return [remote_path(item) for item in cleanup_paths]
+        raise LabPreExecutionValidationError(
+            'cleanup_paths must be an array of nonempty path strings without NUL bytes.'
+        )
+    resolved = []
+    for item in cleanup_paths:
+        expanded = _expand_session_cleanup_path(item.strip(), workspace)
+        try:
+            resolved.append(remote_path(expanded))
+        except ValueError as error:
+            raise LabPreExecutionValidationError(str(error)) from error
+    return resolved
 
 
 def _validated_execution_timeout_seconds(timeout):
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise ValueError('execution_timeout_s must be a number of seconds.')
+        raise LabPreExecutionValidationError('execution_timeout_s must be a number of seconds.')
     timeout = float(timeout)
     if not 0.01 <= timeout <= MAX_LAB_EXECUTION_TIMEOUT_SECONDS:
-        raise ValueError('execution_timeout_s must be between 0.01 and '
-                         f'{MAX_LAB_EXECUTION_TIMEOUT_SECONDS:g} seconds.')
+        raise LabPreExecutionValidationError(
+            'execution_timeout_s must be between 0.01 and '
+            f'{MAX_LAB_EXECUTION_TIMEOUT_SECONDS:g} seconds.'
+        )
     return timeout
 
 

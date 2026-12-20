@@ -58,6 +58,61 @@ conductor (orchestration & planning)
 
 ## Requirements & Installation
 
+### Option A: Official Docker Image (Recommended — Zero Local Dependencies)
+
+The official multi-arch public control-plane image (**`ghcr.io/exploit-garbage/plumb:latest`**, `linux/amd64` + `linux/arm64`, ~620 MB) comes pre-packaged with **Python 3.13**, **SQLite 3.55+**, a pinned standalone **Codex CLI**, `ripgrep`, `openssh-client`, `zstd`, `jq`, and the pre-built Web Console — **no local Python, SQLite, Node.js, or Codex setup required**.
+
+> **Recommended Host Resources**: Allocate **>= 20 GB free disk space** on the mounted `./workspace` directory (`plumb.db`, streaming traces, `.ssh/known_hosts`, and reports are persisted directly on host storage, never inside the container layer) and **>= 4 GB RAM** (with `1 GB` `/dev/shm`, pre-configured in `docker-compose.yml`).
+
+You only need to provide **4 inputs** (your LLM Responses endpoint + API key, and your authorized SSH lab host + password):
+
+```sh
+# 1. Pull the latest official image (linux/amd64 & linux/arm64, no login required)
+docker pull ghcr.io/exploit-garbage/plumb:latest
+docker run --rm ghcr.io/exploit-garbage/plumb:latest version
+
+# 2. Create a local .env with ONLY your model endpoint/key and authorized lab host/password
+mkdir -p workspace
+cat > .env <<'EOF'
+PLUMB_PRODUCT=example-product
+PLUMB_MODEL_BASE_URL=https://api.deepseek.com
+PLUMB_MODEL_NAME=deepseek-chat
+PLUMB_MODEL_API_KEY=replace-with-your-model-key
+PLUMB_LAB_HOST=192.0.2.10
+PLUMB_LAB_PASSWORD=replace-with-your-lab-password
+EOF
+chmod 600 .env
+
+# 3. Verify executor readiness (auto-generates ./workspace/plumb.json & pins SSH host key on first run)
+docker run --rm --pull=always --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+  ghcr.io/exploit-garbage/plumb:latest \
+  --product example-product executor check --transport app-server --profile all
+
+# 4. Start and run an adaptive research task
+docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+  ghcr.io/exploit-garbage/plumb:latest \
+  --product example-product start \
+    --workflow adaptive \
+    --scope "192.0.2.10:/product/example-product" \
+    --goal "Conduct security research on example-product under /product/example-product on lab host 192.0.2.10. Prioritize real deployment and live verification first, then audit and verify whether unauthenticated RCE exists. Authorized private test environment."
+
+docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+  ghcr.io/exploit-garbage/plumb:latest \
+  --product example-product run task-1
+```
+
+Or launch the local HTTP control-plane API (`http://127.0.0.1:8000/docs`) in one command with `docker-compose.yml` (includes `init: true`, `shm_size: 1gb`, `nofile: 65536`, and log rotation):
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+> **Stay Up to Date**: Every push to `main` automatically rebuilds `ghcr.io/exploit-garbage/plumb:latest`; because the base runtime layers are cached, `docker pull ghcr.io/exploit-garbage/plumb:latest` (or `--pull=always`) only downloads a few MB of updated code layers in seconds.
+>
+> **SSH Key Auth (Optional)**: To use an SSH private key instead of `PLUMB_LAB_PASSWORD`, mount it read-only (`-v ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro`) and set `PLUMB_LAB_KEY_FILE=/root/.ssh/id_ed25519`.
+
+### Option B: Local Source Install
+
 Requires **Python 3.13+** linked against **SQLite 3.51.3 or newer**, plus a configured **Codex CLI**. Node.js and npm are optional and only needed for the local Web console.
 
 > **Platform Support**: Native **Linux / macOS** control plane; on **Windows**, run Plumb inside **WSL (Ubuntu 24.04)** — see the step-by-step [Windows (WSL) Installation Guide](https://docs.superhuman.com/@plumb/plumb-official-documentation-english).

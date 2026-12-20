@@ -58,6 +58,61 @@ conductor（总控规划）
 
 ## 环境要求与安装
 
+### 方式 A：官方 Docker 镜像一键启动（推荐，零本地依赖）
+
+官方公开多架构控制面镜像（**`ghcr.io/exploit-garbage/plumb:latest`**，原生支持 `linux/amd64` 与 `linux/arm64`，约 `620 MB`，无需登录即可直接拉取）已默认预装并锁死 **Python 3.13**、**SQLite 3.55+**、独立静态版 **Codex CLI**、`ripgrep`、`openssh-client`、`zstd`、`jq` 及预编译前端——**无需在宿主机手动安装 Python、SQLite、Node.js 或 Codex CLI**。
+
+> **宿主机空间与资源建议**：挂载的 `./workspace` 宿主机目录建议预留 **≥ 20 GB 可用磁盘空间**（`plumb.db`、完整流式思考轨迹、`.ssh/known_hosts`、证据包与报告均直接落盘到宿主机挂载卷，不占用容器可写层空间），并为 Docker 分配 **≥ 4 GB 内存**（`docker-compose.yml` 已默认配置 `shm_size: 1gb`、`nofile: 65536` 与日志轮转）。
+
+用户只需填写 **4 项信息**（大模型 Responses Endpoint + API Key，以及已授权 Lab 实验机地址 + 密码），容器首次启动会自动生成 `./workspace/plumb.json` 并完成 SSH 主机密钥首次信任钉扎：
+
+```sh
+# 1. 拉取官方最新镜像（支持 linux/amd64 与 linux/arm64，免登录直接拉取）
+docker pull ghcr.io/exploit-garbage/plumb:latest
+docker run --rm ghcr.io/exploit-garbage/plumb:latest version
+
+# 2. 创建本地 .env（仅需填写模型 Endpoint/Key 与已授权实验机地址/密码）
+mkdir -p workspace
+cat > .env <<'EOF'
+PLUMB_PRODUCT=example-product
+PLUMB_MODEL_BASE_URL=https://api.deepseek.com
+PLUMB_MODEL_NAME=deepseek-chat
+PLUMB_MODEL_API_KEY=替换为实际模型密钥
+PLUMB_LAB_HOST=192.0.2.10
+PLUMB_LAB_PASSWORD=替换为实际实验机密码
+EOF
+chmod 600 .env
+
+# 3. 执行器全量自检（首次运行自动生成 ./workspace/plumb.json 并钉扎实验机 SSH 指纹）
+docker run --rm --pull=always --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+  ghcr.io/exploit-garbage/plumb:latest \
+  --product example-product executor check --transport app-server --profile all
+
+# 4. 创建并启动 Adaptive 研究任务
+docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+  ghcr.io/exploit-garbage/plumb:latest \
+  --product example-product start \
+    --workflow adaptive \
+    --scope "192.0.2.10:/product/example-product" \
+    --goal "针对 192.0.2.10 实验机 /product/example-product 目录下的 example-product 产品开展安全研究，优先完成真实部署与运行环境验证，然后推进代码提取、还原、审计、动态验证与 PoC 编写，最终确认是否存在可验证的未授权 RCE。该目标属于授权私有测试环境。"
+
+docker run --rm --init --shm-size=1g --env-file .env -v "$PWD/workspace:/workspace" \
+  ghcr.io/exploit-garbage/plumb:latest \
+  --product example-product run task-1
+```
+
+也可以使用仓库自带的 `docker-compose.yml` 一键拉起本地 HTTP 控制面 API（`http://127.0.0.1:8000/docs`）：
+
+```sh
+docker compose pull && docker compose up -d
+```
+
+> **保持最新代码版本**：`main` 分支每次提交都会由 GitHub Actions 自动重编推送 `ghcr.io/exploit-garbage/plumb:latest`；由于底层 Python / SQLite / Codex 运行时镜像层可复用，执行 `docker pull ghcr.io/exploit-garbage/plumb:latest`（或在 `docker run` 加 `--pull=always`）仅需增量下载几 MB 代码层即可秒级更新。
+>
+> **SSH 私钥认证（可选）**：如实验机使用私钥登录而非密码，只读挂载私钥文件（`-v ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro`）并设置 `PLUMB_LAB_KEY_FILE=/root/.ssh/id_ed25519` 即可。
+
+### 方式 B：本地源码安装
+
 需要 **Python 3.13+**（且该解释器实际链接 **SQLite 3.51.3+**）以及已安装配置好的 **Codex CLI**；如需使用 Web 控制台，另需 Node.js 和 npm。
 
 > **系统平台说明**：原生支持 **Linux / macOS**；**Windows** 用户请通过 **WSL（Ubuntu 24.04）** 运行 Plumb，完整实测步骤见 [Windows（WSL）安装教程](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)。

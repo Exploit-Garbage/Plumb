@@ -1,5 +1,6 @@
 """Reject remote peers and browser requests outside the local operator origin."""
 
+import os
 from ipaddress import ip_address
 from urllib.parse import urlsplit
 
@@ -17,6 +18,19 @@ def is_loopback(host: str | None) -> bool:
         return False
 
 
+def _is_allowed_peer(peer: str | None) -> bool:
+    if is_loopback(peer):
+        return True
+    # In containerized bridge networking (-p 127.0.0.1:8000:8000), the container observes the
+    # private Docker bridge gateway IP as the TCP peer while Host/Origin remain strictly loopback.
+    if os.environ.get('PLUMB_CONTAINER_BRIDGE') == '1':
+        try:
+            return ip_address(peer or '').is_private
+        except ValueError:
+            return False
+    return False
+
+
 def add_local_boundary(app, origins: list[str]) -> None:
     allowed = frozenset(origins)
 
@@ -25,7 +39,7 @@ def add_local_boundary(app, origins: list[str]) -> None:
         peer = request.client.host if request.client else None
         # ASGI's in-process transport has no network peer. It cannot be selected by an HTTP client.
         in_process = peer == 'testclient'
-        if not in_process and not is_loopback(peer):
+        if not in_process and not _is_allowed_peer(peer):
             return denied('Only local loopback connections are allowed.')
         if not in_process and not is_loopback(request.url.hostname):
             return denied('The control plane must use a loopback host.')

@@ -1,0 +1,115 @@
+name: Build and Publish Official Container Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker/**
+      - backend/**
+      - web/**
+      - plumb
+      - plumb.example.json
+      - scripts/install_preparation_tools.sh
+      - .github/workflows/docker-image.yml
+  workflow_dispatch:
+    inputs:
+      codex_version:
+        description: "Pinned @openai/codex npm version"
+        required: false
+        default: "0.177.4"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ghcr.io/exploit-garbage/plumb
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Record build metadata
+        id: build_meta
+        run: |
+          echo "commit_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU (multi-arch arm64 + amd64)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Smoke-build & verify image locally (linux/amd64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: plumb:smoke
+          build-args: |
+            CODEX_VERSION=${{ github.event.inputs.codex_version || '0.177.4' }}
+            PLUMB_COMMIT_SHA=${{ steps.build_meta.outputs.commit_sha }}
+            PLUMB_BUILT_AT=${{ steps.build_meta.outputs.built_at }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run container runtime verification gates
+        run: |
+          docker run --rm plumb:smoke version
+          docker run --rm --entrypoint python3 plumb:smoke -c \
+            "import sqlite3, plumb, paramiko, fastapi, uvicorn; print('SQLite:', sqlite3.sqlite_version); assert sqlite3.sqlite_version_info >= (3, 51, 3)"
+          docker run --rm --entrypoint codex plumb:smoke --version
+          docker run --rm --entrypoint rg plumb:smoke --version | head -n 1
+          docker run --rm plumb:smoke --help | head -n 20
+          docker run --rm \
+            -e PLUMB_MODEL_BASE_URL=https://api.deepseek.com \
+            -e PLUMB_MODEL_NAME=deepseek-chat \
+            -e PLUMB_MODEL_API_KEY=smoke-dummy-key \
+            -e PLUMB_LAB_HOST=192.0.2.10 \
+            -e PLUMB_LAB_PASSWORD=smoke-only \
+            --entrypoint sh plumb:smoke -c \
+            "plumb-bootstrap --init-only && python3 -c 'import json; c=json.load(open(\"/workspace/plumb.json\")); assert c[\"models\"][\"default\"]==\"custom\" and c[\"models\"][\"providers\"][\"custom\"][\"base_url\"]==\"https://api.deepseek.com\" and c[\"compute\"][\"default\"]==\"lab\" and c[\"compute\"][\"nodes\"][\"lab\"][\"host\"]==\"192.0.2.10\" and c[\"compute\"][\"nodes\"][\"lab\"][\"authorized\"] is True; print(\"BOOTSTRAP_OK\")' && plumb --workspace /workspace --product ci-smoke knowledge-supply status && plumb --workspace /workspace --product ci-smoke start --workflow adaptive --scope '192.0.2.10:/product/smoke' --goal 'CI smoke startup check'"
+          docker run --rm --entrypoint sh plumb:smoke -c \
+            "test -f /app/web/dist/index.html && test -x /app/scripts/install_preparation_tools.sh && command -v ssh && command -v ssh-keyscan && command -v zstd && command -v jq"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & OCI labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build and push multi-arch official image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            CODEX_VERSION=${{ github.event.inputs.codex_version || '0.177.4' }}
+            PLUMB_COMMIT_SHA=${{ steps.build_meta.outputs.commit_sha }}
+            PLUMB_BUILT_AT=${{ steps.build_meta.outputs.built_at }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

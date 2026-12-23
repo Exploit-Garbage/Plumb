@@ -57,9 +57,13 @@ SLICE_BUDGET_FINAL_NOTE = (
     'tool-call, or lab-op guardrail. Stop probing immediately, stage any already-written deliverables '
     'in PLUMB_SESSION_OUT via plumb_artifact_submit_batch or plumb_artifact_submit (bounded staging '
     'allowance remains available), and submit your final structured Delivery JSON now using '
-    'already-observed evidence. Set status="complete" with concrete open_items if all required '
-    'deliverables and L0 checks are satisfied; otherwise mark unverified or blocked checks truthfully '
-    'as condition_blocked, inconclusive, or partial with concrete open_items.'
+    'already-observed evidence. If the required control-plane deliverables are already written and '
+    'staged (including reproduced positive findings or truthful condition_blocked/untested records '
+    'for remaining micro-batch points), set status="complete" (or "partial" with concrete open_items '
+    'for untested scope) — do NOT set status="blocked" merely because the slice ended before testing '
+    'remaining points or because plumb_lab_run is disabled during finalization (host L0 validation '
+    'verifies staged JSON automatically). Only use status="blocked" when the authorized target '
+    'instance itself was unreachable/invalid or no required deliverable exists.'
 )
 
 STAGNATION_FINAL_NOTE = (

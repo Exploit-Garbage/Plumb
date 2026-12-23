@@ -1,8 +1,10 @@
 """Owned app-server process and newline JSON-RPC transport; no model policy lives here."""
 
+import io
 import json
 import os
 import queue
+import select
 import shutil
 import signal
 import subprocess
@@ -200,10 +202,38 @@ class AppServerTransport:
         with self._io_lock:
             del self._watched_responses[identifier]
 
-    def write(self, body):
+    def write(self, body, *, timeout: float = 30.0):
+        payload = json.dumps(body, ensure_ascii=False).encode() + b'\n'
+        stdin = self.process.stdin
         try:
-            self.process.stdin.write(json.dumps(body, ensure_ascii=False).encode() + b'\n')
-            self.process.stdin.flush()
+            fd = stdin.fileno()
+        except (AttributeError, ValueError, io.UnsupportedOperation, OSError):
+            fd = None
+        try:
+            if fd is None:
+                stdin.write(payload)
+                stdin.flush()
+                return
+            stdin.flush()
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            os.set_blocking(fd, False)
+            view = memoryview(payload)
+            while view:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CodexError(f'Codex app-server input stream stalled for {timeout:.1f}s')
+                _, ready, _ = select.select([], [fd], [], min(0.25, remaining))
+                if not ready:
+                    continue
+                try:
+                    written = os.write(fd, view)
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise BrokenPipeError('Codex app-server closed stdin')
+                view = view[written:]
+        except CodexError:
+            raise
         except (BrokenPipeError, OSError) as error:
             raise CodexError('Codex app-server closed its input stream') from error
 

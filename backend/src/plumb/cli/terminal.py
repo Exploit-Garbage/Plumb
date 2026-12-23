@@ -81,7 +81,8 @@ def terminal_main(argv, *, service_factory, out, input_stream):
             return _terminal_command(args, terminal)
         finally:
             if terminal.service is not None:
-                terminal.service.shutdown_worker()
+                wait_shutdown = not getattr(terminal, '_force_detached_exit', False)
+                terminal.service.shutdown_worker(wait=wait_shutdown)
     except (EOFError, KeyboardInterrupt):
         print('\n终端调用已中断。', file=out, flush=True)
         return 130
@@ -133,10 +134,22 @@ class Terminal:
             self.settings = terminal_defaults(args.workspace) or self.settings
         self.service = None
         self.task_id = None
+        self._logo_printed = False
+
+    def _print_tty_logo_once(self):
+        if self._logo_printed or not getattr(self.out, 'isatty', lambda: False)():
+            return
+        self._logo_printed = True
+        import shutil
+        from plumb.cli.sync_renderer import format_ansi_startup_logo
+
+        cols = shutil.get_terminal_size((80, 24)).columns
+        print(format_ansi_startup_logo(width=cols), file=self.out, flush=True)
 
     def configure(self, *, goal_mode=False):
         if not self.interactive:
             raise ValueError('首次使用请在终端运行 plumb --configure，或通过 --contract 提供配置。')
+        self._print_tty_logo_once()
         self.settings = configure(self.profile, ask=self.ask, out=self.out, current=self.settings,
                                   goal_mode=goal_mode)
 
@@ -151,6 +164,7 @@ class Terminal:
 
         if not prompt.strip():
             raise ValueError('Prompt 不能为空。')
+        self._print_tty_logo_once()
         print(f'工作区：{self.args.workspace} | 产品：{self.args.product}', file=self.out, flush=True)
         return run_conversation_prompt(self, prompt, goal_criteria)
 
@@ -159,6 +173,7 @@ class Terminal:
             raise ValueError('--expert 不能为空。')
         if not prompt.strip():
             raise ValueError('单专家调试 prompt 不能为空。')
+        self._print_tty_logo_once()
         if self.settings is None:
             self.configure()
         print(f'单专家调试：{expert_id} | 工作区：{self.args.workspace} | 产品：{self.args.product}',
@@ -202,8 +217,6 @@ class Terminal:
         from plumb.cli.terminal_chat import ChatController
 
         controller = ChatController(self, diagnostics=diagnostics)
-        controller.notice('随时与 Leader 提问或讨论，明确请求后再开始研究。\n\n'
-                          '/resume 打开历史 · /new 新会话 · /help 操作说明')
         exit_source, error_type = 'terminal_return', None
         try:
             if self.input_stream is sys.stdin and self.out.isatty():
@@ -222,10 +235,17 @@ class Terminal:
         finally:
             # The renderer has returned; preserve later notices for the safe exit output.
             controller.diagnostics = None
-            controller.exit(source=exit_source, error_type=error_type)
-            while not controller.ready_to_exit:
-                controller.poll()
-                time.sleep(0.25)
+            if not getattr(controller, 'force_detached_exit', False):
+                controller.exit(source=exit_source, error_type=error_type)
+                exit_deadline = time.monotonic() + 30.0
+                while not controller.ready_to_exit:
+                    if time.monotonic() >= exit_deadline:
+                        controller.detach_local_exit()
+                        break
+                    controller.poll()
+                    time.sleep(0.25)
+            if getattr(controller, 'force_detached_exit', False):
+                self._force_detached_exit = True
             if controller.exit_code:
                 # Keep the unresolved cleanup visible after the input renderer has stopped.
                 print(controller.exit_message, file=self.out, flush=True)
@@ -253,11 +273,23 @@ def _line_details(controller, out, viewed):
 
     selected = controller.selected_agent
     request, controller.details_request = controller.details_request, None
-    if request == 'members':
+    if request in ('members', 'inspect:experts'):
         experts = [agent for agent in controller.agents if agent['role'] != 'lead']
-        rows = [f'{member_name(agent, experts)} · {member_status(agent)} · /agent {agent["agent_id"]}'
+        rows = [f'{member_name(agent, experts)} · {member_status(agent)} · /inspect {agent["agent_id"]}'
                 for agent in experts]
         print(display_text('\n'.join(rows) or '还没有已派发的专家。'), file=out, flush=True)
+    elif request == 'inspect:report':
+        controller.report()
+    elif request == 'resume':
+        rows = [f'{row["conversation_id"]} · {row.get("title") or "未命名会话"} · {row.get("status", "")}'
+                for row in controller.resume_candidates]
+        print(display_text('可用 /resume <ID> 打开以下会话：\n' + '\n'.join(rows)), file=out, flush=True)
+    elif request == 'goal':
+        print('请直接输入 /goal <研究目标> 启动持续研究。', file=out, flush=True)
+    elif request == 'config':
+        roots = controller.terminal.settings.read_roots if controller.terminal.settings else ()
+        print(display_text('非交互模式下请使用 plumb --configure 或 --contract 配置读取目录。当前：'
+                           + ('、'.join(roots) if roots else '未配置')), file=out, flush=True)
     if selected and (viewed != controller.agent_id or request == 'timeline'):
         entries = controller.transcript.visible(controller.agent_id, details=True)
         blocks = timeline_blocks(selected, entries, expanded={entry.key for entry in entries})

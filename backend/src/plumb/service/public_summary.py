@@ -85,7 +85,9 @@ def _current_work(store, task_id, latest):
 
 
 def _constrained_summary(store, task_id, task, blocking):
-    if task.status not in (statuses.BLOCKED, statuses.PAUSED, statuses.CANCELLED):
+    if task.status not in (
+        statuses.BLOCKED, statuses.PAUSED, statuses.PAUSING, statuses.CANCELLED, statuses.CANCELLING,
+    ):
         return None
     snapshot = None
     for event in store.list_events(task_id, kinds=('constrained_report_published', 'recovery')):
@@ -106,7 +108,9 @@ def _constrained_summary(store, task_id, task, blocking):
 def _convergence_audit(store, task_id, task, constrained_summary):
     if isinstance(constrained_summary, dict) and isinstance(constrained_summary.get('convergence_audit'), dict):
         return constrained_summary['convergence_audit']
-    if task.status not in (statuses.BLOCKED, statuses.PAUSED, statuses.CANCELLED):
+    if task.status not in (
+        statuses.BLOCKED, statuses.PAUSED, statuses.PAUSING, statuses.CANCELLED, statuses.CANCELLING,
+    ):
         return None
     for dec in reversed(store.list_decisions(task_id)):
         if isinstance(dec.get('convergence_audit'), dict):

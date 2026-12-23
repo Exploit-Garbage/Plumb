@@ -79,9 +79,20 @@ def _operation(row):
 
 
 def _owned_cause(store, task, facts, pending):
+    from plumb.kernel.pause import pause_details
+
+    pause = pause_details(store, task) if task.status in ('pausing', 'paused') else None
+    pause_source = pause.get('source') if isinstance(pause, dict) else None
+    failed_fact = next((row for row in facts if row.get('state') == 'failed_cleanup'), None)
+    if failed_fact is not None and pause_source in ('unrecorded', 'lab_cleanup_unconfirmed'):
+        op_id = (failed_fact.get('operation') or {}).get('operation_id') or ''
+        detail = failed_fact.get('reason') or (
+            f'实验节点操作 {op_id} 清理回执未确认。' if op_id else '实验节点命令清理回执未确认。'
+        )
+        return {'cause': 'execution_failure', 'reason': detail}
     if cause := stopping_cause(store, task):
         return cause
-    if pending or any(row['state'] == 'failed_cleanup' for row in facts):
+    if pending or failed_fact is not None:
         return {'cause': 'execution_failure',
                 'reason': '执行故障后的清理尚未确认；没有用户停止请求记录。'}
     if facts:

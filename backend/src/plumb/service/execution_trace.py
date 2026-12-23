@@ -16,11 +16,17 @@ def task_trace(store, evidence, task_id):
                       key=lambda row: sequence(row['session_id']))
     works = {row.record.work_order_id: row.record for row in store.list_work_orders(task_id)}
     agents = _records(store, 'agents', task_id)
-    events = store.list_events(task_id)
-    facts = _facts(store, task_id, events)
+    try:
+        plan_events = store.list_events(task_id, kinds=('plan',))
+        attempt_events = store.list_events(task_id, has_attempt=True)
+    except TypeError:
+        all_events = store.list_events(task_id)
+        plan_events = all_events
+        attempt_events = all_events
+    facts = _facts(store, task_id, attempt_events)
     calls = [call_view(row, works.get(row['work_order_id']), agents.get(row.get('agent_id')),
                        facts, evidence) for row in sessions]
-    relations, planners, reused = trace_relations(works, sessions, events)
+    relations, planners, reused = trace_relations(works, sessions, plan_events)
     return {
         'schema': 'expert-trace/v1', 'task_id': task_id, 'task_status': task.status,
         'simulation': True, 'calls': calls,

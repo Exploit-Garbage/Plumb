@@ -780,6 +780,53 @@ def _validate_trigger_verdicts_csv(slot_name: str, raw: bytes) -> list[str]:
     return errors
 
 
+def _accepted_active_chain_ids(store, evidence, task_id: str, *, unauth_only: bool = False) -> set[str] | None:
+    """Return active, non-stale, non-withdrawn chain_ids from accepted chain_analyst deliveries."""
+    if (
+        store is None
+        or evidence is None
+        or not task_id
+        or not hasattr(store, 'list_work_orders')
+    ):
+        return None
+    from plumb.kernel.product_findings import (
+        _accepted_deliveries,
+        _chain_references_withdrawn_vuln,
+        _delivery_artifact,
+        _has_stale_upstream_packet,
+    )
+
+    try:
+        chain_entries = _accepted_deliveries(store, task_id, 'chain_analyst')
+    except Exception:
+        return None
+    if not chain_entries:
+        return set()
+    active_chain_ids: set[str] = set()
+    for c_entry in chain_entries:
+        if _has_stale_upstream_packet(store, task_id, {c_entry.work_order_id}):
+            continue
+        c_art = _delivery_artifact(c_entry.delivery, 'chain_index.csv')
+        if c_art is None:
+            continue
+        try:
+            c_rows = _parse_csv_dicts(evidence.read_bytes(task_id, c_art['artifact_ref']))
+        except Exception:
+            continue
+        for c_row in c_rows:
+            cid = str(c_row.get('chain_id') or '').strip()
+            if not cid:
+                continue
+            if unauth_only and (
+                c_row.get('auth_mode') != 'unauth_rce' or c_row.get('chain_status') != 'complete'
+            ):
+                continue
+            if _chain_references_withdrawn_vuln(store, task_id, c_row):
+                continue
+            active_chain_ids.add(cid)
+    return active_chain_ids
+
+
 def _accepted_unauth_rce_poc_keys(store, evidence, task_id: str) -> set[tuple[str, str]]:
     """Return active, non-stale, non-withdrawn stable 3-of-3 unauth_rce (poc_id, chain_id) pairs."""
     if (
@@ -996,6 +1043,43 @@ def _validate_product_report_bundle(
                 f'[{slot_name}] report.json findings is missing accepted stable unauth_rce PoC mapping(s): '
                 + '; '.join(expected_list)
             )
+
+    if 'accepted_attack_chains' in rep_doc:
+        staged_chains = rep_doc.get('accepted_attack_chains')
+        if not isinstance(staged_chains, list):
+            errors.append(f"[{slot_name}] report.json 'accepted_attack_chains' must be a list when present")
+        else:
+            valid_active_chains = _accepted_active_chain_ids(store, evidence, task_id, unauth_only=False)
+            seen_staged: set[str] = set()
+            for idx, item in enumerate(staged_chains):
+                if not isinstance(item, dict):
+                    errors.append(
+                        f'[{slot_name}] report.json accepted_attack_chains[{idx}] must be a JSON object'
+                    )
+                    continue
+                cid = item.get('chain_id')
+                if not isinstance(cid, str) or not _SAFE_FINDING_SEGMENT_RE.fullmatch(cid):
+                    errors.append(
+                        f'[{slot_name}] report.json accepted_attack_chains[{idx}].chain_id {cid!r} '
+                        'must be a non-empty safe identifier'
+                    )
+                    continue
+                if cid in seen_staged:
+                    errors.append(
+                        f'[{slot_name}] report.json accepted_attack_chains[{idx}] duplicates chain_id {cid!r}'
+                    )
+                    continue
+                seen_staged.add(cid)
+                if item.get('poc_solidified') is not False:
+                    errors.append(
+                        f'[{slot_name}] report.json accepted_attack_chains[{idx}].poc_solidified '
+                        'must explicitly be false (solidified 3/3 PoCs belong in findings[])'
+                    )
+                if valid_active_chains is not None and cid not in valid_active_chains:
+                    errors.append(
+                        f'[{slot_name}] report.json accepted_attack_chains[{idx}].chain_id {cid!r} '
+                        'does not match any active non-withdrawn accepted chain_analyst delivery'
+                    )
 
     return errors
 

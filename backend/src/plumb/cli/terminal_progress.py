@@ -104,7 +104,7 @@ def _important(event, state=None):
     if phase == 'accepted' and event.get('stage') == 'research':
         return bool(event.get('observations') and event.get('evidence_ids'))
     if phase in ('blocked', 'failed', 'format_blocked'):
-        return (state or {}).get('status') in ('blocked', 'failed')
+        return (state or {}).get('status') in ('blocked', 'failed', 'pausing', 'cancelling')
     if phase in ('ready', 'static_only'):
         return bool(event.get('evidence_ids'))
     if phase == 'replaced':

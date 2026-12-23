@@ -86,6 +86,7 @@ def gate_delivery(
         delivery.external_input_requests or delivery.host_control_waits
     ):
         from plumb.kernel.assigned_inputs import (
+            dynamic_prober_partial_usable,
             has_interface_handoff_gaps,
             is_inventory_handoff_extraction,
             restoration_partial_usable,
@@ -105,11 +106,14 @@ def gate_delivery(
         static_partial_usable = static_audit_partial_usable(
             delivery, work_order, artifacts, evidence_store, task_id, store=store,
         )
+        dynamic_partial_usable = dynamic_prober_partial_usable(
+            delivery, work_order, artifacts, evidence_store, task_id, store=store,
+        )
         if partial_usable_handoff:
             completion = None
             if coverage is not None and _goal_coverage_allows_partial_usable(delivery, acceptance):
                 coverage = None
-        elif static_partial_usable:
+        elif static_partial_usable or dynamic_partial_usable:
             completion = None
             if coverage is not None and _goal_coverage_allows_static_partial_usable(delivery, acceptance):
                 coverage = None
@@ -209,6 +213,7 @@ def _audit_outcome(delivery, work, evidence, task_id):
 def _expert_outcome(delivery, work, artifacts, evidence, task_id, *, static_checks=None, store=None):
     from plumb.contracts.io_registry import EXPERT_IO_REGISTRY, REVIEW_MACHINE_ONLY
     from plumb.kernel.assigned_inputs import (
+        dynamic_prober_partial_usable,
         has_interface_handoff_gaps,
         is_archive_handoff_extraction,
         is_inventory_handoff_extraction,
@@ -291,6 +296,50 @@ def _expert_outcome(delivery, work, artifacts, evidence, task_id, *, static_chec
                     }
                     for row in checks
                 )
+    dynamic_partial_eligible = dynamic_prober_partial_usable(
+        delivery, work, artifacts, evidence, task_id, store=store,
+    )
+    promoted_dynamic_gaps = False
+    if dynamic_partial_eligible:
+        mechanical_failures = [
+            row for row in checks
+            if row['gate_id'] in ('artifacts', 'dynamic-verifier', 'static_audit') and row['verdict'] != MET
+        ]
+        expert_failures = [
+            row for row in checks
+            if row['gate_id'] not in ('artifacts', 'dynamic-verifier', 'static_audit') and row['verdict'] != MET
+        ]
+        if (not mechanical_failures
+                and expert_failures
+                and all(
+                    row['gate_id'] == 'gate-dynamic_prober'
+                    and row['item_id'] in ('g1', 'gz')
+                    for row in expert_failures
+                )):
+            raw_index = {
+                (row.get('gate_id'), row.get('item_id')): row
+                for row in (delivery.exit_gate_coverage or ())
+                if isinstance(row, dict)
+            }
+            artifact_names = {row.get('relative_path') for row in (artifacts or ()) if isinstance(row, dict)}
+            if all(
+                _is_honest_static_audit_gap_row(
+                    raw_index.get((row['gate_id'], row['item_id'])),
+                    artifact_names,
+                    evidence,
+                    task_id,
+                )
+                for row in expert_failures
+            ):
+                promoted_dynamic_gaps = True
+                checks = tuple(
+                    row if row['verdict'] == MET else {
+                        **row,
+                        'verdict': MET,
+                        'reason': f'[accepted_with_gaps] {row["reason"]}',
+                    }
+                    for row in checks
+                )
     failures = [row for row in checks if row['verdict'] != MET]
     if failures:
         reason = '\n'.join(f'{row["item_id"]}: {row["reason"]}' for row in failures)
@@ -307,7 +356,17 @@ def _expert_outcome(delivery, work, artifacts, evidence, task_id, *, static_chec
         or promoted_static_gaps
         or any(item.verdict in (UNRESOLVED, UNMET) for item in delivery.goal_coverage)
     )
-    partial_usable = has_inventory_gaps or has_restoration_gaps or has_static_audit_gaps
+    has_dynamic_prober_gaps = dynamic_partial_eligible and (
+        status_norm == 'partial'
+        or promoted_dynamic_gaps
+        or any(item.verdict in (UNRESOLVED, UNMET) for item in delivery.goal_coverage)
+    )
+    partial_usable = (
+        has_inventory_gaps
+        or has_restoration_gaps
+        or has_static_audit_gaps
+        or has_dynamic_prober_gaps
+    )
     if not work.exit_review_for and work.acceptance_scope != 'delivery_repair':
         contract = EXPERT_IO_REGISTRY.get(work.expert_id)
         if contract is not None:

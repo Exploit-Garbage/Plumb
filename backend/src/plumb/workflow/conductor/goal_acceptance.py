@@ -111,7 +111,9 @@ def _request_ready(store, task_id, *, evidence=None):
         return False
     orders = [row.record for row in store.list_work_orders(task_id)]
     if _active_work(store, task_id, allow_optional=True):
-        if not _can_arbitrate_exploratory_waits(store, task_id, evidence=evidence):
+        if not _can_arbitrate_exploratory_waits(
+            store, task_id, evidence=evidence, require_report=False,
+        ):
             return False
     plan = latest_plan(store, task_id)
     if plan is None:
@@ -294,7 +296,7 @@ def _active_work(store, task_id, *, allow_optional):
         for work in (row.record for row in store.list_work_orders(task_id)))
 
 
-def _exploratory_runtime_wait_orders(store, task_id, *, evidence=None):
+def _exploratory_runtime_wait_orders(store, task_id, *, evidence=None, require_report: bool = True):
     """Return exploratory waiting work orders that may be independently arbitrated by read-only
     host:goal_verification, or None when any pending/running work or hard_wait still blocks."""
     from plumb.kernel.runtime_prerequisites import RUNTIME_PREREQUISITE_WAIT
@@ -302,11 +304,18 @@ def _exploratory_runtime_wait_orders(store, task_id, *, evidence=None):
     from plumb.workflow.conductor.repair_resolution import repair_candidates
 
     has_report = has_accepted_report_bundle(store, task_id)
-    if not has_report:
+    if require_report and not has_report:
         return None
     orders = [row.record for row in store.list_work_orders(task_id)]
     if any(work.status in (statuses.PENDING, statuses.RUNNING) for work in orders):
         return None
+    env_state = environment_for(store, task_id)
+    env_not_ready = bool(
+        isinstance(env_state, dict)
+        and not lead_managed(env_state)
+        and (env_state.get('status') in ('blocked', 'static_only', 'failed')
+             or env_state.get('needs_reverify'))
+    )
     eligible_wait_ids = {
         row['work_order_id'] for row in repair_candidates(store, task_id, evidence=evidence)
         if row.get('accepted_candidates')
@@ -315,26 +324,38 @@ def _exploratory_runtime_wait_orders(store, task_id, *, evidence=None):
     for work in orders:
         if work.status != statuses.WAITING:
             continue
-        if is_nonblocking_optional_wait(store, task_id, work, has_report_bundle=True):
+        if is_nonblocking_optional_wait(store, task_id, work, has_report_bundle=has_report):
             continue
-        if work.waiting_for != RUNTIME_PREREQUISITE_WAIT:
-            return None  # Hard wait (external_input, host_control, prerequisite, format, exit_gate).
-        if work.work_order_id in eligible_wait_ids:
-            return None  # An eligible repair candidate exists; Lead must assess it first.
-        exploratory.append(work)
+        if work.waiting_for == RUNTIME_PREREQUISITE_WAIT:
+            if work.work_order_id in eligible_wait_ids:
+                return None  # An eligible repair candidate exists; Lead must assess it first.
+            exploratory.append(work)
+            continue
+        if (work.waiting_for == 'dependency'
+                and work.expert_id == 'dynamic_prober'
+                and not work.exit_review_for
+                and work.attempts == 0
+                and not work.depends_on
+                and env_not_ready):
+            exploratory.append(work)
+            continue
+        return None  # Hard wait (external_input, host_control, prerequisite, format, exit_gate).
     return exploratory
 
 
-def _can_arbitrate_exploratory_waits(store, task_id, *, evidence=None):
-    """Narrow gate: allow read-only host:goal_verification when formal report is reviewed,
-    Lead recommended stop (without rejection), no pending/running/hard_wait exists, and only
-    unresolvable exploratory runtime_prerequisite_gap waits remain."""
+def _can_arbitrate_exploratory_waits(store, task_id, *, evidence=None, require_report: bool = True):
+    """Narrow gate: allow read-only host:goal_verification when formal report is reviewed
+    (or pre-report admission to host:closure_report when require_report=False), Lead recommended
+    stop (without rejection), no pending/running/hard_wait exists, and only unresolvable
+    exploratory waits remain."""
     plan = latest_plan(store, task_id)
     if not (plan and plan.get('stop_recommendation') and not plan.get('rejected')):
         return False
     if any(row.record.task_id == task_id for row in store.list_inflight_sessions()):
         return False
-    exploratory = _exploratory_runtime_wait_orders(store, task_id, evidence=evidence)
+    exploratory = _exploratory_runtime_wait_orders(
+        store, task_id, evidence=evidence, require_report=require_report,
+    )
     return bool(exploratory)
 
 
@@ -344,14 +365,15 @@ def _close_exploratory_waits_on_goal_verified(store, ids, task_id, goal_wo_id, g
     exploratory = _exploratory_runtime_wait_orders(store, task_id, evidence=evidence)
     if not exploratory:
         return
-    reason = (
-        f'Exploratory runtime_prerequisite_gap wait closed after independent original-Goal '
-        f'verification ({goal_wo_id}/{goal_del_id}); branch criteria remain unresolved.'
-    )
     for work in exploratory:
         stored = store.load_work_order(work.work_order_id)
         if stored is None or stored.record.status != statuses.WAITING:
             continue
+        wait_kind = stored.record.waiting_for or 'runtime_prerequisite_gap'
+        reason = (
+            f'Exploratory {wait_kind} wait closed after independent original-Goal '
+            f'verification ({goal_wo_id}/{goal_del_id}); branch criteria remain unresolved.'
+        )
         updated = replace(
             stored.record,
             status=statuses.CANCELLED,

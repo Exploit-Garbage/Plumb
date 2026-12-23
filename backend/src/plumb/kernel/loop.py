@@ -12,6 +12,7 @@ from plumb.contracts.authorization import Authorization
 from plumb.contracts.budget import Budget
 from plumb.contracts.delivery import Delivery
 from plumb.contracts.executor import SessionResult, UsageRecord
+from plumb.contracts.provider_error import is_quota_exhausted
 from plumb.contracts.scheduling import SchedulingPolicy, DEFAULT_CAPACITY
 from plumb.executor.base import ExecutorError
 from plumb.kernel import gates, statuses
@@ -52,7 +53,7 @@ from plumb.kernel.prerequisite_handoff import judge_prerequisite_handoff, settle
 from plumb.kernel.material_admission import bind_prepared_inputs
 from plumb.kernel.lab_admission import block_idle_task, hold_node_candidate
 from plumb.kernel.work_replacement import replacement_input_work, replacement_profile_entry
-from plumb.kernel.provider_cooldown import record_success
+from plumb.kernel.provider_cooldown import clear_quota_circuit, record_success
 from plumb.kernel.work_dependencies import bind_dependency_inputs
 from plumb.kernel.delivery_identity import session_contract, schema_for_session, next_delivery_round
 from plumb.kernel.delivery_submission import (
@@ -163,6 +164,7 @@ class KernelLoop:
         with self._store.transaction() as store:
             store.create_task(task)
             store.save_budget(task.task_id, ledger.as_dict(), 0)
+            clear_quota_circuit(store, self.scheduling.provider_id)
             if research_reform:
                 from plumb.kernel.research_contract import bind
 
@@ -533,6 +535,13 @@ class KernelLoop:
                 blocked = execution_block_reason(store, task_id) or reason or result.stop_reason
                 if not stale and not result.stop_reason:
                     execution_succeeded(store, current)
+                    if (
+                        not blocked
+                        and current.role not in ('experiment', 'deployment')
+                        and not is_quota_exhausted(result.output_error or '')
+                        and (result.output is not None or bool((result.final_text or '').strip()))
+                    ):
+                        clear_quota_circuit(store, current.provider_id)
                 if stale or blocked:
                     artifacts = ()
                     outcome = gates.GateOutcome(gates.BLOCKED, blocked or 'Stale session result.')
@@ -942,7 +951,7 @@ class KernelLoop:
                                  unstarted=unstarted, metering=self._metering is not None)
             session = store.load_session(session_id)
             failure = record_failure(store, session.record, error, self._clock.now())
-            settle_failed_session(store, session, error, failure)
+            settle_failed_session(store, session, error, failure, ids=self._ids, now=self._clock.now())
             if session.record.work_order_id:
                 settled_wo = store.load_work_order(session.record.work_order_id)
                 if settled_wo is not None:
@@ -1125,11 +1134,12 @@ class KernelLoop:
     def owned_task_ids(self):
         return set(self._parallel.task_ids())
 
-    def shutdown(self):
+    def shutdown(self, *, wait: bool = True):
         # The service pauses its owned tasks and cleans their resources before closing workers.
-        self._parallel.shutdown()
-        for task_id in self.owned_task_ids():
-            self.drain_active(task_id)
+        self._parallel.shutdown(wait=wait)
+        if wait:
+            for task_id in self.owned_task_ids():
+                self.drain_active(task_id)
 
     def mount_report(self, task_id=None):
         with self._mount_lock:

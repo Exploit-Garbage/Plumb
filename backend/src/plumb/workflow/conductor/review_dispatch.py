@@ -1,6 +1,7 @@
 """Settle admitted format corrections and exit audits before planning provisional results."""
 
 from plumb.contracts.environment import has_unplanned_environment
+from plumb.kernel.effective_tags import runtime_environment_sensitive
 from plumb.kernel.environment_dispatch import dispatch_ready
 from plumb.kernel.execution import execution_block_reason
 from plumb.kernel.format_recovery import FORMATS
@@ -17,19 +18,35 @@ def review_before_plan(store, task_id, changed_inputs, *, candidate=None):
     works = {row.record.work_order_id: row.record for row in store.list_work_orders(task_id)}
     formats = _latest_formats(store, task_id)
     deliveries = store.latest_deliveries_for_task(task_id)
-    priority = {work.work_order_id for work in works.values()
-                if _priority_work(store, work, formats.get(work.work_order_id),
-                                  deliveries.get(work.work_order_id))}
+    has_env_change = False
     # A protocol failure is still the same unsettled delivery. Substantive results
     # and new instructions must reach Lead before this narrow priority queue advances.
+    # Routine environment generation bumps do not invalidate static exit audits or
+    # narrow same-author format repairs, while runtime-sensitive reviews stay fail-closed.
     for item in changed_inputs:
+        if not item:
+            return False
+        if item[0] == 'environment':
+            has_env_change = True
+            continue
         if item[0] != 'result':
             return False
-        work = works[item[1]]
+        work = works.get(item[1])
+        if work is None:
+            return False
         if _format_work(store, work, formats.get(work.work_order_id), deliveries.get(work.work_order_id)):
             continue
         if work.status != 'waiting' or work.waiting_for != 'exit_gate_review':
             return False
+    priority = set()
+    for work in works.values():
+        state = formats.get(work.work_order_id)
+        delivery = deliveries.get(work.work_order_id)
+        if not _priority_work(store, work, state, delivery):
+            continue
+        if has_env_change and runtime_environment_sensitive(work) and not _format_work(store, work, state, delivery):
+            continue
+        priority.add(work.work_order_id)
     # The same decision is repeated inside each claim transaction. A task-wide yes
     # must not admit unrelated pending work while Lead still has unseen results.
     return candidate.work_order_id in priority if candidate is not None else bool(priority)

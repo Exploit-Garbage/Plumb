@@ -27,6 +27,40 @@ _LEGACY_DIR_CACHE: OrderedDict[str, tuple[int, int, bool, dict[str, list[tuple[i
 _MAX_OFFSET_CACHE = 8192
 _MAX_EOF_CACHE = 4096
 _MAX_LEGACY_CACHE = 512
+_STREAM_LISTENERS_LOCK = threading.Lock()
+_STREAM_LISTENERS: dict[str, dict[int, object]] = {}
+_STREAM_LISTENER_SEQ = 0
+
+
+def register_stream_listener(root: Path | str, callback):
+    """Register an in-process wakeup callback invoked after each JSONL frame append."""
+    global _STREAM_LISTENER_SEQ
+    key = str(Path(root).resolve())
+    with _STREAM_LISTENERS_LOCK:
+        _STREAM_LISTENER_SEQ += 1
+        token = _STREAM_LISTENER_SEQ
+        _STREAM_LISTENERS.setdefault(key, {})[token] = callback
+
+    def unregister() -> None:
+        with _STREAM_LISTENERS_LOCK:
+            bucket = _STREAM_LISTENERS.get(key)
+            if bucket is not None:
+                bucket.pop(token, None)
+                if not bucket:
+                    _STREAM_LISTENERS.pop(key, None)
+
+    return unregister
+
+
+def _notify_stream_listeners(root: Path, path: Path) -> None:
+    key = str(root.resolve())
+    with _STREAM_LISTENERS_LOCK:
+        callbacks = tuple((_STREAM_LISTENERS.get(key) or {}).values())
+    for callback in callbacks:
+        try:
+            callback(path)
+        except Exception:
+            pass
 
 
 def _cache_put(cache: OrderedDict, key, value, limit: int) -> None:
@@ -66,6 +100,7 @@ def append_jsonl_frame(root: Path, path: Path, body: dict, *, dir_ready: bool = 
             view = view[written:]
     finally:
         os.close(descriptor)
+    _notify_stream_listeners(root, path)
 
 
 def _frame_seq(body: dict) -> int | None:
@@ -78,6 +113,66 @@ def _frame_seq(body: dict) -> int | None:
         if suffix.isdigit():
             return int(suffix)
     return None
+
+
+def peek_jsonl_eof_seq(stream_path: Path, *, st=None) -> int:
+    """Return the highest committed sequence number in ``stream_path`` using an O(1) tail read."""
+    if st is None:
+        try:
+            st = os.stat(stream_path, follow_symlinks=False)
+        except OSError:
+            return 0
+    path_str = str(stream_path)
+    ino, size, mtime_ns = st.st_ino, st.st_size, st.st_mtime_ns
+    if size == 0:
+        return 0
+    with _CACHE_LOCK:
+        eof = _JSONL_EOF_CACHE.get(path_str)
+        if eof is not None and eof[2] == ino and eof[1] == size and eof[3] == mtime_ns:
+            return eof[0]
+    try:
+        descriptor = os.open(stream_path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return 0
+    try:
+        with os.fdopen(descriptor, 'rb') as source:
+            window = 65536
+            while True:
+                seek_pos = max(0, size - window)
+                if seek_pos > 0:
+                    source.seek(seek_pos)
+                else:
+                    source.seek(0)
+                chunk = source.read()
+                last_nl = chunk.rfind(b'\n')
+                if last_nl >= 0:
+                    complete = chunk[:last_nl + 1]
+                    new_offset = seek_pos + len(complete)
+                    lines = complete.split(b'\n')[:-1]
+                    # If seek_pos > 0, lines[0] may start mid-line; scan from the end for the last valid seq.
+                    min_idx = 1 if (seek_pos > 0 and len(lines) > 1) else 0
+                    for idx in range(len(lines) - 1, min_idx - 1, -1):
+                        raw_line = lines[idx]
+                        if not raw_line:
+                            continue
+                        try:
+                            body = json.loads(raw_line)
+                        except (json.JSONDecodeError, UnicodeDecodeError):
+                            continue
+                        if isinstance(body, dict):
+                            seq = _frame_seq(body)
+                            if seq is not None:
+                                if idx == len(lines) - 1:
+                                    with _CACHE_LOCK:
+                                        _cache_put(_JSONL_OFFSET_CACHE, (path_str, seq), (new_offset, ino), _MAX_OFFSET_CACHE)
+                                        if new_offset == size:
+                                            _cache_put(_JSONL_EOF_CACHE, path_str, (seq, new_offset, ino, mtime_ns), _MAX_EOF_CACHE)
+                                return seq
+                if seek_pos == 0:
+                    return 0
+                window *= 2
+    except OSError:
+        return 0
 
 
 def read_jsonl_frames(stream_path: Path, initial_seq: int, *, st=None) -> tuple[list[tuple[int, dict]], int]:
@@ -227,7 +322,49 @@ def _process_identity(pid):
     return identity
 
 
-def stream_frames(evidence, task_id, cursors=None):
+def fast_forward_stream_cursors(evidence, task_id: str, *, exclude_session_ids=()) -> dict[str, int]:
+    """Build EOF stream cursors for a task without replaying historical frame bodies."""
+    if evidence is None:
+        return {}
+    directory = evidence.root / task_id
+    if not directory.is_dir():
+        return {}
+    excluded = set(exclude_session_ids or ())
+    cursors: dict[str, int] = {}
+    jsonl_sessions: set[str] = set()
+    streams_dir = directory / 'streams'
+    has_streams_dir = streams_dir.is_dir() and not streams_dir.is_symlink()
+    if has_streams_dir:
+        try:
+            with os.scandir(streams_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith('.jsonl') or entry.is_symlink():
+                        continue
+                    session_id = name[:-len('.jsonl')]
+                    jsonl_sessions.add(session_id)
+                    if session_id in excluded:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    eof_seq = peek_jsonl_eof_seq(Path(entry.path), st=st)
+                    if eof_seq > 0:
+                        cursors[session_id] = eof_seq
+        except OSError:
+            pass
+    legacy = legacy_stream_blobs(directory, has_streams_dir=has_streams_dir)
+    for session_id, rows in legacy.items():
+        if session_id in jsonl_sessions or session_id in excluded:
+            continue
+        max_seq = max((seq for seq, _ in rows), default=0)
+        if max_seq > 0:
+            cursors[session_id] = max_seq
+    return cursors
+
+
+def stream_frames(evidence, task_id, cursors=None, *, only_session_ids=None):
     """List live-stream frame receipts past the per-session cursors.
 
     Sequence numbers compare as integers (stream-10 outranks stream-2); frames return in
@@ -235,6 +372,7 @@ def stream_frames(evidence, task_id, cursors=None):
     """
     cursors = dict(cursors) if cursors else {}
     initial_cursors = dict(cursors)
+    allowed = set(only_session_ids) if only_session_ids is not None else None
     if evidence is None:  # a service built without an evidence root has no frames to list
         return [], cursors
     directory = evidence.root / task_id
@@ -251,12 +389,14 @@ def stream_frames(evidence, task_id, cursors=None):
                     name = entry.name
                     if not name.endswith('.jsonl') or entry.is_symlink():
                         continue
+                    session_id = name[:-len('.jsonl')]
+                    jsonl_sessions.add(session_id)
+                    if allowed is not None and session_id not in allowed:
+                        continue
                     try:
                         st = entry.stat(follow_symlinks=False)
                     except OSError:
                         continue
-                    session_id = name[:-len('.jsonl')]
-                    jsonl_sessions.add(session_id)
                     initial_seq = initial_cursors.get(session_id, 0)
                     records, max_seq = read_jsonl_frames(Path(entry.path), initial_seq, st=st)
                     if max_seq > cursors.get(session_id, 0):
@@ -271,6 +411,8 @@ def stream_frames(evidence, task_id, cursors=None):
     legacy = legacy_stream_blobs(directory, has_streams_dir=has_streams_dir)
     for session_id, rows in legacy.items():
         if session_id in jsonl_sessions:
+            continue
+        if allowed is not None and session_id not in allowed:
             continue
         cutoff = initial_cursors.get(session_id, 0)
         for seq, identifier in rows:

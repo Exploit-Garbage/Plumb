@@ -93,8 +93,17 @@ def observed_inputs(store, task_id, lead_session_id, inputs):
     if not plan or plan.get('lead_session_id') != lead_session_id:
         return inputs
     # Never sample current results here: work may have finished while the Lead was replying.
-    return (frozenset(item for item in inputs if item[0] not in INPUT_KINDS | {'result'})
-            | result_inputs(plan['work_results']) | observed_supervision(store, task_id))
+    plan_env = frozenset(
+        tuple(item) for item in (plan.get('planning_inputs') or ())
+        if item and item[0] == 'environment'
+    )
+    if plan_env:
+        base = frozenset(
+            item for item in inputs if item[0] not in INPUT_KINDS | {'result', 'environment'}
+        ) | plan_env
+    else:
+        base = frozenset(item for item in inputs if item[0] not in INPUT_KINDS | {'result'})
+    return base | result_inputs(plan['work_results']) | observed_supervision(store, task_id)
 
 
 def planning_results(store, session):

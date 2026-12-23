@@ -3,6 +3,7 @@
 import json
 import shutil
 import sqlite3
+import time
 from pathlib import Path
 
 from plumb.kernel import statuses
@@ -10,6 +11,10 @@ from plumb.adapters.decompilers import configuration
 from plumb.executor.codex_environment import inspect_codex_home_mode
 from plumb.persistence.agent_runtime_gc import measure_workspace_storage, prune_workspace_runtime
 from plumb.persistence.dialogue_state import turn_owns_execution
+from plumb.persistence.provider_cooldown import (
+    COLLECTION as COOLDOWN_COLLECTION,
+    quota_circuit_status,
+)
 from plumb.service.operations_restore import restored_dialogue_row
 
 
@@ -26,9 +31,16 @@ def doctor(service):
               for kind in ('jar_decompile', 'elf_decompile') for config, reason in [configuration(kind)]}
     storage = measure_workspace_storage(store, service._evidence)
     codex_home = inspect_codex_home_mode(provider=getattr(service._kernel._executor, 'provider', None))
+    clock = getattr(getattr(service, '_kernel', None), '_clock', None)
+    now = clock.now() if clock is not None else time.time()
+    quota_circuits = []
+    for pid, _body, _rev in store._repo.list_collection(COOLDOWN_COLLECTION):
+        if circuit := quota_circuit_status(store, pid, now):
+            quota_circuits.append(circuit)
     return {'database': str(store._repo.path), 'schema_version': schema, 'integrity': integrity,
             'inflight': inflight, 'capacity': {'used': len(inflight), 'limit': 4}, 'tools': tools,
             'static_tools': static, 'storage': storage, 'codex_home': codex_home,
+            'provider_quota_circuits': quota_circuits,
             'resources': [body for _id, body, _rev in store._repo.list_collection('application_resources')
                           if not body['cleanup_confirmed']],
             'audit': [body for _id, body, _rev in store._repo.list_collection('operations_audit')],

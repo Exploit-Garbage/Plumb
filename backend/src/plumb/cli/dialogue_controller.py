@@ -21,6 +21,7 @@ class DialogueController:
         self.reply_paused = False
         self.stop_requested, self.stop_error, self.stop_cleanup = False, '', None
         self.stop_turn_id = None
+        self._waiting_attempts = 0
 
     @property
     def working(self):
@@ -56,22 +57,24 @@ class DialogueController:
             return '回复清理未确认' if view.get('response_status') == 'failed' else 'Leader 正在回复或等待'
         return ''
 
-    def reset(self):
+    def reset(self, *, pause_pending: bool = False):
         self.cursors = {}
         self.next_attempt = 0
         self.cancelled_turns.clear()
         self.retry_required = False
         self.attempt_inputs, self.blocked_inputs = set(), set()
         self.stop_signal = Event()
-        self.reply_paused = False
+        self.reply_paused = bool(pause_pending)
         self.stop_requested, self.stop_error, self.stop_cleanup = False, '', None
         self.stop_turn_id = None
+        self._waiting_attempts = 0
 
-    def poll(self, service):
+    def poll(self, service, *, skip_stream=False):
         view = self.chat.conversation
         if view is None:
             return
-        self._stream(service, view['conversation_id'])
+        if not skip_stream:
+            self._stream(service, view['conversation_id'])
         if self.working and self.done.is_set():
             self.worker.join()
             self.worker = None
@@ -104,7 +107,7 @@ class DialogueController:
         self.stop_turn_id = None
         self.attempt_inputs = {row['message_id'] for row in self.chat.conversation.get('messages', ())}
         self.worker = Thread(target=self._respond, args=(service, identifier, self.stop_signal),
-                             name=f'plumb-dialogue-{identifier}', daemon=False)
+                             name=f'plumb-dialogue-{identifier}', daemon=True)
         self.worker.start()
 
     def _respond(self, service, identifier, stopped):
@@ -119,25 +122,58 @@ class DialogueController:
     def _settled(self, service):
         self.next_attempt = time.monotonic() + 1
         if self.stop_signal.is_set():
+            self._waiting_attempts = 0
             self.retry_required = True
             self.blocked_inputs = self.attempt_inputs
             self._settled_stop(service)
             return
         if self.error:
+            self._waiting_attempts = 0
             self.retry_required = True
             self.blocked_inputs = self.attempt_inputs
-            self.chat.notice('Leader 回复未完成：' + self.error + '。消息已保留，可用 /retry 重试。')
+            self.chat.notice('Plumb 回复未完成：' + self.error + '。消息已保留，可在上方待确认卡片按回车重试。')
             return
+        if self.result.get('status') == 'waiting':
+            self._waiting_attempts += 1
+            wait_reason = self.result.get('reason') or '等待前序会话释放执行归属'
+            if not self.chat.working and self._waiting_attempts >= 3:
+                self.retry_required = True
+                self.reply_paused = True
+                self._waiting_attempts = 0
+                if '配额已耗尽' in wait_reason or '限流' in wait_reason:
+                    continue_hint = '、执行 /continue 恢复任务' if getattr(self.chat, 'task_id', None) else ''
+                    self.chat.notice(
+                        f'Plumb 回复暂未启动（{wait_reason}）。待配额恢复、扩容或切换服务商后，'
+                        f'可按 Shift+Tab 在上方卡片选择继续回复{continue_hint}，或直接发送新消息。'
+                    )
+                elif getattr(self.chat, 'task_id', None):
+                    self.chat.notice(
+                        f'Plumb 回复暂未启动（{wait_reason}）。若上次会话异常中断，可执行 /continue 核对恢复，'
+                        '或按 Shift+Tab 在上方卡片选择继续回复。'
+                    )
+                else:
+                    self.chat.notice(
+                        f'Plumb 回复暂未启动（{wait_reason}）。条件就绪后可按 Shift+Tab 在上方卡片选择继续回复。'
+                    )
+                return
+            backoff = min(8.0, float(2 ** min(self._waiting_attempts - 1, 3)))
+            self.next_attempt = time.monotonic() + backoff
+            return
+        self._waiting_attempts = 0
         if self.result.get('status') == 'failed':
             self.retry_required = True
             # Settled failures are no longer queued. Later inputs still deserve their own reply.
             self.blocked_inputs = set()
-            self.chat.notice('Leader 回复未完成：' + self.result.get('reason', '执行失败')
-                             + '。可用 /retry 重试，或 /dismiss 跳过。')
+            self.chat.notice('Plumb 回复未完成：' + self.result.get('reason', '执行失败')
+                             + '。可在上方待确认卡片按回车重试或按 D 跳过。')
             return
         if self.chat.exiting:
             return
-        for proposal in self.result.get('action_proposals', ()):
+        matched_external = bool(self.attempt_inputs & getattr(self.chat, '_pending_external_resumes', set()))
+        if hasattr(self.chat, '_pending_external_resumes'):
+            self.chat._pending_external_resumes.difference_update(self.attempt_inputs)
+        proposals = self.result.get('action_proposals', ())
+        for proposal in proposals:
             try:
                 self.chat.apply_action(proposal['action'], text=proposal.get('text', ''),
                     criteria=tuple(proposal.get('goal_criteria', ())), message_id=proposal.get('message_id'),
@@ -145,6 +181,12 @@ class DialogueController:
             except Exception as error:
                 self.chat.action_error = str(error)
                 self.chat.notice('回复已保存，执行请求未完成：' + str(error))
+        if (
+            matched_external
+            and not any(p.get('action') in ('continue', 'start') for p in proposals)
+            and hasattr(self.chat, '_resume_blocked_after_external_input')
+        ):
+            self.chat._resume_blocked_after_external_input(service)
 
     def _stream(self, service, identifier):
         try:
@@ -154,8 +196,7 @@ class DialogueController:
                 self.chat.notice(f'对话实时消息暂不可用：{error}。已保存的消息仍可查看。')
                 self.chat.stream_error = str(error)
             return
-        for frame in result['events']:
-            self.chat.transcript.frame(frame)
+        self.chat.transcript.ingest_frames(result['events'])
         self.cursors = result['cursors']
 
     def cancel_owned(self, service):
@@ -251,6 +292,8 @@ class DialogueController:
         # resurrect the older reply which the user has just asked to stop.
         self.reply_paused = False
         self.retry_required = False
+        self._waiting_attempts = 0
+        self.next_attempt = 0
 
     def retry(self, identifier=''):
         self._message_action('retry_message', identifier)

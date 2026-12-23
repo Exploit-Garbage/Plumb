@@ -343,9 +343,14 @@ def _dispatch_goal_work(conductor, task_id):
 
 
 def _reformed_ready(conductor, store, task_id):
+    from plumb.workflow.dag_engine import should_yield_auto_verify_to_0day_closure
+
+    now = conductor._kernel._clock.now()
+    yield_auto = should_yield_auto_verify_to_0day_closure(store, task_id, now=now)
     return any(dispatch_ready(store, row.record)
+               and not (yield_auto and conductor._is_kernel_auto_work(row.record))
                and not static_baseline_gap(store, task_id, candidate=row.record)
-               and dispatch_guard(store, row.record, now=conductor._kernel._clock.now())
+               and dispatch_guard(store, row.record, now=now)
                for row in store.list_pending_work_orders(task_id))
 
 
@@ -934,7 +939,11 @@ def active_wait_reasons(store, task_id):
 def distinct_proposals(store, task_id, verdicts, *, resolver_consumers=None):
     epoch = _epoch(store, task_id)
     basis = _proposal_basis(store, task_id)
-    admitted = [row['proposal'] for row in store.list_events(task_id)
+    try:
+        admit_events = store.list_events(task_id, kinds=('work_admitted', 'goal_work_admitted'))
+    except TypeError:
+        admit_events = store.list_events(task_id)
+    admitted = [row['proposal'] for row in admit_events
                 if row.get('kind') in ('work_admitted', 'goal_work_admitted')
                 if row['epoch'] == epoch and _unchanged_admission(store, row, basis)]
     outcomes, active = [], []

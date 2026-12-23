@@ -61,6 +61,18 @@ def is_converged(store, task_id: str) -> bool:
     orders = [row.record for row in store.list_work_orders(task_id)]
     if any(w.status in (statuses.PENDING, statuses.RUNNING) for w in orders):
         return False
+    from plumb.kernel.limited_report import STAGE as LIMITED_REPORT_STAGE
+    from plumb.kernel.work_replacement import replacements
+
+    superseded = set(replacements(store, task_id))
+    if any(
+        w.status == statuses.BLOCKED
+        and not w.exit_review_for
+        and w.research_stage != LIMITED_REPORT_STAGE
+        and w.work_order_id not in superseded
+        for w in orders
+    ):
+        return False
     waiting_orders = [w for w in orders if w.status == statuses.WAITING]
     if waiting_orders:
         has_bundle = has_accepted_report_bundle(store, task_id)

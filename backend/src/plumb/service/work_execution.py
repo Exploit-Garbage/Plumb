@@ -17,8 +17,15 @@ def work_execution_context(store, task_id, *, now=None, failures=None):
         if order >= (previous.get('delivery_round', 0), previous.get('format_revision', 0)):
             latest[key] = row
     formats = {key: row for key, row, _ in store._repo.list_collection('delivery_formats', task_id=task_id)}
-    blockers = [row for row in store.list_events(task_id) if row.get('kind') == 'executor_capability_blocked'
-                and row.get('task_revision') == task.revision] if task.record.status == 'blocked' else []
+    if task.record.status == 'blocked':
+        try:
+            blocker_events = store.list_events(task_id, kinds=('executor_capability_blocked',))
+        except TypeError:
+            blocker_events = store.list_events(task_id)
+        blockers = [row for row in blocker_events if row.get('kind') == 'executor_capability_blocked'
+                    and row.get('task_revision') == task.revision]
+    else:
+        blockers = []
     return {'task': task.record, 'latest': latest, 'formats': formats,
             'sessions': {row['session_id']: row for row in sessions},
             'capability_blocker': blockers[-1] if blockers else None,

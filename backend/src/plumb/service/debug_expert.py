@@ -121,6 +121,8 @@ def run(service, task_id):
                for event in service._store.list_events(task_id)):
         raise ValueError('Task was not created through the single-expert debug entrypoint.')
     with task_dispatch_lock(service._store, task_id):
+        if service._store.load_task(task_id).record.status == statuses.RUNNING:
+            service.reset_provider_quota_circuit()
         while True:
             result = service._kernel.run_round(task_id, prepare_environment=False)
             if execution_block_reason(service._store, task_id):

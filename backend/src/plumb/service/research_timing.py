@@ -110,9 +110,21 @@ def _inside_remote(path, root):
     return '..' not in target.parts and target.is_relative_to(PurePosixPath(root))
 
 
+_TIMING_EVENT_KINDS = (
+    'research_action_candidate',
+    'research_timing_assessment',
+    'research_material_publication',
+    'recovery',
+    'session_resource_wait',
+)
+
+
 def timing_projection(store, task_id):
     contract = contract_for(store, task_id)
-    events = store.list_events(task_id)
+    try:
+        events = store.list_events(task_id, kinds=_TIMING_EVENT_KINDS)
+    except TypeError:
+        events = store.list_events(task_id)
     actions = [row for row in events if row.get('kind') == 'research_action_candidate']
     assessments = [row for row in events if row.get('kind') == 'research_timing_assessment']
     submitted = contract['created_at'] if contract else None

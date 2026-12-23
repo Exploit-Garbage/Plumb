@@ -192,11 +192,11 @@ class PublicationRetryCommandTest(unittest.TestCase):
         controller = ChatController(SimpleNamespace(_service=lambda: service))
         controller.conversation = {'task_id': 'task-1'}
         original = controller.transcript
-        controller.submit('/retry-publication')
+        controller.retry_publication()
         try:
             self.assertTrue(entered.wait(1))
             with self.assertRaisesRegex(ValueError, '正在检查'):
-                controller.submit('/retry-publication')
+                controller.retry_publication()
             controller.conversation = {'task_id': 'task-2'}
             controller.transcript = Transcript()
             self.assertTrue(controller._io_lock.acquire(timeout=1))

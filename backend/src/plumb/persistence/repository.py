@@ -30,6 +30,9 @@ _ACTIVE_TRANSACTIONS = local()
 _VERSION_LOCK = Lock()
 _INPROC_VERSIONS: dict[str, dict[str, int]] = {}
 _EXTERNAL_VERSIONS: dict[str, int] = {}
+_LISTENERS_LOCK = Lock()
+_CHANGE_LISTENERS: dict[str, dict[int, object]] = {}
+_LISTENER_SEQ = 0
 
 _SCHEMA = """CREATE TABLE IF NOT EXISTS records (
     collection TEXT NOT NULL,
@@ -269,12 +272,42 @@ class _ConnectionPool:
             entry.close()
 
 
+def register_change_listener(resolved_key: str, callback):
+    """Register an in-process post-commit notification callback for a repository path."""
+    global _LISTENER_SEQ
+    key = str(Path(resolved_key).resolve())
+    with _LISTENERS_LOCK:
+        _LISTENER_SEQ += 1
+        token = _LISTENER_SEQ
+        _CHANGE_LISTENERS.setdefault(key, {})[token] = callback
+
+    def unregister() -> None:
+        with _LISTENERS_LOCK:
+            bucket = _CHANGE_LISTENERS.get(key)
+            if bucket is not None:
+                bucket.pop(token, None)
+                if not bucket:
+                    _CHANGE_LISTENERS.pop(key, None)
+
+    return unregister
+
+
 def _bump_inproc_version(resolved_key: str, dirty_tasks: set[str]) -> None:
     with _VERSION_LOCK:
         bucket = _INPROC_VERSIONS.setdefault(resolved_key, {'*': 0})
         bucket['*'] += 1
         for tid in dirty_tasks:
             bucket[tid] = bucket.get(tid, 0) + 1
+    with _LISTENERS_LOCK:
+        callbacks = tuple((_CHANGE_LISTENERS.get(resolved_key) or {}).values())
+    if callbacks:
+        frozen_tasks = frozenset(dirty_tasks)
+        for callback in callbacks:
+            try:
+                callback(frozen_tasks)
+            except Exception:
+                # Listener errors must never disrupt committed repository durability.
+                pass
 
 
 class Repository:
@@ -444,7 +477,10 @@ class Repository:
 
     def list_collection(self, collection: str, *, task_id=None, status=None,
                         work_order_id=None, work_order_task_id=None, kinds=None,
-                        author=None, cleanup_confirmed: bool | None = None) -> list[tuple[str, dict, int]]:
+                        author=None, cleanup_confirmed: bool | None = None,
+                        conversation_id=None, tool=None,
+                        has_epoch: bool = False,
+                        has_attempt: bool = False) -> list[tuple[str, dict, int]]:
         """Return every ``(id, body, revision)`` in ``collection``, ordered by id.
 
         The kernel scans collections to drive scheduling — pending tasks to dispatch, inflight
@@ -457,16 +493,63 @@ class Repository:
                 collection, task_id=task_id, status=status,
                 work_order_id=work_order_id, work_order_task_id=work_order_task_id,
                 kinds=kinds, author=author, cleanup_confirmed=cleanup_confirmed,
+                conversation_id=conversation_id, tool=tool,
+                has_epoch=has_epoch, has_attempt=has_attempt,
             )
         if collection == 'lab_operations' and cleanup_confirmed is False:
             # Literal predicates let SQLite match the partial index records_lab_uncleaned.
             predicates, values = ["collection='lab_operations'", "json_extract(body, '$.cleanup_confirmed')=0"], []
+        elif collection == 'events' and has_epoch:
+            predicates, values = ["collection='events'", "json_type(body, '$.epoch') IS NOT NULL"], []
+            if has_attempt:
+                predicates.append("json_type(body, '$.attempt') IS NOT NULL")
+            if cleanup_confirmed is not None:
+                predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
+        elif collection == 'events' and has_attempt:
+            predicates, values = ["collection='events'", "json_type(body, '$.attempt') IS NOT NULL"], []
+            if cleanup_confirmed is not None:
+                predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
+        elif collection == 'events' and tool is not None and kinds is not None and 'host_tool' in tuple(kinds):
+            other_kinds = tuple(k for k in kinds if k != 'host_tool')
+            if other_kinds and task_id is not None and status is None and work_order_id is None and author is None and cleanup_confirmed is None and conversation_id is None:
+                in_clause = ','.join('?' for _ in other_kinds)
+                sql = (
+                    "SELECT id, body, revision FROM ("
+                    f"SELECT id, body, revision FROM records WHERE collection='events' AND json_extract(body, '$.task_id')=? AND json_extract(body, '$.kind') IN ({in_clause}) "
+                    "UNION ALL "
+                    "SELECT id, body, revision FROM records WHERE collection='events' AND json_extract(body, '$.kind')='host_tool' AND json_extract(body, '$.tool')=? AND json_extract(body, '$.task_id')=?"
+                    ") ORDER BY id"
+                )
+                params = [task_id, *other_kinds, tool, task_id]
+                with self._connect(read_only=True) as db:
+                    rows = db.execute(sql, params).fetchall()
+                return [(row[0], json.loads(row[1]), row[2]) for row in rows]
+            if not other_kinds:
+                predicates = ["collection='events'", "json_extract(body, '$.kind')='host_tool'",
+                              "json_extract(body, '$.tool')=?"]
+                values = [tool]
+                kinds = None
+                tool = None
+                if cleanup_confirmed is not None:
+                    predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
+            else:
+                predicates = ["collection='events'",
+                              "(json_extract(body, '$.kind')!='host_tool' OR json_extract(body, '$.tool')=?)"]
+                values = [tool]
+                tool = None
+                if cleanup_confirmed is not None:
+                    predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
         else:
             predicates, values = ['collection=?'], [collection]
             if cleanup_confirmed is not None:
                 predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
+            if has_epoch:
+                predicates.append("json_type(body, '$.epoch') IS NOT NULL")
+            if has_attempt:
+                predicates.append("json_type(body, '$.attempt') IS NOT NULL")
         for field, value in (('task_id', task_id), ('status', status),
-                             ('work_order_id', work_order_id), ('by', author)):
+                             ('work_order_id', work_order_id), ('by', author),
+                             ('conversation_id', conversation_id), ('tool', tool)):
             if value is not None:
                 predicates.append(f"json_extract(body, '$.{field}')=?")
                 values.append(value)
@@ -638,9 +721,13 @@ def _migrate(db):
         if version == 0 and tables and 'records' not in tables:
             raise ValueError('Legacy database requires explicit migration; it is not a rewrite workspace.')
         db.execute(_SCHEMA)
-        for field in ('task_id', 'status', 'work_order_id', 'kind', 'by'):
+        for field in ('task_id', 'status', 'work_order_id', 'kind', 'by', 'conversation_id'):
             db.execute(f"CREATE INDEX IF NOT EXISTS records_{field} ON records "
                        f"(collection, json_extract(body, '$.{field}'), id)")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS records_coll_conv_status ON records "
+            "(collection, json_extract(body, '$.conversation_id'), json_extract(body, '$.status'), id)"
+        )
         db.execute(
             "CREATE INDEX IF NOT EXISTS records_coll_task_kind ON records "
             "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.kind'), id)"
@@ -661,6 +748,21 @@ def _migrate(db):
             "CREATE INDEX IF NOT EXISTS records_lab_uncleaned ON records "
             "(collection, json_extract(body, '$.cleanup_confirmed'), id) "
             "WHERE collection='lab_operations' AND json_extract(body, '$.cleanup_confirmed')=0"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS records_event_epoch ON records "
+            "(collection, json_extract(body, '$.task_id'), id) "
+            "WHERE collection='events' AND json_type(body, '$.epoch') IS NOT NULL"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS records_event_attempt ON records "
+            "(collection, json_extract(body, '$.task_id'), id) "
+            "WHERE collection='events' AND json_type(body, '$.attempt') IS NOT NULL"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS records_event_host_tool ON records "
+            "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.tool'), id) "
+            "WHERE collection='events' AND json_extract(body, '$.kind')='host_tool'"
         )
         db.execute('PRAGMA user_version=1')
         db.commit()

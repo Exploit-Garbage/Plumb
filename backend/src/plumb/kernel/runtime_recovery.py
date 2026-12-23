@@ -26,10 +26,14 @@ DEDUP_AUTO_VERIFY_REASON = 'Deduplicated duplicate auto_verify work order on rec
 
 
 def recover_startup_failures(store, evidence, task_id, now, *, explicit_resume: bool = False, ids=None):
-    from plumb.kernel.work_replacement import reconcile_settled_prober_micro_batches
+    from plumb.kernel.work_replacement import (
+        reconcile_settled_env_work,
+        reconcile_settled_prober_micro_batches,
+    )
 
     _reconcile_quota_circuits(store, task_id, now, explicit_resume=explicit_resume)
     reconcile_settled_prober_micro_batches(store, ids, task_id)
+    reconcile_settled_env_work(store, ids, task_id)
     _deduplicate_auto_verify_work_orders(store, task_id)
     for stored in store.list_work_orders(task_id):
         work = stored.record

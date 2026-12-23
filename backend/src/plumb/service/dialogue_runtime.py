@@ -7,9 +7,21 @@ from pathlib import Path
 
 from plumb.contracts.dialogue import dialogue_schema, dialogue_tool, validate_dialogue_output
 from plumb.contracts.executor import SessionRequest, SessionResult, UsageRecord
-from plumb.contracts.provider_error import rate_limit_failure
+from plumb.contracts.provider_error import (
+    QUOTA_MIN_PROBE_WINDOW_S,
+    _flatten_error_text,
+    is_quota_exhausted,
+    parse_quota_reset_timestamp,
+    quota_exhausted_failure,
+    rate_limit_failure,
+)
+from plumb.contracts.ui_stream import (
+    NATIVE_TEXT_FORMATS,
+    RESPONSE_FORMAT_LEGACY_JSON,
+    RESPONSE_FORMAT_NATIVE_V3,
+)
 from plumb.executor.base import ExecutorError
-from plumb.kernel.provider_cooldown import record_cooldown
+from plumb.kernel.provider_cooldown import record_cooldown, record_quota_exhaustion
 from plumb.kernel.session_workspace import prepare_session_workspace
 from plumb.kernel.taskpack_builder import find_expert_entry, read_must_read
 from plumb.persistence.dialogue_runtime import (
@@ -106,7 +118,7 @@ def _select_request(service, turn, runtime, request, directory, must_read, conte
             prompt=dialogue_prompt(directory, must_read, context, native=True),
             dynamic_tools=(dialogue_tool(),), call_tool=assessment_callback(service, turn, runtime))
         selected = prepare(candidate)
-    receipts.set_response_format('native_text_v2' if selected is not None else 'legacy_json_v1')
+    receipts.set_response_format(RESPONSE_FORMAT_NATIVE_V3 if selected is not None else RESPONSE_FORMAT_LEGACY_JSON)
     return selected if selected is not None else request
 
 
@@ -118,7 +130,7 @@ def _outcome(service, turn, runtime, result, receipts):
         return {'status': 'failed', 'reason': result.output_error, 'cleanup_confirmed': True}
     try:
         output = result.output
-        if runtime.get('response_format') == 'native_text_v2':
+        if runtime.get('response_format') in NATIVE_TEXT_FORMATS:
             output = {'reply': receipts.answer_text(result.final_text),
                       'inputs': assessed_inputs(service, turn)}
         output = validate_dialogue_output(output, turn['message_ids'])
@@ -128,8 +140,8 @@ def _outcome(service, turn, runtime, result, receipts):
 
 
 def _with_reply_text(runtime, receipts, result, outcome):
-    response_format = runtime.get('response_format', 'legacy_json_v1')
-    if response_format != 'native_text_v2':
+    response_format = runtime.get('response_format', RESPONSE_FORMAT_LEGACY_JSON)
+    if response_format not in NATIVE_TEXT_FORMATS:
         return outcome
     # Settlement can still observe a late cancellation after a clean model completion.
     text = receipts.reply_text() or result.final_text or ''
@@ -175,7 +187,27 @@ def _put(service, runtime, suffix, content, kind):
 
 
 def _provider_fault(service, runtime, error):
-    if rate_limit_failure({'reason': str(error), **error.diagnostics}):
+    diagnostic = {'reason': str(error), **(error.diagnostics or {})}
+    if quota_exhausted_failure(diagnostic) or is_quota_exhausted(str(error), diagnostic):
+        now = service._kernel._clock.now()
+        reset_text = '\n'.join(
+            part for part in (str(error or ''), _flatten_error_text(diagnostic.get('provider_error')))
+            if part
+        )
+        parsed_until = parse_quota_reset_timestamp(reset_text, now)
+        until = parsed_until if parsed_until is not None else float(now) + QUOTA_MIN_PROBE_WINDOW_S
+        with service._store.transaction() as store:
+            record_quota_exhaustion(
+                store,
+                runtime['provider_id'],
+                now=now,
+                until=until,
+                reason=str(error),
+                source_task_id=runtime.get('task_id'),
+                source_session_id=runtime.get('turn_id'),
+            )
+        return
+    if rate_limit_failure(diagnostic):
         with service._store.transaction() as store:
             record_cooldown(store, runtime['provider_id'], service._kernel._clock.now(), 30,
                             runtime['turn_id'])

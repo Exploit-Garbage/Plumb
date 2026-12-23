@@ -442,7 +442,18 @@ def settle_wait(store, fresh, outcome):
 def recheck_context(store, work):
     if not requests_allowed(work):
         return ''
-    events = [row for row in store.list_events(work.task_id) if row.get('work_order_id') == work.work_order_id
+    try:
+        raw_events = store.list_events(
+            work.task_id,
+            kinds=(
+                'external_input_requested',
+                'external_input_recheck_requested',
+                'runtime_prerequisite_gap_recheck_requested',
+            ),
+        )
+    except TypeError:
+        raw_events = store.list_events(work.task_id)
+    events = [row for row in raw_events if row.get('work_order_id') == work.work_order_id
               and (row.get('kind') in ('external_input_requested', 'external_input_recheck_requested')
                    or (row.get('kind') == 'runtime_prerequisite_gap_recheck_requested'
                        and row.get('legacy_external_input_request_id') == row['request_id']))]

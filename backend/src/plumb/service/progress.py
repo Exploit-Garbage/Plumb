@@ -3,6 +3,7 @@
 from collections import defaultdict
 
 from plumb.kernel.research_admission import work_admission
+from plumb.workflow.conductor.impact import admission_read_scope
 from plumb.service.checkpoint_progress import checkpoint_recoveries
 from plumb.service.work_status import current_delivery, work_phase, helper_facts_available
 from plumb.service.operation_progress import legacy_operation_events
@@ -10,6 +11,7 @@ from plumb.kernel.external_input import pending_requests
 from plumb.service.work_execution import effective_work_status, work_execution_context
 from plumb.service.work_links import linked_work_status
 
+_PROGRESS_CORE_KINDS = ('environment_progress', 'plan')
 _PROGRESS_EVENT_KINDS = ('environment_progress', 'plan', 'host_tool')
 
 
@@ -28,12 +30,22 @@ _PREPARATION_PURPOSES = {
 
 def _list_progress_events(store, task_id):
     try:
-        return store.list_events(task_id, kinds=_PROGRESS_EVENT_KINDS)
+        return store.list_events(
+            task_id, kinds=_PROGRESS_EVENT_KINDS, tool='plumb_environment_record',
+        )
     except TypeError:
-        return store.list_events(task_id)
+        try:
+            return store.list_events(task_id, kinds=_PROGRESS_EVENT_KINDS)
+        except TypeError:
+            return store.list_events(task_id)
 
 
 def task_progress(store, task_id, *, execution=None):
+    with admission_read_scope(store, task_id):
+        return _task_progress_impl(store, task_id, execution=execution)
+
+
+def _task_progress_impl(store, task_id, *, execution=None):
     execution = work_execution_context(store, task_id) if execution is None else execution
     task = execution['task']
     events = _list_progress_events(store, task_id)

@@ -5,6 +5,7 @@ _SOURCES = {
     'command_pause': ('operator', '收到 /pause 命令。'),
     'command_exit': ('operator', '收到退出命令；退出前暂停并清理研究。'),
     'keyboard_escape': ('operator', '主界面收到 Esc 暂停输入。'),
+    'keyboard_pause': ('operator', '快捷控制栏收到暂停请求。'),
     'keyboard_interrupt': ('operator', '收到中断输入（Ctrl-C 或 SIGINT）。'),
     'keyboard_eof': ('operator', '收到 Ctrl-D 退出输入；退出前暂停并清理研究。'),
     'terminal_eof': ('kernel', '终端输入已关闭；暂停并清理研究。'),
@@ -17,6 +18,7 @@ _SOURCES = {
     'session_exception': ('kernel', '会话执行发生不可局部隔离异常，触发任务暂停并清理在途会话。'),
     'lead_error': ('kernel', 'Lead 编排发生异常，触发任务暂停并清理在途会话。'),
     'provider_quota_exhausted': ('kernel', '模型服务商配额已耗尽，自动暂停研究等待配额重置或切换服务商。'),
+    'lab_cleanup_unconfirmed': ('kernel', '实验节点命令清理回执未确认，内核自动挂起任务并保留执行归属等待清理核对。'),
     'service': ('kernel', '调用方未提供暂停触发来源。'),
 }
 
@@ -50,8 +52,22 @@ def pause_request(task_id, source, created_at, error_type=None, *,
 def pause_details(store, task):
     if task.status not in ('pausing', 'paused'):
         return None
-    request = next((row for row in reversed(store.list_decisions(task.task_id))
-                    if row.get('disposition') == 'paused'), {})
+    paused_rows = [
+        (idx, row) for idx, row in enumerate(store.list_decisions(task.task_id))
+        if row.get('disposition') == 'paused'
+    ]
+    if not paused_rows:
+        return {'source': 'unrecorded', 'created_at': None,
+                'reason': '历史记录未保存暂停触发来源，无法判断具体入口。'}
+    # Compare by recorded timestamp first so cross-prefix IDs (e.g. 'op-1' vs 'dec-42')
+    # never invert chronological order.
+    _idx, request = max(
+        paused_rows,
+        key=lambda item: (
+            float(item[1]['created_at']) if isinstance(item[1].get('created_at'), (int, float)) else -1.0,
+            item[0],
+        ),
+    )
     if 'source' not in request:
         return {'source': 'unrecorded', 'created_at': None,
                 'reason': '历史记录未保存暂停触发来源，无法判断具体入口。'}

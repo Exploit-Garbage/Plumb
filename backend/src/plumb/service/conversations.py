@@ -1,6 +1,7 @@
 """A conversation survives terminal restarts; opening it never starts research."""
 
 from plumb.kernel.records import Task
+from plumb.persistence.provider_cooldown import clear_quota_circuit
 from plumb.service.conversation_messages import append_message, bind_messages, messages_for_conversation
 from plumb.persistence.dialogue_state import active_turn, applying_action, response_state
 from plumb.persistence.message_submissions import record_submission, submitted_message, validate_submission_id
@@ -25,10 +26,11 @@ class ConversationOperations:
                 if body['product_id'] == self._kernel._product_id]
         bound = {task_id for body in rows for task_id in _task_ids(body)}
         tasks = [Task.from_dict(body) for _id, body, _revision in self._store._repo.list_collection('tasks')]
+        tasks_by_id = {task.task_id: task for task in tasks}
         rows.extend(self._legacy_conversation(task) for task in tasks
                     if task.product_id == self._kernel._product_id and task.task_id not in bound)
         rows.sort(key=lambda row: (row['updated_at'], row['conversation_id']), reverse=True)
-        return [self._conversation_summary(row) for row in rows]
+        return [self._conversation_summary(row, tasks_by_id=tasks_by_id) for row in rows]
 
     def open_conversation(self, identifier):
         body, _revision = self._conversation(identifier)
@@ -127,6 +129,9 @@ class ConversationOperations:
             message = append_message(self, store, target, text, role, kind, agent_id,
                                      leader_recipient=leader_recipient, submission_id=submission_id)
             record_submission(store, message, submission_id)
+            if role == 'user':
+                provider_id = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default'
+                clear_quota_circuit(store, provider_id)
             return message
 
     def _conversation(self, identifier, *, store=None):
@@ -147,9 +152,15 @@ class ConversationOperations:
                 'title': task.goal[:80], 'task_id': task.task_id, 'created_at': 0,
                 'updated_at': 0, 'legacy': True}
 
-    def _conversation_summary(self, body):
-        status = self._require_task(body['task_id']).record.status if body['task_id'] else 'idle'
-        return {**body, 'status': status, 'current_task_id': body['task_id'],
+    def _conversation_summary(self, body, *, tasks_by_id=None):
+        tid = body['task_id']
+        if not tid:
+            status = 'idle'
+        elif tasks_by_id is not None and tid in tasks_by_id:
+            status = tasks_by_id[tid].status
+        else:
+            status = self._require_task(tid).record.status
+        return {**body, 'status': status, 'current_task_id': tid,
                 'linked_tasks': _links(body), 'task_ids': _task_ids(body),
                 **response_state(self._store, body['conversation_id'])}
 

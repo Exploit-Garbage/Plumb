@@ -38,4 +38,9 @@ def admission_problem(kernel, store, task_id, *, role='expert', work=None):
     if reason := retry_wait_reason(store, task_id, work, now):
         return AdmissionProblem(reason, automatic_wait=True)
     reason = capacity_reason(store, task_id, kernel.scheduling, role=role, work=work, now=now)
-    return AdmissionProblem(reason, automatic_wait=True) if reason else None
+    if not reason:
+        return None
+    if (reason.startswith('Yielding target_lane ')
+            and not any(r.record.task_id == task_id for r in store.list_inflight_sessions())):
+        return AdmissionProblem(reason, automatic_wait=False)
+    return AdmissionProblem(reason, automatic_wait=True)

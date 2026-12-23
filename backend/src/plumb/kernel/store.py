@@ -221,16 +221,51 @@ class KernelStore:
         self._repo.save(collections.EVENTS, event_id, body, 0)
 
     def event_sequence(self) -> int:
-        return max((int(record_id[4:]) for record_id, _, _ in self._repo.list_collection(collections.EVENTS)
+        if hasattr(self._repo, 'list_ids'):
+            ids = self._repo.list_ids(collections.EVENTS)
+        else:
+            ids = (record_id for record_id, _, _ in self._repo.list_collection(collections.EVENTS))
+        return max((int(record_id[4:]) for record_id in ids
                     if record_id.startswith('evt-') and record_id[4:].isdigit()), default=0)
 
-    def list_events(self, task_id: str, *, kinds=None) -> list[dict]:
+    def list_events(
+        self,
+        task_id: str,
+        *,
+        kinds=None,
+        tool: str | None = None,
+        has_epoch: bool = False,
+        has_attempt: bool = False,
+    ) -> list[dict]:
         """Event bodies in persistent sequence order, including after evt-9."""
+        extra = {}
+        if tool is not None:
+            extra['tool'] = tool
+        if has_epoch:
+            extra['has_epoch'] = True
+        if has_attempt:
+            extra['has_attempt'] = True
+        if extra:
+            try:
+                raw_rows = self._repo.list_collection(
+                    collections.EVENTS, task_id=task_id, kinds=kinds, **extra,
+                )
+            except TypeError:
+                raw_rows = self._repo.list_collection(collections.EVENTS, task_id=task_id, kinds=kinds)
+                if tool is not None:
+                    raw_rows = [
+                        row for row in raw_rows
+                        if row[1].get('kind') != 'host_tool' or row[1].get('tool') == tool
+                    ]
+                if has_epoch:
+                    raw_rows = [row for row in raw_rows if 'epoch' in row[1]]
+                if has_attempt:
+                    raw_rows = [row for row in raw_rows if 'attempt' in row[1]]
+        else:
+            raw_rows = self._repo.list_collection(collections.EVENTS, task_id=task_id, kinds=kinds)
         return [
             body
-            for _id, body, _rev in sorted(self._repo.list_collection(
-                collections.EVENTS, task_id=task_id, kinds=kinds),
-                                         key=lambda row: _sequence_key(row[0]))
+            for _id, body, _rev in sorted(raw_rows, key=lambda row: _sequence_key(row[0]))
         ]
 
     # ---- budgets (one ledger row per task, CAS-updated as it draws down) ----

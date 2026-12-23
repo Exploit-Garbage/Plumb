@@ -59,14 +59,16 @@ def continue_failed_work(store, ids, task_id, now):
     replaced = {row.record.replacement_of for row in store.list_work_orders(task_id)}
     for stored in store.list_work_orders(task_id):
         work = stored.record
-        if work.status != statuses.BLOCKED or work.work_order_id in replaced:
+        if work.status not in (statuses.BLOCKED, statuses.PENDING) or work.work_order_id in replaced:
             continue
         failure = current_failure(store, work)
         if not failure or cleanup_problem(store, failure):
             continue
+        if work.status == statuses.PENDING and failure.get('retry_at') is not None:
+            continue
         if _recoverable_failure(store, failure, work, explicit_resume=True):
             rearm_work_failure(store, stored, failure, now)
-        else:
+        elif work.status == statuses.BLOCKED:
             _allow_replacement(store, ids, work, failure, now)
     lead = retry_state(store, task_id)
     if (lead and not lead.get('resolved') and lead.get('retry_at') is None

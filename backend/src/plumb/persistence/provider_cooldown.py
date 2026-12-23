@@ -1,5 +1,7 @@
 """Shared provider backpressure persistence, independent of kernel/workflow layers."""
 
+from datetime import datetime
+
 COLLECTION = 'provider_cooldowns'
 RECOVERY_SPACING_S = 5
 RECOVERY_WINDOW_S = 60
@@ -24,14 +26,24 @@ def record_cooldown(store, provider_id, now, delay, session_id):
     return until
 
 
-def record_quota_exhaustion(store, provider_id, *, now, until, reason):
+def record_quota_exhaustion(
+    store,
+    provider_id,
+    *,
+    now,
+    until,
+    reason,
+    source_task_id=None,
+    source_session_id=None,
+):
     """Persist a provider-wide daily/account quota circuit-breaker."""
     prior = store._repo.load(COLLECTION, provider_id)
     previous = prior[0] if prior else {}
     target_until = (
         float(until) if until is not None else float(now) + DEFAULT_QUOTA_PROBE_WINDOW_S
     )
-    effective_until = max(target_until, float(previous.get('quota_exhausted_until') or 0))
+    prev_until = float(previous.get('quota_exhausted_until') or 0)
+    effective_until = max(target_until, prev_until) if prev_until > float(now) else target_until
     body = {
         'cooldown_until': 0,
         'pace_until': 0,
@@ -41,6 +53,8 @@ def record_quota_exhaustion(store, provider_id, *, now, until, reason):
         'quota_exhausted_until': effective_until,
         'quota_reason': str(reason or ''),
         'quota_recorded_at': float(now),
+        'quota_source_task_id': str(source_task_id or ''),
+        'quota_source_session_id': str(source_session_id or ''),
         'updated_at': float(now),
     }
     store._repo.save(COLLECTION, provider_id, body, prior[1] if prior else 0)
@@ -61,39 +75,85 @@ def quota_circuit_status(store, provider_id, now) -> dict | None:
         'quota_exhausted_until': float(until),
         'quota_reason': str(state.get('quota_reason') or ''),
         'recorded_at': state.get('quota_recorded_at'),
+        'source_task_id': str(state.get('quota_source_task_id') or ''),
+        'source_session_id': str(state.get('quota_source_session_id') or ''),
         'remaining_s': max(0.0, float(until) - float(now)),
     }
 
 
+def has_quota_circuit(store, provider_id) -> bool:
+    """Cheap read-only check whether ``provider_id`` retains any persisted quota circuit fields."""
+    if not hasattr(store, '_repo'):
+        return False
+    stored = store._repo.load(COLLECTION, provider_id)
+    if stored is None:
+        return False
+    state = stored[0]
+    return bool(
+        state.get('quota_exhausted_until')
+        or state.get('quota_reason')
+        or state.get('quota_recorded_at')
+        or state.get('quota_source_task_id')
+        or state.get('quota_source_session_id')
+    )
+
+
 def clear_quota_circuit(store, provider_id) -> bool:
-    """Clear any persisted quota circuit-breaker (on explicit /continue or successful turn)."""
+    """Clear any persisted quota circuit-breaker (on explicit operator action or live model success)."""
+    if not hasattr(store, '_repo'):
+        return False
     stored = store._repo.load(COLLECTION, provider_id)
     if stored is None:
         return False
     state, revision = stored
-    if not state.get('quota_exhausted_until') and not state.get('quota_reason'):
+    if not (
+        state.get('quota_exhausted_until')
+        or state.get('quota_reason')
+        or state.get('quota_recorded_at')
+        or state.get('quota_source_task_id')
+        or state.get('quota_source_session_id')
+    ):
         return False
     store._repo.save(
         COLLECTION,
         provider_id,
-        {**state, 'quota_exhausted_until': 0, 'quota_reason': ''},
+        {
+            **state,
+            'quota_exhausted_until': 0,
+            'quota_reason': '',
+            'quota_recorded_at': 0,
+            'quota_source_task_id': '',
+            'quota_source_session_id': '',
+        },
         revision,
     )
     return True
 
 
+def _format_timestamp(ts) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime('%Y-%m-%d %H:%M:%S')
+    except (OverflowError, OSError, TypeError, ValueError):
+        try:
+            return f'{float(ts):.0f}'
+        except (TypeError, ValueError):
+            return str(ts)
+
+
 def admission_reason(store, provider_id, now):
     if circuit := quota_circuit_status(store, provider_id, now):
         detail = f"（{circuit['quota_reason'][:160]}）" if circuit['quota_reason'] else ''
+        reset_str = _format_timestamp(circuit['quota_exhausted_until'])
         return (
-            f"模型服务商 {provider_id} 配额已耗尽，熔断至 {circuit['quota_exhausted_until']} 后继续{detail}。"
+            f"模型服务商 {provider_id} 配额已耗尽，熔断至 {reset_str} 后继续{detail}。"
         )
     stored = store._repo.load(COLLECTION, provider_id)
     if stored is None:
         return None
     state = stored[0]
     if state.get('cooldown_until', 0) > now:
-        return f"模型服务商 {provider_id} 限流，冷却至 {state['cooldown_until']} 后继续。"
+        cooldown_str = _format_timestamp(state['cooldown_until'])
+        return f"模型服务商 {provider_id} 限流，冷却至 {cooldown_str} 后继续。"
     if state.get('pace_until', 0) > now and state.get('next_admission_at', 0) > now:
         return '模型服务商限流恢复中，等待错峰启动。' if not provider_id else f'模型服务商 {provider_id} 限流恢复中，等待错峰启动。'
     return None
@@ -149,9 +209,18 @@ def record_success(store, session, now):
     state, revision = stored
     updated = dict(state)
     changed = False
-    if updated.get('quota_exhausted_until') or updated.get('quota_reason'):
+    if (
+        updated.get('quota_exhausted_until')
+        or updated.get('quota_reason')
+        or updated.get('quota_recorded_at')
+        or updated.get('quota_source_task_id')
+        or updated.get('quota_source_session_id')
+    ):
         updated['quota_exhausted_until'] = 0
         updated['quota_reason'] = ''
+        updated['quota_recorded_at'] = 0
+        updated['quota_source_task_id'] = ''
+        updated['quota_source_session_id'] = ''
         changed = True
     if 'adaptive_capacity' in updated:
         quiet_since = max(updated.get('last_limit_at', 0), updated.get('last_capacity_increase_at', 0))

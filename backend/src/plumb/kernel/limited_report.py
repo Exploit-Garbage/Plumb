@@ -88,7 +88,7 @@ def source_basis(store, task_id, *, version=2):
 def _reporting_ids(store, task_id):
     excluded = family_ids(store, task_id)
     excluded.update(row.record.work_order_id for row in store.list_work_orders(task_id)
-                    if row.record.expert_id in ('report_writer', 'report_compliance', 'report_reconciler')
+                    if row.record.expert_id in ('report_writer', 'report_compliance')
                     or row.record.research_stage == 'host:goal_verification')
     excluded.update(row.record.work_order_id for row in store.list_work_orders(task_id)
                     if row.record.exit_review_for in excluded)
@@ -169,7 +169,7 @@ def basis_matches(store, task_id, frozen_basis, *, version=2, purpose=None) -> b
                 return False
             continue
         if (fw.get('status') != 'waiting'
-                or fw.get('waiting_for') != 'runtime_prerequisite_gap'
+                or fw.get('waiting_for') not in ('runtime_prerequisite_gap', 'dependency')
                 or lw.get('status') != 'cancelled'
                 or lw.get('waiting_for', '') != ''
                 or lw.get('wait_reason') != closed_by_id[wid].get('reason')):
@@ -295,7 +295,9 @@ def _create_request(store, ids, evidence, task_id, reason, basis, *, purpose=PUR
             'Do not investigate the target, acquire new observations, or treat unexecuted work as negative results. '
             'In the outer Delivery JSON envelope return findings=[] and evidence_produced=[]; '
             'inside report.json and analysis_report.md faithfully preserve and summarize all accepted PoCs and '
-            'previously reviewed formal reports alongside unresolved blockers (do not clear confirmed findings via a no-chain fast path); '
+            'previously reviewed formal reports alongside unresolved blockers (do not clear confirmed findings via a no-poc fast path); '
+            'if accepted chain_analyst chains exist without a solidified 3/3 PoC yet, record them in analysis_report.md '
+            'and optionally in report.json accepted_attack_chains with poc_solidified=false (never inside findings[]); '
             'when indexing accepted RCE findings in report.json.findings[], stage their exact canonical '
             'reports/<auth_mode>/<chain_id>/<poc_id>/analysis_report.md files. '
             'Keep the report_writer original artifact contract and cite source evidence. '

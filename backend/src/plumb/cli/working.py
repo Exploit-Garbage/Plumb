@@ -1,7 +1,6 @@
 """Pure projections for run-state indication; rendering never changes task verdicts."""
 
-import unicodedata
-
+from plumb.cli.markdown_ft import cell_width
 from plumb.cli.terminal_render import status_label
 
 FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
@@ -41,8 +40,8 @@ def activity_prefix(status, now, changed_at=None, *, active=True):
 
 
 def row_width(text):
-    """One terminal row is padded by display columns, so wide glyphs must count twice."""
-    return sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1 for ch in text)
+    """Unified terminal column width using wcwidth / Unicode combining-aware engine."""
+    return cell_width(text)
 
 
 class ActivityLine:

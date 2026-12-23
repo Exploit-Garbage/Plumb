@@ -242,7 +242,13 @@ def _provider_failure(store, session, error, prior, failure, now):
             provider_id = 'default'
         if hasattr(store, '_repo'):
             until = record_quota_exhaustion(
-                store, provider_id, now=now, until=until, reason=str(error),
+                store,
+                provider_id,
+                now=now,
+                until=until,
+                reason=str(error),
+                source_task_id=session.task_id,
+                source_session_id=session.session_id,
             )
         return {
             'error_kind': ERROR_KIND_QUOTA_EXHAUSTED,
@@ -322,8 +328,9 @@ def _has_uncleaned_external_resources(store, task_id, session_id=None):
     return False
 
 
-def settle_failed_session(store, session, error, failure):
+def settle_failed_session(store, session, error, failure, *, ids=None, now=None):
     from plumb.kernel.agents import finish_agent
+    from plumb.kernel.pause import pause_request
 
     task = store.load_task(session.record.task_id)
     if not error.cleanup_confirmed:
@@ -342,6 +349,30 @@ def settle_failed_session(store, session, error, failure):
             # settle cleanly to PAUSED (resumable after recovery) instead of permanent CANCELLED.
             target_status = statuses.PAUSING if external_lab_cleanup_only else statuses.CANCELLING
             store.save_task(Stored(task.record.with_status(target_status), task.revision))
+            if external_lab_cleanup_only:
+                created_at = (
+                    now if now is not None
+                    else (failure.get('created_at') if isinstance(failure, dict) else None)
+                )
+                if ids is not None:
+                    decision_id = ids.mint('dec')
+                else:
+                    base_id = f'dec-pause-{session.record.session_id}'
+                    decision_id = base_id
+                    probe = 1
+                    repo = getattr(store, '_repo', None)
+                    while repo is not None and repo.load('decisions', decision_id) is not None:
+                        probe += 1
+                        decision_id = f'{base_id}-{probe}'
+                store.append_decision(decision_id, pause_request(
+                    session.record.task_id,
+                    'lab_cleanup_unconfirmed',
+                    created_at,
+                    error_type=type(error).__name__,
+                    reason=(failure.get('reason') if isinstance(failure, dict) else str(error)),
+                    session_id=session.record.session_id,
+                    failure_id=session.record.session_id,
+                ))
         if external_lab_cleanup_only:
             if session.record.status == statuses.SESSION_RUNNING:
                 store.save_session(Stored(

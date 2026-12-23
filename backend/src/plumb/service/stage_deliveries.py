@@ -21,7 +21,8 @@ def stage_deliveries(store, task_id):
     replaced = {work.replacement_of for work in works.values() if work.replacement_of}
     packets = [body for _, body, _ in store._repo.list_collection('port_packets', task_id=task_id)]
     limited = _limited_permissions(store, task_id)
-    deliveries = expert_deliveries(store, task_id, expert_ids=('report_writer', 'poc_author'))
+    stage_experts = ('report_writer', 'poc_author', 'chain_analyst')
+    deliveries = expert_deliveries(store, task_id, expert_ids=stage_experts)
     reports = [AcceptedDelivery(works[row['work_order_id']], row) for row in deliveries
                if row['expert_id'] == 'report_writer' and row['accepted']]
     current_reports = {entry.delivery['delivery_id']
@@ -30,7 +31,7 @@ def stage_deliveries(store, task_id):
     for delivery in deliveries:
         if (not delivery['accepted'] or not delivery['artifacts']
                 or delivery['work_order_id'] in replaced
-                or delivery['expert_id'] not in ('report_writer', 'poc_author')):
+                or delivery['expert_id'] not in stage_experts):
             continue
         work = works[delivery['work_order_id']]
         permission = limited.get(delivery['delivery_id'])
@@ -51,10 +52,22 @@ def stage_deliveries(store, task_id):
 
 
 def _stage_row(delivery, directory, packets, permission):
-    title = '研究报告' if delivery['expert_id'] == 'report_writer' else 'PoC 材料'
+    expert_id = delivery['expert_id']
+    if permission:
+        title = '有限用途报告'
+        scope = 'limited_report'
+    elif expert_id == 'report_writer':
+        title = '研究报告'
+        scope = 'accepted_stage_materials'
+    elif expert_id == 'chain_analyst':
+        title = '攻击链验证材料（待 PoC 固化与独立双审）'
+        scope = 'accepted_stage_chain_unverified_poc'
+    else:
+        title = 'PoC 材料'
+        scope = 'accepted_stage_materials'
     return {**delivery, 'packet_ids': [p['packet_id'] for p in packets],
-            'directory': str(directory.resolve()), 'title': '有限用途报告' if permission else title,
-            'publication_scope': 'limited_report' if permission else 'accepted_stage_materials',
+            'directory': str(directory.resolve()), 'title': title,
+            'publication_scope': scope,
             'permission_id': permission or '',
             'artifacts': [{**a, 'path': str((directory / a['relative_path']).resolve())}
                           for a in delivery['artifacts']]}
@@ -73,11 +86,17 @@ def _limited_permissions(store, task_id):
     return permissions
 
 
-def stage_report(store, evidence, task_id):
+def stage_report(store, evidence, task_id, *, materialize: bool = True):
     rows = stage_deliveries(store, task_id)
+    directory = store.sessions_root / 'stage-deliveries' / 'v2' / task_id
     for row in rows:
         try:
-            path = _package(store, evidence, task_id, row)
+            if materialize:
+                path = _package(store, evidence, task_id, row)
+            else:
+                path = directory / (row['delivery_id'] + '.zip')
+                if not path.exists():
+                    continue
             row['archive_path'] = str(path.resolve())
             with ZipFile(path) as archive:
                 manifest = json.loads(archive.read('_plumb/manifest.json'))

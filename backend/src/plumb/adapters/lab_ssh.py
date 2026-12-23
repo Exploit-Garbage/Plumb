@@ -573,8 +573,12 @@ def _result(state):
             'cleanup_confirmed': receipt.get('cleanup_confirmed', False),
             'error': state.get('transport_error') or receipt.get('error') or missing_receipt_error,
             'cleanup_scope': 'command_process_group', 'runner_receipt': receipt,
-            'output_complete': bool(receipt) and not state.get('receipt_recovery')
-                               and not state.get('transport_error'),
+            'output_complete': (
+                bool(receipt and receipt.get('cleanup_confirmed') is True
+                     and not receipt.get('reconciled_after_unconfirmed_finish'))
+                and not state.get('receipt_recovery')
+                and not state.get('transport_error')
+            ),
             'receipt_recovered_after_stall': state.get('receipt_recovery') == 'stall',
             'receipt_recovered_after_exit': state.get('receipt_recovery') == 'exit',
             'receipt_recovered_after_cancel': state.get('receipt_recovery') == 'cancel',

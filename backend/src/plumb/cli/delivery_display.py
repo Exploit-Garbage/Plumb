@@ -46,12 +46,24 @@ def _stage_delivery_block(header, rows, *, details=False):
 def stage_delivery_text(rows, *, details=False):
     if not rows:
         return ''
-    positive = [row for row in rows if row.get('publication_scope') != 'limited_report']
+    positive = [
+        row for row in rows
+        if row.get('publication_scope') not in ('limited_report', 'accepted_stage_chain_unverified_poc')
+    ]
+    chains = [
+        row for row in rows
+        if row.get('publication_scope') == 'accepted_stage_chain_unverified_poc'
+    ]
     limited = [row for row in rows if row.get('publication_scope') == 'limited_report']
     blocks = []
     if positive:
         blocks.append(_stage_delivery_block(
             '已有阶段成果（原 Goal 与严格发布另行验收）：', positive, details=details,
+        ))
+    if chains:
+        blocks.append(_stage_delivery_block(
+            '已跑通攻击链材料（待 poc_author 固化标准 PoC 与独立双审，非最终 0day 交付）：',
+            chains, details=details,
         ))
     if limited:
         blocks.append(_stage_delivery_block(

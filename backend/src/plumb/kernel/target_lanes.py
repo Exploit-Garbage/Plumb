@@ -3,7 +3,7 @@
 Scopes expert concurrency per ``(task_id, target_instance_id)`` — and across tasks sharing
 the same laboratory node ``(host, port, target_instance_id)`` — into four classes:
   1. ``NONE`` (pure static analysis / offline synthesis): unthrottled on ``target_lane``.
-  2. ``SHARED_READ`` (``surface_mapper``, ``onboarding``): up to 2 concurrent sessions per target;
+  2. ``SHARED_READ`` (``surface_mapper``): up to 2 concurrent sessions per target;
      mutually exclusive only with ``EXCLUSIVE_RESET``.
   3. ``MUTATING_PROBE`` (``dynamic_prober``, ``bypass_tester``, ``chain_analyst``,
      ``unauth_identity_harvester``, ``auth_rce_expert``, ``poc_author``): strictly 1 concurrent
@@ -232,6 +232,9 @@ def _closure_priority_yield_reason(
     dispatch_guard_fn = None
     if reform:
         from plumb.workflow.conductor.impact import dispatch_guard as dispatch_guard_fn
+    cand_is_kernel_auto = str(getattr(work, 'research_stage', '') or '').endswith(
+        (':auto_verify', ':auto_extract')
+    )
     for _wid, body, _rev in pending_rows:
         other = WorkOrder.from_dict(body)
         if other.work_order_id == cand_wo_id:
@@ -252,7 +255,8 @@ def _closure_priority_yield_reason(
         if lane_busy(store, task_id, agent_lane(other, store)):
             continue
         if dispatch_guard_fn is not None and not dispatch_guard_fn(store, other, now=check_now):
-            continue
+            if not cand_is_kernel_auto:
+                continue
         return (
             f'Yielding target_lane on {scope_desc} to higher-priority 0day closure work '
             f'{other.expert_id}({other.work_order_id}).'

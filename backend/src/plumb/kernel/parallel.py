@@ -66,5 +66,5 @@ class ParallelSessions:
             with self._condition:
                 self._condition.wait(0.1)
 
-    def shutdown(self):
-        self._workers.shutdown(wait=True)
+    def shutdown(self, *, wait: bool = True):
+        self._workers.shutdown(wait=wait)

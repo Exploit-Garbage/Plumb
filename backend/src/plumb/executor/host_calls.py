@@ -284,6 +284,13 @@ def _attach_soft_budget_notice(runtime, request, view, *, counted_tool_call: boo
         max_lab_ops = getattr(request, 'max_lab_ops', None)
         if isinstance(max_lab_ops, int) and not isinstance(max_lab_ops, bool) and max_lab_ops >= 4:
             checks.append(('lab_ops', int(getattr(runtime, 'lab_op_calls', 0)), max_lab_ops))
+    soft_timeout_s = getattr(runtime, 'soft_timeout_s', None)
+    started_at = getattr(runtime, 'started_at', None)
+    if (isinstance(soft_timeout_s, (int, float)) and not isinstance(soft_timeout_s, bool)
+            and soft_timeout_s >= 30.0
+            and isinstance(started_at, (int, float)) and not isinstance(started_at, bool)):
+        elapsed_wall_s = max(0.0, time.monotonic() - float(started_at))
+        checks.append(('wall_clock_s', int(elapsed_wall_s), int(soft_timeout_s)))
     if not checks:
         return view
     warn_stages = getattr(runtime, '_budget_warn_stages', None)
@@ -295,11 +302,14 @@ def _attach_soft_budget_notice(runtime, request, view, *, counted_tool_call: boo
         remaining = max(0, limit - used)
         ratio = used / limit
         prev_tier = int(warn_stages.get(kind, 0))
-        if ratio >= 0.90 or remaining <= 3:
-            if prev_tier < 90 or remaining <= 3:
+        near_end = (remaining <= 3) if kind != 'wall_clock_s' else (remaining <= 60)
+        if ratio >= 0.90 or near_end:
+            if prev_tier < 90 or near_end:
                 notices.append(
                     f'URGENT budget notice ({kind}: {used}/{limit}, {remaining} left): '
-                    'stop broad exploration now; run packaging/preflight and stage outputs via '
+                    'stop broad exploration now; run packaging/preflight (e.g. emit_dynamic_result.py / '
+                    'shard_and_verify_interfaces.py / package_static_audit.py / emit_chain_delivery.py) '
+                    'while plumb_lab_run is still available and stage outputs via '
                     'plumb_artifact_submit_batch (staging does not consume research budget), then '
                     'emit complete Delivery JSON with open_items for any unclosed scope.'
                 )
@@ -307,7 +317,8 @@ def _attach_soft_budget_notice(runtime, request, view, *, counted_tool_call: boo
         elif ratio >= 0.75 and prev_tier < 75:
             notices.append(
                 f'Budget notice ({kind}: {used}/{limit}, {remaining} left): start converging; '
-                'finish active checks, package deliverables, and stage via plumb_artifact_submit_batch '
+                'finish active checks, run packaging/preflight while plumb_lab_run is still available, '
+                'and stage via plumb_artifact_submit_batch '
                 '(local reads and staging do not consume research budget).'
             )
             warn_stages[kind] = 75

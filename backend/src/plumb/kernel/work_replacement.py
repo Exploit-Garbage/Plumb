@@ -217,9 +217,14 @@ def replacement_work(store, proposed, proposal):
             'exit_review_delivery': source.exit_review_delivery,
             'exit_review_artifact_refs': source.exit_review_artifact_refs,
         }
+    inherited_stage = str(source.research_stage or '')
+    if inherited_stage.endswith(':auto_verify') and not _is_exit_review(source):
+        # Lead-created explicit replacements must not inherit kernel-minted :auto_verify
+        # dispatch_guard bypass privileges.
+        inherited_stage = inherited_stage.rsplit(':auto_verify', 1)[0]
     return replace(proposed, replacement_of=source.work_order_id,
         replacement_reason=proposal.replacement_reason, inputs=replacement_inputs(store, source),
-        research_stage=source.research_stage, research_questions=source.research_questions,
+        research_stage=inherited_stage, research_questions=source.research_questions,
         research_subjects=source.research_subjects, research_required_inputs=source.research_required_inputs,
         expert_exit_gate=source.expert_exit_gate, artifact_contract=source.artifact_contract,
         acceptance_scope=source.acceptance_scope,
@@ -623,9 +628,192 @@ def reconcile_settled_prober_micro_batches(store, ids, task_id: str) -> dict[str
     return reconciled
 
 
+ENV_READINESS_SUPERSEDED_EVENT = 'work_env_readiness_superseded'
+
+
+def _env_readiness_settled_details(store, task_id: str, *, orders=None) -> dict[str, dict]:
+    """Fail-closed supersession for stale deployment_engineer orders once a newer
+    deployment_engineer order on the same targets has restored host-verified readiness."""
+    repo = getattr(store, '_repo', None)
+    if repo is None:
+        return {}
+    if orders is None:
+        stored_orders = store.list_work_orders(task_id)
+        if not stored_orders:
+            return {}
+        orders = [row.record for row in stored_orders]
+    deploy_orders = [
+        w for w in orders
+        if w.expert_id == 'deployment_engineer' and not w.exit_review_for and not w.parent_delivery
+    ]
+    if len(deploy_orders) < 2:
+        return {}
+    has_completed_deploy = any(w.status == statuses.COMPLETED for w in deploy_orders)
+    has_open_deploy = any(
+        w.status in (statuses.PENDING, statuses.WAITING, statuses.BLOCKED) for w in deploy_orders
+    )
+    if not (has_completed_deploy and has_open_deploy):
+        return {}
+    from plumb.contracts.deployment_policy import lead_managed
+    from plumb.contracts.environment import environment_for
+
+    env_state = environment_for(store, task_id)
+    if (not isinstance(env_state, dict)
+            or lead_managed(env_state)
+            or env_state.get('status') != 'ready'
+            or env_state.get('needs_reverify')):
+        return {}
+    explicit = {w.replacement_of: w.work_order_id for w in orders if w.replacement_of}
+    latest_deliveries = store.latest_deliveries_for_task(task_id)
+
+    completed_deploy: list[tuple[object, dict]] = []
+    for w in deploy_orders:
+        if w.status != statuses.COMPLETED:
+            continue
+        deliv = latest_deliveries.get(w.work_order_id)
+        if isinstance(deliv, dict) and deliv.get('disposition') == 'accepted':
+            completed_deploy.append((w, deliv))
+    if not completed_deploy:
+        return {}
+
+    from plumb.kernel.runtime_prerequisites import ASSIGNED as RUNTIME_GAP_ASSIGNED
+
+    orders_by_id = {w.work_order_id: w for w in orders}
+    active_gap_resolvers: set[str] = set()
+    if hasattr(store, 'list_events'):
+        for ev in store.list_events(task_id, kinds=(RUNTIME_GAP_ASSIGNED,)):
+            if not isinstance(ev, dict):
+                continue
+            consumer_id = str(ev.get('consumer_work_order_id') or '')
+            resolver_id = str(ev.get('resolver_work_order_id') or '')
+            consumer = orders_by_id.get(consumer_id)
+            if (resolver_id and consumer is not None
+                    and consumer.status == statuses.WAITING
+                    and consumer.waiting_for == 'runtime_prerequisite_gap'):
+                active_gap_resolvers.add(resolver_id)
+
+    inflight_wos = {
+        s.record.work_order_id for s in store.list_inflight_sessions()
+        if s.record.task_id == task_id
+    }
+    out: dict[str, dict] = {}
+    for w in deploy_orders:
+        if (w.status not in (statuses.PENDING, statuses.WAITING, statuses.BLOCKED)
+                or w.work_order_id in explicit
+                or w.work_order_id in active_gap_resolvers
+                or w.research_stage == 'lab:environment:prerequisite'):
+            continue
+        old_deliv = latest_deliveries.get(w.work_order_id)
+        old_deliv_order = _numeric_id_order(old_deliv.get('delivery_id', '')) if isinstance(old_deliv, dict) else (0, '')
+        old_wo_order = _numeric_id_order(w.work_order_id)
+        old_targets = frozenset(w.targets)
+        matching_newer = [
+            (done_w, done_d) for done_w, done_d in completed_deploy
+            if done_w.work_order_id != w.work_order_id
+            and (frozenset(done_w.targets) == old_targets or not done_w.targets or not old_targets)
+            and _numeric_id_order(done_w.work_order_id) > old_wo_order
+            and _numeric_id_order(done_d.get('delivery_id', '')) > old_deliv_order
+        ]
+        if not matching_newer:
+            continue
+        if not _work_order_cleanup_confirmed(store, task_id, w.work_order_id, inflight_wos):
+            continue
+        settling_w, settling_d = max(
+            matching_newer,
+            key=lambda pair: (
+                _numeric_id_order(pair[1].get('delivery_id', '')),
+                _numeric_id_order(pair[0].work_order_id),
+            ),
+        )
+        out[w.work_order_id] = {
+            'superseded_by': settling_w.work_order_id,
+            'settling_delivery_id': str(settling_d.get('delivery_id') or ''),
+        }
+    return out
+
+
+def env_readiness_settled_supersessions(store, task_id: str, *, orders=None) -> dict[str, str]:
+    if orders is None:
+        stored_orders = store.list_work_orders(task_id)
+        if not stored_orders:
+            return {}
+        orders = [row.record for row in stored_orders]
+    deploy_orders = [
+        w for w in orders
+        if w.expert_id == 'deployment_engineer' and not w.exit_review_for and not w.parent_delivery
+    ]
+    if len(deploy_orders) < 2:
+        return {}
+    out: dict[str, str] = {}
+    if hasattr(store, 'list_events') and any(
+        w.status in (statuses.CANCELLED, statuses.BLOCKED, statuses.PENDING, statuses.WAITING)
+        for w in deploy_orders
+    ):
+        for ev in store.list_events(task_id, kinds=(ENV_READINESS_SUPERSEDED_EVENT,)):
+            if not isinstance(ev, dict):
+                continue
+            wid = str(ev.get('work_order_id') or '').strip()
+            sup = str(ev.get('superseded_by') or '').strip()
+            if wid and sup:
+                out[wid] = sup
+    for work_id, info in _env_readiness_settled_details(store, task_id, orders=orders).items():
+        out.setdefault(work_id, info['superseded_by'])
+    return out
+
+
+def reconcile_settled_env_work(store, ids, task_id: str) -> dict[str, str]:
+    """Record auditable supersession events and close stale PENDING/WAITING deployment orders."""
+    details = _env_readiness_settled_details(store, task_id)
+    if not details:
+        return {}
+    existing_events = {
+        (str(ev.get('work_order_id') or ''), str(ev.get('superseded_by') or ''))
+        for ev in store.list_events(task_id, kinds=(ENV_READINESS_SUPERSEDED_EVENT,))
+    }
+    reconciled: dict[str, str] = {}
+    for work_id, info in sorted(details.items()):
+        settling_wo_id = info['superseded_by']
+        settling_del_id = info['settling_delivery_id']
+        stored = store.load_work_order(work_id)
+        if stored is None or stored.record.status == statuses.COMPLETED:
+            continue
+        if ids is not None and (work_id, settling_wo_id) not in existing_events:
+            store.append_event(ids.mint('evt'), {
+                'kind': ENV_READINESS_SUPERSEDED_EVENT,
+                'task_id': task_id,
+                'work_order_id': work_id,
+                'superseded_by': settling_wo_id,
+                'settling_delivery_id': settling_del_id,
+                'reason': (
+                    f'Environment readiness for the same targets was restored and verified by '
+                    f'accepted deployment_engineer {settling_wo_id} ({settling_del_id}).'
+                ),
+                'simulation': True,
+            })
+            existing_events.add((work_id, settling_wo_id))
+        if stored.record.status in (statuses.WAITING, statuses.PENDING):
+            store.save_work_order(Stored(
+                replace(
+                    stored.record,
+                    status=statuses.CANCELLED,
+                    waiting_for='',
+                    wait_reason=(
+                        f'同目标环境就绪已由后续已接纳部署工单 {settling_wo_id} '
+                        f'（{settling_del_id}）完成宿主复验，显式替代关闭。'
+                    ),
+                    wait_generation=None,
+                ),
+                stored.revision,
+            ))
+        reconciled[work_id] = settling_wo_id
+    return reconciled
+
+
 def replacements(store, task_id):
-    out = {row.record.replacement_of: row.record.work_order_id for row in store.list_work_orders(task_id)
-           if row.record.replacement_of}
+    orders = [row.record for row in store.list_work_orders(task_id)]
+    out = {w.replacement_of: w.work_order_id for w in orders if w.replacement_of}
     for work_id, settling_wo_id in ledger_settled_prober_supersessions(store, task_id).items():
+        out.setdefault(work_id, settling_wo_id)
+    for work_id, settling_wo_id in env_readiness_settled_supersessions(store, task_id, orders=orders).items():
         out.setdefault(work_id, settling_wo_id)
     return out

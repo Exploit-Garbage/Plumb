@@ -31,6 +31,7 @@ def append_delivery(store, evidence, delivery_id, work, session, outcome, result
         **({'finalization_diagnostics': result.finalization_diagnostics}
            if result.finalization_diagnostics is not None else {}),
         'artifacts': list(artifacts), 'checks': list(outcome.checks),
+        **({'accepted_with_gaps': True} if outcome.accepted_with_gaps else {}),
         **({'audit_complete': True} if outcome.audit_complete else {}),
         **({'deferred': True} if outcome.deferred else {}),
         **({'prerequisite_terminal': True} if outcome.prerequisite_terminal else {}),

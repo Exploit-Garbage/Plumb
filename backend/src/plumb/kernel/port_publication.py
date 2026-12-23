@@ -308,9 +308,14 @@ def publish_delivery_ports_and_ledger(
             artifacts=artifacts,
             product_id=product_id,
         )
-        from plumb.kernel.work_replacement import reconcile_settled_prober_micro_batches
+        from plumb.kernel.work_replacement import (
+            reconcile_settled_env_work,
+            reconcile_settled_prober_micro_batches,
+        )
 
         reconcile_settled_prober_micro_batches(store, ids, work.task_id)
+        if work.expert_id == 'deployment_engineer':
+            reconcile_settled_env_work(store, ids, work.task_id)
         if work.expert_id in _REGISTRY_PRODUCER_EXPERTS and product_id:
             _schedule_vuln_registry(
                 store, evidence, ids, work, product_id=product_id, epoch=epoch,

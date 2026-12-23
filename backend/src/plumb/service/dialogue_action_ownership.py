@@ -12,7 +12,13 @@ def reconcile_action_claims(service, conversation_id):
     try:
         with action_lock(service, conversation_id):
             with service._store.transaction() as store:
-                for identifier, body, revision in store._repo.list_collection('conversation_actions'):
+                try:
+                    rows = store._repo.list_collection(
+                        'conversation_actions', conversation_id=conversation_id, status='applying',
+                    )
+                except TypeError:
+                    rows = store._repo.list_collection('conversation_actions')
+                for identifier, body, revision in rows:
                     if body['conversation_id'] == conversation_id and body['status'] == 'applying':
                         _uncertain(store, identifier, body, revision)
     except RuntimeBusy:

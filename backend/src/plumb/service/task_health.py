@@ -21,7 +21,15 @@ from plumb.kernel.limited_report import (
     settlement as limited_report_settlement,
 )
 from plumb.kernel.port_bus import PACKET_ACCEPTED, VULN_LEDGER, list_packets
-from plumb.kernel.vuln_ledger import POSITIVE_LEDGER_STATES
+from plumb.kernel.vuln_ledger import (
+    POSITIVE_LEDGER_STATES,
+    STATE_CONDITION_BLOCKED,
+    STATE_NOT_REPRODUCED,
+    STATE_REFUTED,
+    STATE_STATIC_CANDIDATE,
+    STATE_VERIFYING,
+    STATE_WITHDRAWN,
+)
 from plumb.workflow.conductor.planning_status import blocked_problem, historical_planning_faults
 
 _REPORTING_EXPERTS = frozenset({'report_writer', 'report_compliance'})
@@ -116,12 +124,17 @@ def _settlement_cleanup(store, task_id, *, execution=None, constrained=None, evi
 
 def _terminal_classification(task_status: str, *, goal_verified: bool, exhaustion_proven,
                              planning: dict | None, blockers: list[dict],
-                             execution_failures: list[dict]) -> str:
+                             execution_failures: list[dict],
+                             cleanup_blocked: bool = False) -> str:
     if task_status == statuses.COMPLETED and goal_verified:
         return 'goal_achieved'
     if task_status == statuses.COMPLETED:
         return 'completed_unverified'
     if task_status in (statuses.PAUSED, statuses.PAUSING):
+        if cleanup_blocked or any(
+            f.get('retry_state') not in ('resolved', 'superseded') for f in execution_failures
+        ):
+            return 'cleanup_blocked'
         return 'paused'
     if task_status in (statuses.CANCELLED, statuses.CANCELLING):
         return 'cancelled'
@@ -224,6 +237,20 @@ def build_task_observability(
     from plumb.kernel.work_replacement import replacements
 
     superseded = set(replacements(store, task_id)) if hasattr(store, '_repo') else set()
+    closed_exploratory = {
+        row['work_order_id']
+        for row in store.list_events(task_id, kinds=('exploratory_wait_closed_on_goal_verified',))
+        if isinstance(row, dict) and row.get('work_order_id')
+    } if hasattr(store, 'list_events') else set()
+    abnormal_cancelled_orders = [
+        w.work_order_id
+        for w in all_orders
+        if w.status == statuses.CANCELLED
+        and not w.exit_review_for
+        and w.research_stage != LIMITED_REPORT_STAGE
+        and w.work_order_id not in closed_exploratory
+        and w.work_order_id not in superseded
+    ]
     waiting_unexecuted = [
         w.work_order_id for w in research_orders
         if w.work_order_id not in superseded and w.status == statuses.WAITING and w.attempts == 0
@@ -233,12 +260,41 @@ def build_task_observability(
         if w.work_order_id not in superseded and w.status == statuses.WAITING and w.attempts == 0
     )
 
-    # Axis 3: Original Goal progress
+    # Axis 3: Original Goal progress (orthogonal 5-stage funnel, backwards-compatible)
     vuln_rows = [
         row for _, row, _ in store._repo.list_collection(VULN_LEDGER, task_id=task_id)
         if isinstance(row, dict)
     ] if hasattr(store, '_repo') else []
     dynamic_confirmed = sum(1 for r in vuln_rows if r.get('state') in POSITIVE_LEDGER_STATES)
+    pending_candidates = sum(
+        1 for r in vuln_rows
+        if r.get('state') in (STATE_STATIC_CANDIDATE, STATE_VERIFYING)
+    )
+    excluded_candidates = sum(
+        1 for r in vuln_rows
+        if r.get('state') in (STATE_NOT_REPRODUCED, STATE_REFUTED, STATE_WITHDRAWN)
+    )
+    condition_blocked_candidates = sum(
+        1 for r in vuln_rows if r.get('state') == STATE_CONDITION_BLOCKED
+    )
+    agg_chain_pkts = [
+        p for p in accepted_packets
+        if p.port_type == PortType.AGGREGATED_CHAIN_SET.value
+    ]
+    raw_chain_pkts = [
+        p for p in accepted_packets
+        if p.port_type == PortType.ATTACK_CHAIN_SET.value
+    ]
+    chain_source_pkts = agg_chain_pkts if agg_chain_pkts else raw_chain_pkts
+    attack_chains = sum(
+        int((p.summary_meta or {}).get('chain_count', 0) or 0)
+        for p in chain_source_pkts
+    )
+    verified_pocs = sum(
+        int((p.summary_meta or {}).get('poc_count', 0) or 0)
+        for p in accepted_packets
+        if p.port_type == PortType.VERIFIED_EXPLOIT_SET.value
+    )
     if goal is None and task.goal_criteria:
         from plumb.workflow.conductor.goal_acceptance import goal_summary
 
@@ -265,12 +321,18 @@ def build_task_observability(
             'reporting_work_counts': dict(Counter(w.status for w in reporting_orders)),
             'executed_research_work_orders': len(executed_non_env),
             'waiting_unexecuted_work_orders': waiting_unexecuted,
+            'abnormal_cancelled_work_orders': abnormal_cancelled_orders,
             'last_executed_work_order': last_executed,
         },
         'goal': {
             'verified': goal_verified,
             'static_candidates': len(vuln_rows),
+            'pending_candidates': pending_candidates,
+            'excluded_candidates': excluded_candidates,
+            'condition_blocked_candidates': condition_blocked_candidates,
             'dynamic_confirmed': dynamic_confirmed,
+            'attack_chains': attack_chains,
+            'verified_pocs': verified_pocs,
             'zero_days_exported': _zero_days_exported_count(zero_day_outputs),
             'exhaustion_proven': exhaustion_proven,
         },
@@ -295,11 +357,13 @@ def build_task_observability(
 
     limited_delivery_id = None
     limited_current = False
+    limited_output_dir = None
     if stage_deliveries_rows:
         for row in reversed(stage_deliveries_rows):
             if row.get('publication_scope') == 'limited_report':
                 limited_delivery_id = row.get('delivery_id')
                 limited_current = True
+                limited_output_dir = row.get('directory')
                 break
     if limited_delivery_id is None and hasattr(store, '_repo'):
         for req in reversed(limited_report_requests(store, task_id)):
@@ -309,6 +373,13 @@ def build_task_observability(
             if settled and settled.get('state') == 'accepted':
                 limited_delivery_id = settled.get('delivery_id')
                 limited_current = limited_request_current(store, req)
+                if limited_delivery_id and getattr(store, 'sessions_root', None):
+                    loaded = store._repo.load('deliveries', limited_delivery_id)
+                    if loaded and isinstance(loaded[0], dict) and loaded[0].get('session_id'):
+                        sid = loaded[0]['session_id']
+                        limited_output_dir = str(
+                            (store.sessions_root / task.product_id / task_id / sid / f'out-{sid}').resolve()
+                        )
                 break
 
     settlement = {
@@ -332,6 +403,7 @@ def build_task_observability(
             'acceptance_effect': 'none',
             'delivery_id': limited_delivery_id,
             'current': limited_current,
+            **({'output_directory': limited_output_dir} if limited_output_dir else {}),
         },
         'cleanup': _settlement_cleanup(
             store, task_id, execution=execution, constrained=constrained_report, evidence=evidence,
@@ -391,6 +463,27 @@ def build_task_observability(
             ),
         })
 
+    cleanup_blocked = bool(
+        isinstance((execution or {}).get('cleanup'), dict)
+        and (execution or {}).get('cleanup', {}).get('blocked')
+    )
+    unresolved_exec_failures = [
+        f for f in exec_failures
+        if isinstance(f, dict) and f.get('retry_state') not in ('resolved', 'superseded')
+    ]
+    if cleanup_blocked:
+        warnings.append({
+            'code': 'cleanup_unconfirmed',
+            'severity': 'error',
+            'message': '存在未确认的远端实验节点清理回执，任务保持挂起等待清理核对与环境复验。',
+        })
+    elif unresolved_exec_failures and task.status in (statuses.PAUSING, statuses.PAUSED):
+        warnings.append({
+            'code': 'paused_with_execution_failure',
+            'severity': 'warn',
+            'message': '任务在存在未解决执行故障时暂停，恢复前需先核对执行与清理状态。',
+        })
+
     terminal_class = _terminal_classification(
         task.status,
         goal_verified=goal_verified,
@@ -398,8 +491,9 @@ def build_task_observability(
         planning=planning,
         blockers=blockers,
         execution_failures=exec_failures,
+        cleanup_blocked=cleanup_blocked,
     )
-    if task.status in (statuses.BLOCKED, statuses.FAILED):
+    if task.status in (statuses.BLOCKED, statuses.FAILED) or cleanup_blocked:
         health_state = 'blocked'
     elif any(w['severity'] in ('warn', 'error') for w in warnings):
         health_state = 'stalled' if (active_sessions == 0 and waiting_unexecuted) else 'warning'

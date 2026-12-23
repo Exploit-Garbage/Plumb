@@ -86,6 +86,8 @@ class ProductOperations:
     def run_research(self, task_id):
         self._require_task(task_id)
         with task_dispatch_lock(self._store, task_id):
+            if self._store.load_task(task_id).record.status == statuses.RUNNING:
+                self.reset_provider_quota_circuit()
             if not self._record_control(task_id, 'approved'):
                 return self.report(task_id)
             return self._drive_research(task_id)
@@ -141,6 +143,7 @@ class ProductOperations:
         self._require_execution_target(task_id)
         if task.status != statuses.RUNNING:
             raise ValueError(f'Task is {task.status}; use explicit takeover if continuation is permitted.')
+        self.reset_provider_quota_circuit()
         mode = 'research' if registration(self._store, task_id) else 'adaptive'
         return self._scheduler.enqueue(task_id, mode=mode, action_id=action_id)
 
@@ -150,19 +153,49 @@ class ProductOperations:
     def start_worker(self):
         self._scheduler.start()
 
-    def shutdown_worker(self):
-        self._scheduler.shutdown()
+    def shutdown_worker(self, *, wait: bool = True):
+        self._scheduler.shutdown(wait=wait)
         tasks = (
             self._scheduler.active_task_ids()
             | self._kernel.owned_task_ids()
             | self._conductor.owned_task_ids()
         )
+        if not wait:
+            # Honest local detach: fence owned RUNNING tasks to PAUSING in SQLite without
+            # fabricating cleanup_confirmed=True or blocking forever on unresponsive remote SSH.
+            from plumb.kernel import statuses
+            from plumb.kernel.pause import pause_request
+            from plumb.kernel.store import Stored
+            from plumb.persistence.environment_state import invalidate
+            from plumb.service.environment_changes import should_invalidate_environment_on_control
+
+            for task_id in tasks:
+                try:
+                    with self._store.transaction() as store:
+                        loaded = store.load_task(task_id)
+                        if loaded is not None and loaded.record.status == statuses.RUNNING:
+                            if should_invalidate_environment_on_control(store, task_id, include_uncleaned_ops=True):
+                                invalidate(
+                                    store,
+                                    self._ids,
+                                    task_id,
+                                    '本地强制脱离退出；恢复动态研究前需重新检查服务就绪。',
+                                )
+                            loaded = store.load_task(task_id) or loaded
+                            req = pause_request(task_id, 'worker_shutdown', self._kernel._clock.now())
+                            store.append_decision(self._ids.mint('op'), req)
+                            store.save_task(Stored(loaded.record.with_status(statuses.PAUSING), loaded.revision))
+                    self._scheduler.pause(task_id)
+                except Exception:
+                    pass
+            self._kernel.shutdown(wait=False)
+            return
         for task_id in tasks:
             self.pause(task_id, source='worker_shutdown')
         self._scheduler.join()
         for task_id in tasks:
             self._conductor.drain_leads(task_id)
-        self._kernel.shutdown()
+        self._kernel.shutdown(wait=True)
 
     def work(self, interval_s=1.0):
         if not isinstance(interval_s, (int, float)) or interval_s <= 0:
@@ -187,12 +220,11 @@ class ProductOperations:
         from plumb.service.recovery import recover_task
 
         self._require_task(task_id)
-        pre_mutating = False
         if resume:
             self._require_execution_target(task_id)
-            pre_mutating = should_invalidate_environment_on_control(
-                self._store, task_id, include_uncleaned_ops=False,
-            )
+        pre_mutating = should_invalidate_environment_on_control(
+            self._store, task_id, include_uncleaned_ops=False,
+        )
         result = recover_task(
             store=self._store,
             evidence=self._evidence,
@@ -205,7 +237,7 @@ class ProductOperations:
             experiment_runner=self._experiment_recovery_runner,
             clock=self._kernel._clock,
         )
-        if resume and (
+        if (
             pre_mutating
             or not result.get('cleanup_confirmed', False)
             or should_invalidate_environment_on_control(

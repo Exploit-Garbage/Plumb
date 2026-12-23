@@ -17,7 +17,11 @@ from plumb.contracts.provider_error import (
     quota_exhausted_failure,
     rate_limit_failure,
 )
-from plumb.persistence.provider_cooldown import quota_circuit_status, record_quota_exhaustion
+from plumb.persistence.provider_cooldown import (
+    clear_quota_circuit,
+    quota_circuit_status,
+    record_quota_exhaustion,
+)
 from plumb.persistence.task_owner import task_owner
 from plumb.kernel.research_contract import enabled
 from plumb.kernel.host_waits import resolve_plan_waits
@@ -61,7 +65,10 @@ from plumb.workflow.conductor.lead_format import (
     blocked_input_review, reject_input_assessment,
 )
 from plumb.workflow.environment import ensure_preparation, gate_environment, constrain_stop
-from plumb.contracts.environment import environment_for
+from plumb.contracts.environment import (
+    ENVIRONMENT_EXPERTS, environment_for, has_unplanned_environment, work_purpose,
+)
+from plumb.kernel.effective_tags import is_environment_changing
 from plumb.kernel.environment_dispatch import dispatch_ready
 from plumb.kernel.format_recovery import local_format_continuation_pending
 from plumb.persistence.leader_inputs import list_leader_inputs
@@ -482,16 +489,20 @@ class ConductorLoop:
         """Detect hard daily/account quota exhaustion, open the circuit-breaker, and auto-pause."""
         now = self._kernel._clock.now()
         default_provider = self._kernel.scheduling.provider_id
-        handled_sessions = {
-            ev.get('source_session_id')
-            for ev in self._store.list_events(task_id, kinds=('provider_quota_paused',))
-            if ev.get('source_session_id')
-        }
+        handled_sessions: set[str] = set()
+        for ev in self._store.list_events(task_id, kinds=('provider_quota_paused',)):
+            if ev.get('source_session_id'):
+                handled_sessions.add(str(ev['source_session_id']))
+            for sid in ev.get('handled_session_ids') or ():
+                if sid:
+                    handled_sessions.add(str(sid))
 
         detected_reason = ''
         detected_provider = default_provider
         detected_session = ''
         detected_until = None
+        detected_from_circuit = False
+        matched_sessions: set[str] = set()
 
         if session_id or reason:
             loaded_fail = self._store._repo.load('runtime_failures', session_id) if session_id else None
@@ -502,32 +513,65 @@ class ConductorLoop:
                 detected_reason = str(reason or fail_rec.get('reason') or '')
                 detected_provider = str(fail_rec.get('provider_id') or default_provider)
                 detected_session = session_id or str(fail_rec.get('session_id') or '')
+                if detected_session:
+                    matched_sessions.add(detected_session)
                 if isinstance(fail_rec.get('quota_exhausted_until'), (int, float)) and fail_rec['quota_exhausted_until'] > 0:
                     detected_until = float(fail_rec['quota_exhausted_until'])
 
-        if not detected_reason:
-            for _key, row, _rev in self._store._repo.list_collection('runtime_retry_state', task_id=task_id):
-                if not isinstance(row, dict):
+        from plumb.kernel.work_replacement import replacements
+
+        superseded = replacements(self._store, task_id)
+        for _key, row, _rev in self._store._repo.list_collection('runtime_retry_state', task_id=task_id):
+            if not isinstance(row, dict):
+                continue
+            if row.get('resolved') or row.get('retry_at') is not None or row.get('active_session_id') is not None:
+                continue
+            row_wid = row.get('work_order_id')
+            if row_wid:
+                if row_wid in superseded:
                     continue
-                if row.get('resolved') or row.get('retry_at') is not None or row.get('active_session_id') is not None:
+                loaded_wo = self._store.load_work_order(row_wid)
+                if loaded_wo is None or loaded_wo.record.status in (statuses.CANCELLED, statuses.COMPLETED):
                     continue
-                row_sid = str(row.get('session_id') or '')
-                if row_sid and row_sid in handled_sessions:
-                    continue
-                if quota_exhausted_failure(row):
+            row_sid = str(row.get('session_id') or '')
+            if row_sid and row_sid in handled_sessions:
+                continue
+            if quota_exhausted_failure(row):
+                if row_sid:
+                    matched_sessions.add(row_sid)
+                if not detected_reason:
                     detected_reason = str(row.get('reason') or '')
                     detected_provider = str(row.get('provider_id') or default_provider)
                     detected_session = row_sid
                     if isinstance(row.get('quota_exhausted_until'), (int, float)) and row['quota_exhausted_until'] > 0:
                         detected_until = float(row['quota_exhausted_until'])
-                    break
 
         if not detected_reason:
             circuit = quota_circuit_status(self._store, default_provider, now)
             if circuit is not None:
+                source_tid = circuit.get('source_task_id') or ''
+                if source_tid and source_tid != task_id:
+                    source_task = self._store.load_task(source_tid)
+                    if source_task is None or source_task.record.status in statuses.TERMINAL:
+                        with self._store.transaction() as store:
+                            fresh = quota_circuit_status(store, default_provider, now)
+                            fresh_src = (fresh.get('source_task_id') or '') if fresh is not None else ''
+                            if fresh is None:
+                                circuit = None
+                            elif fresh_src == source_tid:
+                                fresh_task = store.load_task(source_tid)
+                                if fresh_task is None or fresh_task.record.status in statuses.TERMINAL:
+                                    clear_quota_circuit(store, fresh['provider_id'])
+                                    circuit = None
+                                else:
+                                    circuit = fresh
+                            else:
+                                circuit = fresh
+            if circuit is not None:
                 detected_reason = circuit['quota_reason'] or 'Provider daily/account quota exhausted.'
                 detected_provider = circuit['provider_id']
                 detected_until = circuit['quota_exhausted_until']
+                detected_from_circuit = True
 
         if not detected_reason:
             return None
@@ -543,7 +587,7 @@ class ConductorLoop:
         pause_reason = (
             f'模型服务商 ({detected_provider}) 配额已耗尽，任务已自动暂停'
             f'（预计重置/可探测时间：{reset_str}；原因：{detected_reason[:240]}）。'
-            f'请待配额重置或切换模型服务商后执行 /continue 恢复。'
+            f'请待配额重置、扩容配额或切换模型服务商后执行 /continue 恢复。'
         )
         from plumb.kernel.pause import pause_request
         from plumb.service.environment_hold_settlement import reconcile_holds
@@ -552,14 +596,21 @@ class ConductorLoop:
         if callable(invalidate_cache):
             invalidate_cache(task_id)
         with self._store.transaction() as store:
-            record_quota_exhaustion(
-                store,
-                detected_provider,
-                now=now,
-                until=detected_until,
-                reason=detected_reason,
-            )
             loaded_task = store.load_task(task_id)
+            if (
+                not detected_from_circuit
+                and loaded_task is not None
+                and loaded_task.record.status not in statuses.TERMINAL
+            ):
+                record_quota_exhaustion(
+                    store,
+                    detected_provider,
+                    now=now,
+                    until=detected_until,
+                    reason=detected_reason,
+                    source_task_id=task_id,
+                    source_session_id=detected_session,
+                )
             if loaded_task is not None and loaded_task.record.status == statuses.RUNNING:
                 store.save_task(Stored(loaded_task.record.with_status(statuses.PAUSING), loaded_task.revision))
                 for row in store.list_work_orders(task_id):
@@ -582,6 +633,8 @@ class ConductorLoop:
                     'task_id': task_id,
                     'provider_id': detected_provider,
                     'source_session_id': detected_session,
+                    **({'handled_session_ids': sorted(matched_sessions)} if matched_sessions else {}),
+                    'from_shared_circuit': detected_from_circuit,
                     'quota_exhausted_until': detected_until,
                     'reason': pause_reason,
                     'recorded_at': now,
@@ -773,6 +826,8 @@ class ConductorLoop:
                 input_review_turn=bool(input_ids or review_only),
                 record_status=allow_block,
             )
+        if not is_quota_exhausted(result.output_error or ''):
+            clear_quota_circuit(store, session.provider_id)
         if isinstance(result.output, dict) and result.output.get('findings'):
             from plumb.kernel.format_recovery import finish_format
 
@@ -1027,6 +1082,49 @@ class ConductorLoop:
             resolving_work_ids=resolving_work_ids,
         )
         verdicts = gate.gate_dependencies(store, task_id, verdicts, immutable_inputs=bool(research_inputs))
+        # Reject proposing a second deployment_engineer in the same plan that already wakes
+        # a WAITING(external_input) deployment_engineer via input_resolutions for the same targets.
+        resumed_deploy_targets: list[tuple[str, frozenset[str]]] = []
+        for row in (getattr(plan, 'input_resolutions', None) or ()):
+            wid = row.get('work_order_id') if isinstance(row, dict) else ''
+            if not wid:
+                continue
+            stored_w = store.load_work_order(wid)
+            if (stored_w is not None
+                    and stored_w.record.expert_id == 'deployment_engineer'
+                    and not stored_w.record.exit_review_for):
+                resumed_deploy_targets.append((wid, frozenset(stored_w.record.targets)))
+        if resumed_deploy_targets:
+            updated_verdicts = []
+            for verdict in verdicts:
+                prop = verdict.proposal
+                if (verdict.disposition == gate.ACCEPTED
+                        and not prop.work_order_id
+                        and prop.profile_id == 'deployment_engineer'):
+                    prop_targets = frozenset(prop.targets)
+                    dup_wo = next(
+                        (
+                            wid for wid, targets in resumed_deploy_targets
+                            if (
+                                (targets and prop_targets and targets == prop_targets)
+                                or ((not targets or not prop_targets) and not prop.independent_reason.strip())
+                            )
+                        ),
+                        None,
+                    )
+                    if dup_wo is not None:
+                        updated_verdicts.append(
+                            gate.ProposalVerdict(
+                                prop,
+                                gate.REJECTED,
+                                f'Duplicate deployment_engineer in the same plan: input_resolutions already '
+                                f'wakes {dup_wo} for the same target. Reuse {dup_wo} instead of spawning '
+                                'a second deployment_engineer work order (or omit replacement_of).',
+                            )
+                        )
+                        continue
+                updated_verdicts.append(verdict)
+            verdicts = updated_verdicts
         # Environment preparation's creation gate must not reject a reference to work it owns.
         verdicts = [verdict if verdict.proposal.work_order_id or verdict.proposal.replacement_of else
                     gate_environment(store, task_id, [verdict])[0] for verdict in verdicts]
@@ -1051,7 +1149,10 @@ class ConductorLoop:
         )
 
         maybe_auto_dispatch_extractor_after_deploy(self._store, self._ids, task_id)
-        maybe_auto_dispatch_dynamic_prober(self._store, self._ids, task_id, now=self._kernel._clock.now())
+        provider_id = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None)
+        maybe_auto_dispatch_dynamic_prober(
+            self._store, self._ids, task_id, now=self._kernel._clock.now(), provider_id=provider_id,
+        )
 
     def _auto_fast_lane_blocked(self, store, task_id: str) -> bool:
         if enabled(store, task_id):
@@ -1061,6 +1162,12 @@ class ConductorLoop:
     def _dispatch_auto_fast_lane(self, task_id: str, inputs=frozenset()) -> bool:
         """Dispatch kernel-materialized auto_verify / auto_extract work with zero Lead round-trip."""
         if self._auto_fast_lane_blocked(self._store, task_id):
+            return False
+        from plumb.workflow.dag_engine import should_yield_auto_verify_to_0day_closure
+
+        if should_yield_auto_verify_to_0day_closure(
+            self._store, task_id, now=self._kernel._clock.now(),
+        ):
             return False
         pending_auto = [
             row.record for row in self._store.list_pending_work_orders(task_id)
@@ -1200,15 +1307,20 @@ class ConductorLoop:
             self._supervise_active(task_id)
             current_inputs = self._planning_input_snapshot(self._store, task_id)
             changed_inputs = current_inputs - inputs
-            plan_needed = plan_needed or retry_requested(self._store, task_id) or bool(changed_inputs)
+            retry = retry_requested(self._store, task_id)
+            suppress_env_plan = (
+                not plan_needed
+                and not retry
+                and self._is_routine_active_environment_delta(task_id, changed_inputs, inputs)
+            )
+            plan_needed = plan_needed or retry or (bool(changed_inputs) and not suppress_env_plan)
             baseline_gap = self._static_baseline_gap(task_id)
-            if (plan_needed and not baseline_gap and not retry_requested(self._store, task_id)
+            if (plan_needed and not baseline_gap and not retry
                     and review_before_plan(self._store, task_id, changed_inputs)):
                 outcome = self.dispatch_batch(task_id, before_plan_inputs=inputs)
                 if not outcome.completed:
                     self._kernel.wait_for_activity(task_id)
                 continue
-            inputs = current_inputs
             if plan_needed and self._can_auto_requeue_without_lead(task_id, changed_inputs):
                 plan_needed = False
             if plan_needed:
@@ -1218,7 +1330,7 @@ class ConductorLoop:
                     continue
                 if plan.interrupted:
                     break
-                inputs = observed_inputs(self._store, task_id, plan.lead_session_id, inputs)
+                inputs = observed_inputs(self._store, task_id, plan.lead_session_id, current_inputs)
                 idle = not self._has_pending(task_id) and not self._kernel.has_active(task_id)
                 plan_needed = (correction_pending(self._store, task_id)
                                or (not plan.plan_rejected and has_unplanned_notes(self._store, task_id)))
@@ -1233,12 +1345,16 @@ class ConductorLoop:
                         self._reroute_plan_needed.discard(task_id)
                         plan_needed = True
                     continue
+            elif not suppress_env_plan:
+                inputs = current_inputs
             outcome = self.dispatch_batch(task_id, admission_guard=lambda store, work:
                 (not input_wait_reason(store, task_id)
                  and (self._is_kernel_auto_work(work) or local_format_continuation_pending(store, work)))
                 or (not (self._planning_input_snapshot(store, task_id) - inputs)
                     and not correction_pending(store, task_id)))
-            plan_needed = (bool(self._planning_input_snapshot(self._store, task_id) - inputs)
+            post_changed = self._planning_input_snapshot(self._store, task_id) - inputs
+            post_suppress = self._is_routine_active_environment_delta(task_id, post_changed, inputs)
+            plan_needed = ((bool(post_changed) and not post_suppress)
                            or has_unplanned_notes(self._store, task_id)
                            or correction_pending(self._store, task_id))
             plan_needed, stopped = self._dispatch_progress(task_id, inputs, outcome, plan_needed)
@@ -1264,9 +1380,14 @@ class ConductorLoop:
     def _dispatch_permitted(self, task_id):
         if not enabled(self._store, task_id):
             return False
+        from plumb.workflow.dag_engine import should_yield_auto_verify_to_0day_closure
+
+        now = self._kernel._clock.now()
+        yield_auto = should_yield_auto_verify_to_0day_closure(self._store, task_id, now=now)
         ready = any(dispatch_ready(self._store, row.record)
+            and not (yield_auto and self._is_kernel_auto_work(row.record))
             and not static_baseline_gap(self._store, task_id, candidate=row.record)
-            and dispatch_guard(self._store, row.record, now=self._kernel._clock.now())
+            and dispatch_guard(self._store, row.record, now=now)
             for row in self._store.list_pending_work_orders(task_id))
         if not ready:
             return False
@@ -1704,6 +1825,87 @@ class ConductorLoop:
     def _meter(self, session_id, task_id, result) -> None:
         if self._metering is not None:
             self._metering.append(session_id, task_id, result.usage)
+
+    def _is_routine_active_environment_delta(
+        self, task_id: str, changed_inputs: frozenset, observed: frozenset = frozenset(),
+    ) -> bool:
+        """Suppress back-to-back Lead turns caused solely by routine command-level generation
+        bumps from an actively running environment-preparation work order."""
+        if not changed_inputs or any(not item or item[0] != 'environment' for item in changed_inputs):
+            return False
+        if not enabled(self._store, task_id):
+            return False
+        plan = latest_plan(self._store, task_id)
+        if plan is None:
+            return False
+        if (execution_block_reason(self._store, task_id)
+                or input_wait_reason(self._store, task_id)
+                or retry_requested(self._store, task_id)
+                or has_unplanned_notes(self._store, task_id)
+                or pending_messages(self._store, task_id)
+                or any(row['status'] == 'queued' for row in list_leader_inputs(self._store, task_id))
+                or correction_pending(self._store, task_id)
+                or has_unplanned_environment(self._store, task_id)):
+            return False
+        if not self._kernel.has_active(task_id) or not hasattr(self._store, 'list_inflight_sessions'):
+            return False
+        running_env_work_ids = {
+            row.record.work_order_id
+            for row in self._store.list_work_orders(task_id)
+            if row.record.status == statuses.RUNNING
+            and not row.record.exit_review_for
+            and (
+                is_environment_changing(row.record)
+                or work_purpose(row.record) == 'environment'
+                or row.record.expert_id in ENVIRONMENT_EXPERTS
+            )
+        }
+        if not running_env_work_ids:
+            return False
+        live_env_work_ids = {
+            row.record.work_order_id
+            for row in self._store.list_inflight_sessions()
+            if row.record.task_id == task_id
+            and row.record.role != LEAD_ROLE
+            and row.record.work_order_id in running_env_work_ids
+        }
+        if not live_env_work_ids:
+            return False
+        state = environment_for(self._store, task_id)
+        current_gen = state.get('generation') if state else None
+        if isinstance(current_gen, bool) or not isinstance(current_gen, int):
+            return False
+        observed_gens = [
+            item[1] for item in observed
+            if item and item[0] == 'environment' and len(item) > 1
+            and isinstance(item[1], int) and not isinstance(item[1], bool)
+        ]
+        if observed_gens:
+            observed_gen = max(observed_gens)
+        elif (isinstance(plan.get('environment_generation'), int)
+              and not isinstance(plan.get('environment_generation'), bool)):
+            observed_gen = plan['environment_generation']
+        else:
+            observed_gen = 0
+        if current_gen <= observed_gen:
+            return False
+        try:
+            progress_events = self._store.list_events(task_id, kinds=('environment_progress',))
+        except TypeError:
+            progress_events = [
+                row for row in self._store.list_events(task_id)
+                if row.get('kind') == 'environment_progress'
+            ]
+        delta_events = [
+            row for row in progress_events
+            if row.get('kind') == 'environment_progress'
+            and isinstance(row.get('generation'), int)
+            and not isinstance(row.get('generation'), bool)
+            and row['generation'] > observed_gen
+        ]
+        if not delta_events or not any(row['generation'] == current_gen for row in delta_events):
+            return False
+        return all(row.get('work_order_id') in live_env_work_ids for row in delta_events)
 
     def _can_auto_requeue_without_lead(self, task_id: str, changed_inputs: frozenset) -> bool:
         """Avoid waking Frontier Lead for non-terminal auto-cancelled retries with no new PortPackets."""

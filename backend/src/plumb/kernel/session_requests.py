@@ -83,6 +83,13 @@ EXPERT_ROLE_BUDGET_DEFAULTS: dict[str, dict[str, float | int | None]] = {
         'max_lab_ops': 180,
         'max_stagnation_turns': 12,
     },
+    'api_extractor': {
+        'soft_timeout_s': 2100.0,
+        'timeout_s': 3000.0,
+        'max_tool_calls': 200,
+        'max_lab_ops': 120,
+        'max_stagnation_turns': 10,
+    },
     'code_restorer': {
         'soft_timeout_s': 2400.0,
         'timeout_s': 3000.0,

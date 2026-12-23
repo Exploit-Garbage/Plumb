@@ -203,12 +203,13 @@ class PersistentScheduler:
         for thread in self._threads:
             thread.start()
 
-    def shutdown(self):
+    def shutdown(self, *, wait: bool = True):
         # Do not falsely cancel an active invocation when the poller stops. Its execution retains
         # ownership until it settles, or explicit recovery confirms the process/resource exit.
         self._stop.set()
-        for thread in self._threads:
-            thread.join()
+        if wait:
+            for thread in self._threads:
+                thread.join()
 
     def active_task_ids(self):
         with self._coordinator_lock:

@@ -4,6 +4,7 @@ from plumb.persistence.conversation_messages import MESSAGES
 from plumb.persistence.dialogue_state import (
     TURNS, active_turn, applying_action, change_turn, claim_turn, load_message,
 )
+from plumb.persistence.provider_cooldown import clear_quota_circuit
 from plumb.service.conversation_messages import messages_for_conversation
 from plumb.service.dialogue_settlement import fail_reply, reply_result, settle_reply, wait_reply
 from plumb.persistence.session_runtime import execution_lock
@@ -84,6 +85,14 @@ class DialogueOperations:
         conversation, _ = self._conversation(conversation_id)
         return stream_dialogue(self, conversation['conversation_id'], cursors)
 
+    def fast_forward_dialogue_cursors(self, conversation_id, *, exclude_turn_ids=()):
+        from plumb.persistence.dialogue_runtime import fast_forward_dialogue_cursors
+
+        conversation, _ = self._conversation(conversation_id)
+        return fast_forward_dialogue_cursors(
+            self._evidence, conversation['conversation_id'], exclude_turn_ids=exclude_turn_ids,
+        )
+
     def retry_message(self, conversation_id, message_id):
         from plumb.service.dialogue_recovery import reconcile_dialogue_runtime
 
@@ -111,6 +120,8 @@ class DialogueOperations:
             for key in ('reply_error', 'reason', 'action_proposal', 'action_status'):
                 updated.pop(key, None)
             store._repo.save(MESSAGES, message_id, updated, revision)
+            provider_id = getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default'
+            clear_quota_circuit(store, provider_id)
             return updated
 
     def dismiss_message(self, conversation_id, message_id):

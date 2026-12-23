@@ -26,10 +26,31 @@ class DialogueActions:
         if proposal_turn_id is not None and message_id is None:
             raise ValueError('A proposal turn requires its original message ID.')
         conversation_id = self._conversation(conversation_id)[0]['conversation_id']
+        self._reconcile_dialogue_before_action(conversation_id, action=action)
         reconcile_action_claims(self, conversation_id)
         with action_lock(self, conversation_id):
             return self._apply_conversation_action(conversation_id, action, text, settings,
                                                    goal_criteria, goal_mode, message_id, proposal_turn_id)
+
+    def _reconcile_dialogue_before_action(self, conversation_id: str, *, action: str) -> None:
+        from plumb.persistence.source_runtime import RuntimeBusy
+        from plumb.service.dialogue_recovery import reconcile_dialogue_runtime
+        from plumb.service.dialogue_service import _cancel_waiting, _coordinator_lock
+
+        try:
+            with _coordinator_lock(self, conversation_id):
+                reconcile_dialogue_runtime(self, conversation_id)
+                if action in ('start', 'continue'):
+                    with self._store.transaction() as store:
+                        turn = active_turn(store, conversation_id)
+                        if (
+                            turn is not None
+                            and turn.get('status') == 'waiting'
+                            and store._repo.load('dialogue_runtimes', turn['turn_id']) is None
+                        ):
+                            _cancel_waiting(store, turn, self._kernel._clock.now())
+        except RuntimeBusy:
+            return
 
     def _apply_conversation_action(self, conversation_id, action, text, settings, goal_criteria,
                                    goal_mode, message_id, proposal_turn_id):
@@ -69,7 +90,11 @@ def _claim(service, conversation_id, action, text, criteria, goal_mode, message_
     with service._store.transaction() as store:
         conversation, _ = service._conversation(conversation_id, store=store)
         conversation_id = conversation['conversation_id']
-        prior = [body for _, body, _ in store._repo.list_collection(ACTIONS)
+        try:
+            raw_prior = store._repo.list_collection(ACTIONS, conversation_id=conversation_id)
+        except TypeError:
+            raw_prior = store._repo.list_collection(ACTIONS)
+        prior = [body for _, body, _ in raw_prior
                  if body['conversation_id'] == conversation_id]
         existing = latest_action(prior, message_id, proposal_turn_id)
         if existing and existing['action'] != action:

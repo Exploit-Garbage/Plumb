@@ -349,6 +349,52 @@ def static_audit_partial_usable(
     return bool(has_positive_findings(work_order.expert_id, delivery, artifacts, evidence, task_id))
 
 
+def dynamic_prober_partial_usable(
+    delivery,
+    work_order,
+    artifacts,
+    evidence,
+    task_id,
+    *,
+    store=None,
+) -> bool:
+    """Return True when a PortBus dynamic_prober slice delivery passes L0 checks with >=1 real
+    positive reproduction and explicit open_items for remaining untested/condition_blocked scope.
+
+    Fail-closed invariants:
+    - Never relaxes blocked/achieved status, external input waits, host control waits, or
+      runtime prerequisite gaps.
+    - Requires >=1 L0-verified positive finding (zero-positive partial deliveries are never promoted).
+    - Requires full host L0 validation (validate_expert_outputs + dynamic_verification_check).
+    """
+    if (work_order is None
+            or getattr(work_order, 'expert_id', '') != 'dynamic_prober'
+            or getattr(work_order, 'exit_review_for', '')
+            or getattr(work_order, 'acceptance_scope', '') == 'delivery_repair'):
+        return False
+    status_norm = str(getattr(delivery, 'status', '') or '').strip().lower()
+    if status_norm != 'partial' and not _is_complete_delivery_status(status_norm):
+        return False
+    if (getattr(delivery, 'external_input_requests', ())
+            or getattr(delivery, 'host_control_waits', ())
+            or getattr(delivery, 'runtime_prerequisite_gaps', ())):
+        return False
+    if not artifacts or not getattr(delivery, 'open_items', ()):
+        return False
+    from plumb.kernel.dynamic_verification_validation import dynamic_verification_gate_checks
+    from plumb.kernel.port_gate import validate_expert_outputs
+    from plumb.kernel.port_publication import has_port_bus, has_positive_findings
+
+    if not has_port_bus(store, task_id):
+        return False
+    if validate_expert_outputs(work_order.expert_id, artifacts, evidence, task_id, store=store, work=work_order):
+        return False
+    dv_checks = dynamic_verification_gate_checks(work_order, artifacts, evidence, task_id)
+    if any(row.get('verdict') != 'met' for row in (dv_checks or ())):
+        return False
+    return bool(has_positive_findings(work_order.expert_id, delivery, artifacts, evidence, task_id))
+
+
 def _is_complete_delivery_status(status):
     return isinstance(status, str) and status.strip().lower() in {
         'complete', 'completed', 'done', 'pass', 'passed', 'balanced', 'success', 'succeeded', 'ok', 'candidate',

@@ -20,6 +20,21 @@ from plumb.workflow.conductor.planning_status import continue_planning
 
 
 class TaskControls:
+    def _has_orphaned_running_execution(self, task_id: str) -> bool:
+        """Return True iff task has inflight sessions or active dispatch rows with no live coordinator holding task_dispatch_lock."""
+        has_inflight = any(s.record.task_id == task_id for s in self._store.list_inflight_sessions())
+        has_active_dispatch = any(
+            row.get('status') in ('running', 'pausing', 'cancelling')
+            for _id, row, _rev in self._scheduler._requests(self._store, task_id)
+        )
+        if not has_inflight and not has_active_dispatch:
+            return False
+        try:
+            with task_dispatch_lock(self._store, task_id):
+                return True
+        except RuntimeBusy:
+            return False
+
     def re_review(self, task_id, review_work_order_id, *, reason):
         from plumb.kernel.exit_review_recovery import request_review_correction
 
@@ -52,6 +67,12 @@ class TaskControls:
         except Exception:
             pre_mutating = True
         self._scheduler.pause(task_id)
+        if (
+            any(s.record.task_id == task_id for s in self._store.list_inflight_sessions())
+            and self._has_orphaned_running_execution(task_id)
+        ):
+            recovered = self.takeover(task_id, resume=False, enqueue_resume=False)
+            return {**self.status(task_id), 'cleanup': {'cleanup_confirmed': recovered.get('cleanup_confirmed', False)}}
         cleanup = self._cleanup_resources(task_id, recover=False)
         post_unclean = True
         try:
@@ -90,6 +111,21 @@ class TaskControls:
                 raise ValueError('Task cleanup is not confirmed; continuation remains stopped.')
         elif task.status == statuses.PAUSED:
             self._continue_paused(task_id)
+        elif task.status == statuses.PAUSING:
+            pending_ops = [
+                row.get('operation_id')
+                for _k, row, _r in self._store._repo.list_collection('lab_operations', task_id=task_id)
+                if isinstance(row, dict) and row.get('cleanup_confirmed') is False and row.get('operation_id')
+            ]
+            op_hint = f'（未确认操作：{", ".join(pending_ops[:3])}）' if pending_ops else ''
+            raise ValueError(
+                f'任务仍处于暂停清理核对阶段{op_hint}，远端清理回执尚未确认；'
+                '请确认实验机 SSH 可达且残留进程已退出后再次执行 /continue。'
+            )
+        elif task.status == statuses.RUNNING and self._has_orphaned_running_execution(task_id):
+            recovered = self.takeover(task_id, resume=True, enqueue_resume=False)
+            if not recovered['resumed']:
+                raise ValueError('Task cleanup is not confirmed; continuation remains stopped.')
         elif task.status != statuses.RUNNING:
             raise ValueError(f'Task is {task.status}; continuation is not available.')
         runtime_replacements = ()
@@ -101,9 +137,13 @@ class TaskControls:
                 if store.load_task(task_id).record.status == statuses.RUNNING and not _operator_stopped(store, task_id):
                     now = self._kernel._clock.now()
                     _reconcile_quota_circuits(store, task_id, now, explicit_resume=True)
-                    from plumb.kernel.work_replacement import reconcile_settled_prober_micro_batches
+                    from plumb.kernel.work_replacement import (
+                        reconcile_settled_env_work,
+                        reconcile_settled_prober_micro_batches,
+                    )
 
                     reconcile_settled_prober_micro_batches(store, self._ids, task_id)
+                    reconcile_settled_env_work(store, self._ids, task_id)
                     _deduplicate_auto_verify_work_orders(store, task_id)
                     from plumb.kernel.material_input_state import reconcile_material_inputs
 

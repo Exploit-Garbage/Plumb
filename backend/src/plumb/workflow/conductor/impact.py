@@ -1,5 +1,8 @@
 """A final impact decision covers only the inputs frozen for its research Lead."""
 
+from contextlib import contextmanager
+import threading
+
 from plumb.contracts.environment import environment_for
 from plumb.kernel import statuses
 from plumb.kernel.clock import SystemClock
@@ -16,6 +19,29 @@ from plumb.workflow.conductor.plan_results import latest_plan, result_inputs, wo
 TURN = 'research_lead_turn'
 DECISION = 'research_plan_impact'
 IMPACT_CANDIDATE_STATUSES = (statuses.PENDING, statuses.WAITING, statuses.RUNNING, statuses.COMPLETED)
+_ADMISSION_SCOPE = threading.local()
+
+
+@contextmanager
+def admission_read_scope(store, task_id: str, *, now=None):
+    """Cache task-level read-only admission invariants within a single projection pass."""
+    active_tx = getattr(getattr(store, '_repo', None), '_active_transaction', None)
+    if callable(active_tx) and active_tx() is not None:
+        yield
+        return
+    prev = getattr(_ADMISSION_SCOPE, 'cache', None)
+    if prev is not None and prev.get('store') is store and prev.get('task_id') == task_id:
+        yield
+        return
+    _ADMISSION_SCOPE.cache = {
+        'store': store,
+        'task_id': task_id,
+        'pinned_now': SystemClock().now() if now is None else now,
+    }
+    try:
+        yield
+    finally:
+        _ADMISSION_SCOPE.cache = prev
 
 
 def _list_events(store, task_id, *, kinds=None):
@@ -187,10 +213,19 @@ def contract_matches_frozen(store, task_id: str, work_order_id: str, current_bas
     return False
 
 
-def impact_allows(store, work, inputs, *, contract=None, events=None):
-    basis = impact_basis_for(work, validity_basis(store, work.task_id, events=events))
+def impact_allows(store, work, inputs, *, contract=None, events=None,
+                  raw_basis=None, lead_decisions=None, claim_events=None):
+    basis = impact_basis_for(
+        work,
+        raw_basis if raw_basis is not None else validity_basis(store, work.task_id, events=events),
+    )
     current_contract = contract or work_basis(work)
-    for row in reversed(store.list_decisions(work.task_id, author='lead')):
+    decisions = (
+        lead_decisions
+        if lead_decisions is not None
+        else list(reversed(store.list_decisions(work.task_id, author='lead')))
+    )
+    for row in decisions:
         if row.get('kind') != DECISION or impact_basis_for(work, row['basis']) != basis:
             continue
         states = row.get('candidate_states', {})
@@ -207,6 +242,7 @@ def impact_allows(store, work, inputs, *, contract=None, events=None):
                 or not contract_matches_frozen(
                     store, work.task_id, work.work_order_id,
                     current_contract, frozen_basis,
+                    events=claim_events,
                 )):
             return False
         return (impact_inputs_for(work, inputs)
@@ -245,9 +281,27 @@ def _static_work_unaffected_by_pending(work, inputs) -> bool:
 
 
 def dispatch_guard(store, work, *, now=None, contract=None):
-    if not enabled(store, work.task_id):
+    scope = getattr(_ADMISSION_SCOPE, 'cache', None)
+    scoped = (
+        scope
+        if (scope is not None and scope.get('store') is store and scope.get('task_id') == work.task_id)
+        else None
+    )
+    if scoped is not None:
+        if 'enabled' not in scoped:
+            scoped['enabled'] = enabled(store, work.task_id)
+        is_enabled = scoped['enabled']
+    else:
+        is_enabled = enabled(store, work.task_id)
+    if not is_enabled:
         return True
-    if hard_wait(store, work.task_id):
+    if scoped is not None:
+        if 'hard_wait' not in scoped:
+            scoped['hard_wait'] = hard_wait(store, work.task_id)
+        is_hard_wait = scoped['hard_wait']
+    else:
+        is_hard_wait = hard_wait(store, work.task_id)
+    if is_hard_wait:
         return False
     from plumb.kernel.limited_report import family_current, request_for_work
 
@@ -264,12 +318,32 @@ def dispatch_guard(store, work, *, now=None, contract=None):
     from plumb.workflow.conductor.plan_correction import correction_pending
     from plumb.workflow.conductor.review_dispatch import review_before_plan
 
-    inputs = pending_inputs(store, work.task_id, now=now)
+    if scoped is not None and now is None:
+        if 'pending_inputs' not in scoped:
+            scoped['pending_inputs'] = pending_inputs(store, work.task_id, now=scoped['pinned_now'])
+        inputs = scoped['pending_inputs']
+    else:
+        inputs = pending_inputs(store, work.task_id, now=now)
     if review_before_plan(store, work.task_id, inputs, candidate=work):
         return True
     if _goal_review(store, work, inputs):
         return True
-    if impact_allows(store, work, inputs, contract=contract):
+    if scoped is not None:
+        if 'raw_basis' not in scoped:
+            scoped['raw_basis'] = validity_basis(store, work.task_id)
+        if 'lead_decisions' not in scoped:
+            scoped['lead_decisions'] = list(reversed(store.list_decisions(work.task_id, author='lead')))
+        if 'claim_events' not in scoped:
+            scoped['claim_events'] = _list_events(store, work.task_id, kinds=('research_work_claimed',))
+        allowed = impact_allows(
+            store, work, inputs, contract=contract,
+            raw_basis=scoped['raw_basis'],
+            lead_decisions=scoped['lead_decisions'],
+            claim_events=scoped['claim_events'],
+        )
+    else:
+        allowed = impact_allows(store, work, inputs, contract=contract)
+    if allowed:
         return True
     covered = reform_wait_coverage(store, work, inputs)
     if covered and inputs <= covered:
@@ -277,7 +351,13 @@ def dispatch_guard(store, work, *, now=None, contract=None):
     if not runtime_environment_sensitive(work) and _static_work_unaffected_by_pending(work, inputs):
         # A rejected new plan does not revoke an independent admitted static contract.
         return True
-    return not inputs and not correction_pending(store, work.task_id)
+    if scoped is not None:
+        if 'correction_pending' not in scoped:
+            scoped['correction_pending'] = correction_pending(store, work.task_id)
+        corr_pending = scoped['correction_pending']
+    else:
+        corr_pending = correction_pending(store, work.task_id)
+    return not inputs and not corr_pending
 
 
 def record_claim_basis(store, ids, before_work, running_work, session):

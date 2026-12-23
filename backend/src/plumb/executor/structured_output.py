@@ -9,7 +9,21 @@ class OutputFormatError(ValueError):
 
 
 def parse_object(message: str) -> dict:
-    text = message.lstrip().removeprefix('\ufeff').strip()
+    value, _start, _end = parse_object_with_span(message)
+    return value
+
+
+def parse_object_with_span(message: str) -> tuple[dict, int, int]:
+    stripped_left = message.lstrip()
+    lead = len(message) - len(stripped_left)
+    if stripped_left.startswith('\ufeff'):
+        stripped_left = stripped_left[1:]
+        lead += 1
+        trimmed = stripped_left.lstrip()
+        lead += len(stripped_left) - len(trimmed)
+    else:
+        trimmed = stripped_left
+    text = trimmed.rstrip()
     if not text:
         raise OutputFormatError('The final message is empty or whitespace only.')
     try:
@@ -21,15 +35,20 @@ def parse_object(message: str) -> dict:
                 try:
                     value = _parse_with_colon_recovery(text)
                 except json.JSONDecodeError as repair_error:
-                    raise _syntax_error(repair_error) from repair_error
-                return _object(value)
-            raise _syntax_error(error) from error
+                    if repair_error.msg != 'Extra data':
+                        raise _syntax_error(repair_error) from repair_error
+                else:
+                    return _object(value), lead, lead + len(text)
+            else:
+                raise _syntax_error(error) from error
     else:
-        return _object(value)
-    objects = _embedded_objects(text)
-    if len(objects) == 1:
-        return objects[0]
-    return _unique_complete_object(objects, expected_count=len(objects))
+        return _object(value), lead, lead + len(text)
+    entries = _embedded_objects_with_spans(text)
+    if len(entries) == 1:
+        value, start, end = entries[0]
+        return _object(value), lead + start, lead + end
+    value = _unique_complete_object([entry[0] for entry in entries], expected_count=len(entries))
+    return _object(value), lead + entries[0][1], lead + entries[-1][2]
 
 
 MAX_COLON_REPAIRS = 8
@@ -173,6 +192,7 @@ def reject_constant(value):
 
 
 _MISSING_PREFIX_KEY = re.compile(r'(?<![A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)"\s*:')
+_LEADING_COLON = re.compile(r'\s*:')
 
 
 def _key_boundary(text, start):
@@ -199,24 +219,29 @@ def _syntax_error(error):
 
 
 def _embedded_objects(text):
-    objects, offset = [], 0
+    return [entry[0] for entry in _embedded_objects_with_spans(text)]
+
+
+def _embedded_objects_with_spans(text):
+    entries, offset = [], 0
     decoder = json.JSONDecoder(object_pairs_hook=unique_object, parse_constant=reject_constant)
     while offset < len(text):
         char = text[offset]
         if char == '"':
-            if text[offset + 1:].lstrip().startswith(':'):
+            if _LEADING_COLON.match(text, offset + 1):
                 raise OutputFormatError('Unmatched JSON key quote; no later field was selected.')
             end = _quoted_end(text, offset)
-            if text[end:].lstrip().startswith(':'):
+            if _LEADING_COLON.match(text, end):
                 if not _key_boundary(text, offset):
                     raise OutputFormatError('Cannot isolate the opening JSON key; no later field was selected.')
-                objects.append(_object_with_missing_prefix(text[offset:], opening='{'))
+                entries.append((_object_with_missing_prefix(text[offset:], opening='{'), offset, len(text)))
                 offset = len(text)
             else:
                 offset = end
         elif char == '[':
             offset = _array_end(text, offset)
         elif char == '{':
+            obj_start = offset
             try:
                 value, offset = decoder.raw_decode(text, offset)
             except json.JSONDecodeError as error:
@@ -227,15 +252,15 @@ def _embedded_objects(text):
                         raise _syntax_error(repair_error) from repair_error
                 else:
                     raise _syntax_error(error) from error
-            objects.append(value)
+            entries.append((value, obj_start, offset))
         elif char in '}]':
             raise OutputFormatError(f'Unmatched JSON delimiter at char {offset}.')
         elif _MISSING_PREFIX_KEY.match(text, offset) and _key_boundary(text, offset):
-            objects.append(_object_with_missing_prefix(text[offset:]))
+            entries.append((_object_with_missing_prefix(text[offset:]), offset, len(text)))
             offset = len(text)
         else:
             offset += 1
-    return objects
+    return entries
 
 
 def _quoted_end(text, start):

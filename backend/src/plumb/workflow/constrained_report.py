@@ -10,7 +10,7 @@ from plumb.workflow.constrained_state import blocking_state
 
 def materialize(store, ids, task_id, report):
     task = store.load_task(task_id).record
-    if task.status not in ('blocked', 'paused', 'cancelled') or not store.sessions_root:
+    if task.status not in ('blocked', 'paused', 'pausing', 'cancelled', 'cancelling') or not store.sessions_root:
         return None
     state = blocking_state(store, task_id)
     payload = _payload(store, task, report, state)

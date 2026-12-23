@@ -7,9 +7,13 @@ ENTRY = '_plumb/index.html'
 
 
 def navigation_html(manifest):
-    scope = ('有限用途报告：仅交付已审查的受限报告，原 Goal 仍须独立验收。'
-             if manifest['purpose'] == 'limited_report'
-             else '已接纳的阶段材料；原 Goal、严格成果发布与清理状态分别验收。')
+    purpose = manifest.get('purpose')
+    if purpose == 'limited_report':
+        scope = '有限用途报告：仅交付已审查的受限报告，原 Goal 仍须独立验收。'
+    elif purpose == 'accepted_stage_chain_unverified_poc':
+        scope = '已跑通攻击链阶段材料：尚未经过 poc_author 3/3 固化与独立双审，不构成最终 0day 交付或原 Goal 验收。'
+    else:
+        scope = '已接纳的阶段材料；原 Goal、严格成果发布与清理状态分别验收。'
     rows = ''.join(_file_row(row) for row in manifest['files'])
     issues = ''.join(f'<li>{escape(issue)}</li>' for issue in manifest['issues'])
     body = f'''<!doctype html>

@@ -4,8 +4,9 @@ import json
 from dataclasses import dataclass, field, replace
 import threading
 from plumb.cli.leader_inputs import leader_input_text
-from plumb.cli.streaming_text import fragments, object_start, without_fence
-from plumb.executor.structured_output import parse_object
+from plumb.cli.streaming_text import body_fragments, fragments, object_start, without_fence
+from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
+from plumb.executor.structured_output import parse_object_with_span
 from plumb.cli.cleanup_display import cleanup_text, display_status, display_work_status
 from plumb.cli.delivery_display import (
     delivery_text, extract_zero_day_findings, goal_check_text, publication_text,
@@ -53,7 +54,7 @@ def expert_title(identifier):
     names = {'conductor': 'Plumb', 'predeploy_planner': '材料与安装规划专家',
              'deployment_engineer': '部署专家', 'env_doctor': '环境诊断专家',
              'surface_mapper': '攻击面专家', 'extractor': '材料提取专家',
-             'api_extractor': '接口分析专家', 'arch_analyst': '架构分析专家',
+             'api_extractor': '接口分析专家',
              'dynamic_prober': '动态验证专家', 'review_reanalyst': '独立复核专家',
              'vuln_sqli': 'SQL 注入分析专家', 'auth_auditor': '认证审计专家',
              'cred_config_hunter': '凭据与配置分析专家', 'sca_analyst': '组件分析专家'}
@@ -126,12 +127,26 @@ def health_summary_lines(state) -> list[str]:
         exh_str = (
             ' · 穷尽证明=是' if exh is True else ' · 穷尽证明=否' if exh is False else ''
         )
+        if 'pending_candidates' in gl or 'attack_chains' in gl:
+            goal_str = (
+                f'待查候选 {gl.get("pending_candidates", gl.get("static_candidates", 0))}'
+                f'（已排除 {gl.get("excluded_candidates", 0)} · 条件受阻 {gl.get("condition_blocked_candidates", 0)}，'
+                f'累计 {gl.get("static_candidates", 0)}）'
+                f' / 原语验证 {gl.get("dynamic_confirmed", 0)}'
+                f' / 攻击链 {gl.get("attack_chains", 0)}'
+                f' / 已固化PoC {gl.get("verified_pocs", 0)}'
+                f' / 0day交付 {gl.get("zero_days_exported", 0)}{exh_str}'
+            )
+        else:
+            goal_str = (
+                f'候选 {gl.get("static_candidates", 0)} / 原语验证 {gl.get("dynamic_confirmed", 0)} '
+                f'/ 0day交付 {gl.get("zero_days_exported", 0)}{exh_str}'
+            )
         lines.append(
             f'三维进度：系统活动 Lead {act.get("lead_sessions", 0)} / 研究专家 {act.get("research_sessions", 0)} '
             f'/ 报告复核 {act.get("report_review_sessions", 0)}{lab_str}'
             f' ｜ 工作进度 {stage_label} · 已执行非环境研究 {wrk.get("executed_research_work_orders", 0)} 项{wait_str}'
-            f' ｜ 目标进度 候选 {gl.get("static_candidates", 0)} / 确诊 {gl.get("dynamic_confirmed", 0)} '
-            f'/ 0day {gl.get("zero_days_exported", 0)}{exh_str}'
+            f' ｜ 目标进度 {goal_str}'
         )
     settlement = state.get('settlement')
     if isinstance(settlement, dict):
@@ -151,7 +166,8 @@ def health_summary_lines(state) -> list[str]:
         if bs.get('delivery_id') and bs.get('current', True):
             bs_str = f'已接纳 {bs["delivery_id"]}（非研究结论，acceptance_effect=none）'
         elif bs.get('delivery_id'):
-            bs_str = f'历史快照 {bs["delivery_id"]}（已过期，非研究结论）'
+            bs_dir = f' -> {bs["output_directory"]}' if bs.get('output_directory') else ''
+            bs_str = f'历史快照 {bs["delivery_id"]}（已过期，非研究结论）{bs_dir}'
         else:
             bs_str = '无'
         cl_map = {'confirmed': '已登记回执确认', 'unconfirmed': '存在未确认项', 'unknown': '未知/无记录'}
@@ -276,12 +292,16 @@ def conversation_reply(report):
     if planning := planning_text(report):
         lines.append(planning)
     has_positive_stage = any(
-        row.get('publication_scope') != 'limited_report'
+        row.get('publication_scope') not in ('limited_report',)
         for row in report.get('stage_deliveries', ())
     )
     if not summary.get('results') and not has_positive_stage:
         lines.insert(0, '当前尚无已接纳并附证据引用的研究结论。')
     lines.extend(health_summary_lines(report))
+    from plumb.cli.constrained_display import constrained_lines
+
+    if constrained := constrained_lines(summary):
+        lines.extend(constrained)
     if zd := zero_day_text(report):
         lines.append(zd)
     lines.extend(_outstanding_summary(summary, False))
@@ -290,7 +310,10 @@ def conversation_reply(report):
         lines.append(cleanup)
     if report.get('pause'):
         lines.append(pause_text(report))
-    if (report.get('stop_reason') and report['status'] in ('blocked', 'failed')
+    if (report.get('stop_reason') and (
+            report['status'] in ('blocked', 'failed')
+            or (report['status'] in ('pausing', 'cancelling') and report.get('cleanup_pending'))
+        )
             and report['stop_reason'] not in summary.get('unresolved', [])):
         lines.append('当前阻塞：' + public_excerpt(report['stop_reason']))
     goal = report.get('goal')
@@ -314,14 +337,17 @@ def _delivery_sections(report, *, details=False):
 
 def _next_step(report):
     if cleanup := report.get('cleanup_pending'):
-        return '下一步：' + cleanup['recovery'] + ' 输入 /report 查看清理未确认操作与故障记录。'
+        return (
+            '下一步：' + cleanup['recovery']
+            + ' 确认实验机状态后输入 /continue 重新核对清理回执并继续剩余闭环；输入 /report 查看未确认操作与已落盘产物路径。'
+        )
     steps = {'paused': '研究已暂停。输入 /continue 可从当前记录继续研究。',
              'blocked': '研究遇到阻塞，尚未完成。先解决上述阻塞，再继续未完成的研究。',
              'failed': '本轮执行失败，研究尚未完成。先处理执行失败，再继续未完成的研究。',
              'running': '本轮调用已返回，任务尚未进入最终完成状态。后续仍需处理未完成事项。',
              'cancelled': '研究已停止，未完成事项保留在记录中。',
-             'pausing': '正在暂停研究并确认执行清理。',
-             'cancelling': '正在停止研究并确认执行清理。',
+             'pausing': '研究已挂起并等待清理回执确认；确认实验机可达后输入 /continue 核对清理并继续。',
+             'cancelling': '研究正在停止并等待清理回执确认；确认实验机可达后输入 /continue 核对清理。',
              'completed': '本轮研究已结束，可查看报告中的证据与验收记录。'}
     return '下一步：' + steps.get(report['status'], '查看当前记录，按未完成事项继续研究。') + ' 输入 /report 查看完整报告。'
 
@@ -354,12 +380,26 @@ def _research_results(summary, *, details=False, include_outstanding=True):
     results = summary.get('results', [])
     observations = [(row, text) for row in results for text in row['findings']]
     if observations:
-        shown = observations if details else observations[:5]
+        if details:
+            shown = observations
+        else:
+            _OBS_PRIORITY = {
+                'report_writer': 0,
+                'poc_author': 1,
+                'review_attack_validator': 2,
+                'chain_analyst': 3,
+                'dynamic_prober': 4,
+            }
+            ranked_obs = sorted(
+                enumerate(observations),
+                key=lambda pair: (_OBS_PRIORITY.get(pair[1][0].get('expert_id', ''), 10), pair[0]),
+            )
+            shown = [item for _idx, item in ranked_obs[:5]]
         rows = [f'- {text if details else public_excerpt(text)}\n  来源：{_result_source(row, details)}；证据：'
                 + '、'.join(row['evidence_ids'] if details else row['evidence_ids'][:3]) for row, text in shown]
         lines.append('已接纳的研究记录：\n\n' + '\n'.join(rows))
         if len(observations) > len(shown):
-            lines.append('其余研究记录和引用保留在完整报告。')
+            lines.append(f'其余 {len(observations) - len(shown)} 条研究记录和引用保留在 /report 完整视图。')
     activity = summary.get('execution_progress', [])
     if activity:
         shown = activity if details else activity[-3:]
@@ -425,9 +465,25 @@ def _outstanding_summary(summary, details):
                 + (f'；纠正复核：{row["superseded_by"]}' if row['superseded_by'] else '') for row in history))
     unresolved = list(dict.fromkeys(summary.get('unresolved', [])))
     if unresolved:
-        lines.append('尚待解决：\n\n' + '\n'.join('- ' + public_excerpt(text) for text in unresolved))
+        shown_unres = unresolved if details else unresolved[-6:]
+        lines.append('尚待解决：\n\n' + '\n'.join('- ' + public_excerpt(text) for text in shown_unres))
+        if len(shown_unres) < len(unresolved):
+            lines.append(f'另有 {len(unresolved) - len(shown_unres)} 条历史静态覆盖缺口已折叠；输入 /report 查看全量清单。')
     outstanding = summary.get('outstanding', [])
-    shown = outstanding if details else outstanding[:5]
+    if details:
+        shown = outstanding
+    else:
+        _CLOSURE_EIDS = {'poc_author', 'review_attack_validator', 'report_writer', 'report_compliance'}
+        ranked_out = sorted(
+            enumerate(outstanding),
+            key=lambda pair: (
+                1 if (pair[1].get('phase') == 'replaced' or pair[1].get('superseded_by')) else 0,
+                0 if pair[1].get('phase') == 'cleanup_pending' else 1,
+                0 if pair[1].get('expert_id') in _CLOSURE_EIDS else 1,
+                pair[0],
+            ),
+        )
+        shown = [item for _idx, item in ranked_out[:5]]
     if shown:
         lines.append('未完成工单：\n\n' + '\n'.join('- ' + _outstanding_text(row) for row in shown))
     if len(shown) < len(outstanding):
@@ -481,26 +537,35 @@ def tool_failed(entry):
 
 
 def public_fragments(text, *, streaming=False):
-    original = text
-    text, start = object_start(text)
-    if start is None:
-        return [(('prefix',), text)]
-    prefix = without_fence(text[:start])
-    parts = [(('prefix',), prefix)] if prefix else []
+    original = text or ''
     if streaming:
-        return parts + list(fragments(text[start:]))
+        trimmed, start = object_start(original)
+        if start is None:
+            return [(('prefix',), trimmed)]
+        prefix = without_fence(trimmed[:start])
+        parts = [(('prefix',), prefix)] if prefix else []
+        return parts + list(fragments(trimmed[start:]))
     try:
-        body = parse_object(text)
+        body, start, end = parse_object_with_span(original)
+    except ValueError:
+        trimmed, start = object_start(original)
+        if start is None:
+            return [(('prefix',), trimmed)]
+        prefix = without_fence(trimmed[:start])
+        parts = [(('prefix',), prefix)] if prefix else []
+        return parts + [(('format',), '已收到专家回复，交付格式仍待检查。原文保留在证据记录。')]
+    prefix = without_fence(original[:start])
+    parts = [(('prefix',), prefix)] if prefix else []
+    try:
         _check_public_fields(body)
     except ValueError:
         return parts + [(('format',), '已收到专家回复，交付格式仍待检查。原文保留在证据记录。')]
     if not any(key in body for key in ('progress_narrative', 'next_work_orders', 'work_order_id')):
         return [(('prefix',), original)]
-    parts.extend(fragments(text[start:]))
+    parts.extend(body_fragments(body))
     if 'work_order_id' in body:
         parts.append((('submission',), '专家已提交研究结果，是否接纳由交付门禁判定。'))
-    _, end = json.JSONDecoder().raw_decode(text, start)
-    suffix = without_fence(text[end:])
+    suffix = without_fence(original[end:])
     if suffix:
         parts.append((('suffix',), suffix))
     return parts
@@ -545,11 +610,13 @@ class ChatEntry:
     session_id: str | None = None
     turn_id: str | None = None
     stream_outcome: str | None = None
+    stream_channel: str | None = None
     version: int = field(default=0, compare=False)
 
 
 class Transcript:
     MAX_ENTRIES = 4000
+    MAX_SEEN_STREAM_SEQS = 32768
 
     def __init__(self):
         self.entries = {}
@@ -562,6 +629,28 @@ class Transcript:
         self._by_agent = {}
         self._evict_limit = self.MAX_ENTRIES
         self._last_cap = self.MAX_ENTRIES
+        self._seen_stream_seqs: dict[tuple[str, int], None] = {}
+        self._keys_by_session: dict[str, set[str]] = {}
+
+    def _put_entry(self, key: str, entry: ChatEntry) -> None:
+        old = self.entries.get(key)
+        if old is not None and old.session_id and old.session_id != entry.session_id:
+            bucket = self._keys_by_session.get(old.session_id)
+            if bucket is not None:
+                bucket.discard(key)
+        self.entries[key] = entry
+        if entry.session_id:
+            self._keys_by_session.setdefault(entry.session_id, set()).add(key)
+
+    def _pop_entry(self, key: str):
+        removed = self.entries.pop(key, None)
+        if removed is not None and removed.session_id:
+            bucket = self._keys_by_session.get(removed.session_id)
+            if bucket is not None:
+                bucket.discard(key)
+                if not bucket:
+                    self._keys_by_session.pop(removed.session_id, None)
+        return removed
 
     def get_entry(self, key):
         with self._lock:
@@ -586,118 +675,172 @@ class Transcript:
             previous = self.entries.get(entry.key)
             if previous != entry:
                 version = (previous.version + 1) if previous is not None else 1
-                self.entries[entry.key] = replace(entry, version=version)
+                self._put_entry(entry.key, replace(entry, version=version))
                 self.revision += 1
                 self._evict_if_needed()
 
     def _merge_final_reply(self, entry):
-        if entry.response_format != 'native_text_v2' or entry.kind not in ('dialogue_reply', 'dialogue_error'):
+        if entry.response_format not in NATIVE_TEXT_FORMATS or entry.kind not in ('dialogue_reply', 'dialogue_error'):
             return
         for key, streamed in list(self.entries.items()):
             if streamed.reply_id != entry.key or not _absorbed_reply(entry.kind, streamed.message_phase):
                 continue
             if not streamed.text or streamed.text in entry.text:
-                del self.entries[key]
+                self._pop_entry(key)
                 self.revision += 1
             elif streamed.streaming or streamed.stream_outcome != 'not_in_final':
-                self.entries[key] = replace(
+                self._put_entry(key, replace(
                     streamed,
                     streaming=False,
                     stream_outcome='not_in_final',
                     version=streamed.version + 1,
-                )
+                ))
                 self.revision += 1
 
     def notice(self, text, now):
         with self._lock:
             self._notices += 1
             key = f'ui-{self._notices}'
-            self.entries[key] = ChatEntry(key, 'system', text, now, version=1)
+            self._put_entry(key, ChatEntry(key, 'system', text, now, version=1))
             self.revision += 1
             self._evict_if_needed()
 
     def frame(self, frame):
-        payload = frame.get('item')
-        if payload and payload.get('type') in ('reasoning', 'userMessage'):
-            # Older archives contain internal input echoes and reasoning lifecycle items.
+        self.ingest_frames((frame,))
+
+    def ingest_frames(self, frames):
+        if not frames:
             return
-        item = (payload or {}).get('callId') or frame.get('item_id') or str(frame['seq'])
-        key = frame.get('message_id') or f'{frame["session_id"]}:{item}'
-        with self._lock:
-            if self._absorbed_frame(frame, key):
+        delta_chunks: dict[str, list[str]] = {}
+
+        def _flush_key(target_key: str) -> None:
+            chunks = delta_chunks.pop(target_key, None)
+            if chunks is not None:
+                cur = self.entries.get(target_key)
+                if cur is not None:
+                    cur.text = ''.join(chunks)
+
+        def _flush_all() -> None:
+            if not delta_chunks:
                 return
-            kind = frame['kind']
-            tool_item = payload and payload.get('type') not in ('contextCompaction', 'plan')
-            tool = kind in ('command', 'output') or tool_item
-            existing = self.entries.get(key)
-            if existing is None:
-                entry = ChatEntry(key, 'assistant', '', frame.get('wall') or 0,
-                                  frame.get('agent_id'), frame.get('expert_id') or 'Plumb',
-                                  kind='tool' if tool else kind)
-            else:
-                entry = replace(existing)
-            if tool and frame.get('command'):
-                entry.command = tool_name(entry.item) if entry.item else frame['command']
-            if tool_item:
-                entry.kind, entry.item = 'tool', _merge_tool_item(entry.item, payload)
-                entry.command = tool_name(entry.item)
-            entry.message_phase = frame.get('message_phase') or entry.message_phase
-            entry.content_format = frame.get('content_format') or entry.content_format
-            entry.response_format = frame.get('response_format') or entry.response_format
-            entry.reply_id = frame.get('reply_id') or entry.reply_id
-            entry.session_id = frame['session_id']
-            entry.turn_id = frame.get('turn_id') or entry.turn_id
-            entry.actor_role = frame.get('role') or entry.actor_role
-            if kind == 'plan' and 'plan' in frame:
-                entry.item = {'type': 'plan', 'plan': frame['plan']}
-            event = frame.get('event', 'completed')
-            entry.streaming = event in ('started', 'delta', 'updated')
-            if kind == 'command':
-                entry.command = tool_name(payload) if tool_item else frame.get('command') or frame.get('text', '')
-            elif tool_item:
-                pass  # Lifecycle payload replaces the prior snapshot; output deltas remain separate.
-            elif event == 'delta':
-                entry.text += frame.get('text', '')
-            else:
-                entry.text = runtime_text(frame)
-            entry.status = frame.get('status') or event
-            entry.exit_code = frame.get('exit_code', entry.exit_code)
-            _host_result_state(entry)
-            self._unmerged_native(entry)
-            entry.version += 1
-            self.entries[key] = entry
-            self._finish_streams(frame)
-            self.revision += 1
-            self._evict_if_needed()
+            for target_key in list(delta_chunks):
+                _flush_key(target_key)
+
+        with self._lock:
+            dirty = False
+            for frame in frames:
+                payload = frame.get('item')
+                if payload and payload.get('type') in ('reasoning', 'userMessage'):
+                    # Older archives contain internal input echoes and reasoning lifecycle items.
+                    continue
+                item = (payload or {}).get('callId') or frame.get('item_id') or str(frame['seq'])
+                key = frame.get('message_id') or f'{frame["session_id"]}:{item}'
+                seq = frame.get('seq')
+                stream_sig = (frame.get('session_id'), seq) if frame.get('session_id') and isinstance(seq, int) else None
+                if stream_sig is not None and frame.get('event') == 'delta':
+                    if stream_sig in self._seen_stream_seqs:
+                        continue
+                    self._seen_stream_seqs[stream_sig] = None
+                    if len(self._seen_stream_seqs) > self.MAX_SEEN_STREAM_SEQS:
+                        drop = max(1, self.MAX_SEEN_STREAM_SEQS // 4)
+                        for old_sig in list(self._seen_stream_seqs.keys())[:drop]:
+                            self._seen_stream_seqs.pop(old_sig, None)
+                if key in delta_chunks and frame.get('reply_id'):
+                    _flush_key(key)
+                if self._absorbed_frame(frame, key):
+                    delta_chunks.pop(key, None)
+                    continue
+                kind = frame['kind']
+                tool_item = payload and payload.get('type') not in ('contextCompaction', 'plan')
+                tool = kind in ('command', 'output') or tool_item
+                event = frame.get('event', 'completed')
+                existing = self.entries.get(key)
+                if existing is None:
+                    entry = ChatEntry(key, 'assistant', '', frame.get('wall') or 0,
+                                      frame.get('agent_id'), frame.get('expert_id') or 'Plumb',
+                                      kind='tool' if tool else kind)
+                else:
+                    # Drop previous dict reference before copying/mutating so text buffers never O(L^2)-copy.
+                    if event != 'delta' or tool_item or kind == 'command':
+                        _flush_key(key)
+                    entry = replace(existing)
+                if tool and frame.get('command'):
+                    entry.command = tool_name(entry.item) if entry.item else frame['command']
+                if tool_item:
+                    entry.kind, entry.item = 'tool', _merge_tool_item(entry.item, payload)
+                    entry.command = tool_name(entry.item)
+                entry.message_phase = frame.get('message_phase') or entry.message_phase
+                entry.stream_channel = frame.get('stream_channel') or entry.stream_channel
+                entry.content_format = frame.get('content_format') or entry.content_format
+                entry.response_format = frame.get('response_format') or entry.response_format
+                entry.reply_id = frame.get('reply_id') or entry.reply_id
+                entry.session_id = frame['session_id']
+                entry.turn_id = frame.get('turn_id') or entry.turn_id
+                entry.actor_role = frame.get('role') or entry.actor_role
+                if kind == 'plan' and 'plan' in frame:
+                    entry.item = {'type': 'plan', 'plan': frame['plan']}
+                entry.streaming = event in ('started', 'delta', 'updated')
+                if kind == 'command':
+                    entry.command = tool_name(payload) if tool_item else frame.get('command') or frame.get('text', '')
+                elif tool_item:
+                    pass  # Lifecycle payload replaces the prior snapshot; output deltas remain separate.
+                elif event == 'delta':
+                    piece = frame.get('text', '')
+                    buf = delta_chunks.get(key)
+                    if buf is None:
+                        buf = [entry.text] if entry.text else []
+                        delta_chunks[key] = buf
+                        entry.text = ''
+                    if piece:
+                        buf.append(piece)
+                else:
+                    delta_chunks.pop(key, None)
+                    entry.text = runtime_text(frame)
+                entry.status = frame.get('status') or event
+                entry.exit_code = frame.get('exit_code', entry.exit_code)
+                _host_result_state(entry)
+                self._unmerged_native(entry)
+                entry.version += 1
+                self._put_entry(key, entry)
+                if kind == 'status' and not frame.get('item_id') and not frame.get('item'):
+                    _flush_all()
+                self._finish_streams(frame)
+                self.revision += 1
+                dirty = True
+            _flush_all()
+            if dirty:
+                self._evict_if_needed()
 
     def _finish_streams(self, frame):
         outcome = frame.get('text')
         if (frame['kind'] != 'status' or frame.get('item_id') or frame.get('item')
                 or outcome not in ('completed', 'failed', 'interrupted')):
             return
-        for key, entry in list(self.entries.items()):
-            if entry.stream_outcome == 'not_in_final':
+        session_keys = tuple(self._keys_by_session.get(frame.get('session_id')) or ())
+        for key in session_keys:
+            entry = self.entries.get(key)
+            if entry is None or entry.stream_outcome == 'not_in_final':
                 continue
-            native_answer = (entry.response_format == 'native_text_v2' and entry.reply_id
+            native_answer = (entry.response_format in NATIVE_TEXT_FORMATS and entry.reply_id
                              and entry.message_phase not in ('commentary', 'partial_answer'))
             if (entry.session_id == frame['session_id'] and entry.turn_id == frame.get('turn_id')
                     and (entry.streaming or native_answer) and entry.kind != 'tool'):
-                self.entries[key] = replace(
+                self._put_entry(key, replace(
                     entry,
                     streaming=False,
                     stream_outcome='turn_completed' if outcome == 'completed' else outcome,
                     version=entry.version + 1,
-                )
+                ))
 
     def _unmerged_native(self, entry):
         reply = self.entries.get(entry.reply_id)
-        if (reply and reply.response_format == 'native_text_v2'
+        if (reply and reply.response_format in NATIVE_TEXT_FORMATS
                 and _absorbed_reply(reply.kind, entry.message_phase)):
             entry.streaming, entry.stream_outcome = False, 'not_in_final'
 
     def _absorbed_frame(self, frame, key):
         reply = self.entries.get(frame.get('reply_id'))
-        if reply is None or reply.response_format != 'native_text_v2':
+        if reply is None or reply.response_format not in NATIVE_TEXT_FORMATS:
             return False
         previous = self.entries.get(key)
         phase = frame.get('message_phase') or (previous.message_phase if previous else None)
@@ -709,7 +852,7 @@ class Transcript:
         if text and text not in reply.text:
             return False
         if key in self.entries:
-            del self.entries[key]
+            self._pop_entry(key)
             self.revision += 1
         return True
 
@@ -746,7 +889,7 @@ class Transcript:
                 continue
             bucket.sort(key=lambda item: item[0])
             for _created, key in bucket[:need - evicted]:
-                self.entries.pop(key, None)
+                self._pop_entry(key)
                 evicted += 1
         if len(self.entries) > cap:
             self._evict_limit = len(self.entries) + max(1, cap // 10)

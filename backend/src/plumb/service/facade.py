@@ -50,6 +50,7 @@ from plumb.kernel.ledger import BudgetLedger
 from plumb.metering import MeteringStore
 from plumb.adapters.knowledge_supply import KnowledgeSupply
 from plumb.persistence.evidence_store import EvidenceStore
+from plumb.persistence.provider_cooldown import clear_quota_circuit, has_quota_circuit
 from plumb.persistence.repository import Repository
 from plumb.persistence.leader_inputs import leader_input_recording_reason, list_leader_inputs
 from plumb.workflow.conductor import ConductorLoop
@@ -67,6 +68,7 @@ from plumb.service.dialogue_service import DialogueOperations
 from plumb.service.dialogue_actions import DialogueActions
 from plumb.service.task_controls import TaskControls
 from plumb.service.agent_operations import AgentOperations
+from plumb.service.ui_stream import UiStreamOperations
 from plumb.service.concurrency_status import concurrency_status
 from plumb.service.work_execution import work_execution_context
 from plumb.service.usage_diagnostics import diagnostic_summary
@@ -102,7 +104,7 @@ class TaskNotFound(LookupError):
 
 
 class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, DialogueActions,
-                   TaskControls, ProductOperations, WorkspaceOperations):
+                   TaskControls, ProductOperations, WorkspaceOperations, UiStreamOperations):
     """Operator-facing orchestration over the kernel store, conductor loop, and metering."""
 
     def __init__(self, *, store: KernelStore, conductor: ConductorLoop, kernel: KernelLoop,
@@ -254,6 +256,14 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
                                       reason='Operator explicitly resumed this Goal material responsibility.')
         return self.status(task_id)
 
+    def reset_provider_quota_circuit(self, provider_id: str | None = None) -> bool:
+        """Clear a persisted provider quota circuit so an explicit operator run probes live quota."""
+        target = provider_id or (getattr(getattr(self._kernel, 'scheduling', None), 'provider_id', None) or 'default')
+        if not has_quota_circuit(self._store, target):
+            return False
+        with self._store.transaction() as store:
+            return clear_quota_circuit(store, target)
+
     def run(self, task_id: str) -> dict:
         """Drive the adaptive loop to convergence (the operator's autonomous path, docs/02 §4, §7).
 
@@ -268,6 +278,8 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         if registration(self._store, task_id):
             return self.run_research(task_id)
         with task_dispatch_lock(self._store, task_id):
+            if self._store.load_task(task_id).record.status == statuses.RUNNING:
+                self.reset_provider_quota_circuit()
             return self._run_adaptive(task_id)
 
     def _run_adaptive(self, task_id):
@@ -298,7 +310,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         env_summary = public_environment(self._store, task_id, [], [])
         blocking = blocking_state(self._store, task_id, publication=pub_status)
         conv_audit = None
-        if task.status in ('blocked', 'paused', 'cancelled'):
+        if task.status in ('blocked', 'paused', 'pausing', 'cancelled', 'cancelling'):
             for dec in reversed(self._store.list_decisions(task_id)):
                 if isinstance(dec.get('convergence_audit'), dict):
                     conv_audit = dict(dec['convergence_audit'])
@@ -366,7 +378,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             **({'debug_expert': debug_event['expert_id']} if debug_event else {}),
         }
 
-    def stream(self, task_id: str, cursors=None) -> dict:
+    def stream(self, task_id: str, cursors=None, *, only_session_ids=None) -> dict:
         """A cheap live-digest poll: model-behaviour frames new since the caller's cursors.
 
         Frames are executor receipts (executor/codex.py ``_StreamPublisher``) written while
@@ -376,7 +388,9 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         self._require_task(task_id)
         from plumb.persistence.session_runtime import stream_frames
 
-        frames, new_cursors = stream_frames(self._evidence, task_id, cursors)
+        frames, new_cursors = stream_frames(
+            self._evidence, task_id, cursors, only_session_ids=only_session_ids,
+        )
         sessions = {}
         for frame in frames:
             session_id = frame['session_id']
@@ -392,7 +406,15 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             frame.update(sessions[session_id])
         return {'events': frames, 'cursors': new_cursors}
 
-    def report(self, task_id: str) -> dict:
+    def fast_forward_stream_cursors(self, task_id: str, *, exclude_session_ids=()) -> dict[str, int]:
+        self._require_task(task_id)
+        from plumb.persistence.session_runtime import fast_forward_stream_cursors
+
+        return fast_forward_stream_cursors(
+            self._evidence, task_id, exclude_session_ids=exclude_session_ids,
+        )
+
+    def report(self, task_id: str, *, materialize_packages: bool = True) -> dict:
         """The full convergence report: coverage matrix, open criteria, work orders, honest usage."""
         task = self._require_task(task_id).record
         usage = self._metering.by_session(task_id) if self._metering is not None else None
@@ -417,7 +439,9 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         from plumb.service.stage_deliveries import stage_report
         from plumb.kernel.publication_status import publication_status
 
-        report['stage_deliveries'] = stage_report(self._store, self._evidence, task_id)
+        report['stage_deliveries'] = stage_report(
+            self._store, self._evidence, task_id, materialize=materialize_packages,
+        )
         report['publication'] = publication_status(self._store, task_id)
         report['converged'] = self._task_converged(task_id)
         summary = report['research_summary']
@@ -487,10 +511,12 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
     def _plan_owned(self, task_id):
         from plumb.kernel.research_contract import enabled
 
-        self._require_task(task_id)
+        task = self._require_task(task_id).record
         self._require_execution_target(task_id)
         if self._conductor.converged(task_id):
             return {'planned': False, 'converged': True, 'reason': 'Task already converged.'}
+        if task.status == statuses.RUNNING:
+            self.reset_provider_quota_circuit()
 
         result = self._conductor.plan_round(task_id)
         dispatched: tuple[str, ...] = ()
@@ -514,6 +540,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         self._require_task(task_id)
         if not self._record_control(task_id, APPROVED):
             return {'approval': self._approval_state(task_id), 'dispatched': [], 'converged': True}
+        self.reset_provider_quota_circuit()
         if registration(self._store, task_id):
             return {'approval': APPROVED, 'invocation': self.enqueue(task_id),
                     'dispatched': [], 'converged': False}

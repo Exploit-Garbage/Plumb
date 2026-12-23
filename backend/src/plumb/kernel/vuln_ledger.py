@@ -1577,7 +1577,16 @@ def _infer_unlisted_prober_outcome(deliv_body: dict, result_doc: dict) -> tuple[
     if deliv_reason and any(tok in deliv_reason.lower() for tok in _CONDITION_BLOCKED_HINT_TOKENS):
         return ('condition_blocked', deliv_reason[:180], deliv_reason[:180])
 
-    if deliv_disp in ('partial', 'blocked') or out_status in ('partial', 'blocked'):
+    has_unresolved_coverage = any(
+        isinstance(row, dict)
+        and str(row.get('verdict') or '').strip().lower() not in ('met', 'not_applicable')
+        for row in (output.get('goal_coverage') or ())
+    )
+    if (deliv_disp in ('partial', 'blocked')
+            or out_status in ('partial', 'blocked')
+            or deliv_body.get('accepted_with_gaps') is True
+            or deliv_reason.startswith('accepted_with_gaps:')
+            or has_unresolved_coverage):
         return ('untested', '; '.join(open_items[:2])[:180] or 'partial dynamic verification delivery', '')
 
     return ('not_reproduced', '', '')

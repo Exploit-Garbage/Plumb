@@ -1385,6 +1385,22 @@ def build_planner_view(
             has_active_runtime_gaps = bool(pending_gap_requests(store, task_id))
         except Exception:
             has_active_runtime_gaps = False
+    env_needs_reverify = False
+    if hasattr(store, '_repo'):
+        from plumb.contracts.deployment_policy import lead_managed
+        from plumb.contracts.environment import RUNTIME_SENSITIVE_EXPERTS, environment_for
+
+        try:
+            _env_state = environment_for(store, task_id)
+            env_needs_reverify = bool(
+                isinstance(_env_state, dict)
+                and not lead_managed(_env_state)
+                and _env_state.get('needs_reverify')
+            )
+        except Exception:
+            env_needs_reverify = False
+    else:
+        from plumb.contracts.environment import RUNTIME_SENSITIVE_EXPERTS
     exclude_fleet_ops = PLANE_RESEARCH_DAG in plane_set
 
     for eid in sorted(EXPERT_IO_REGISTRY):
@@ -1396,9 +1412,9 @@ def build_planner_view(
         if mounted_ids is not None and eid not in mounted_ids:
             continue
         retired = _is_retired_singleton_producer(contract, completed_singletons)
-        if retired and eid == 'deployment_engineer' and has_active_runtime_gaps:
-            # Align with conductor gate: active runtime prerequisite gaps reopen
-            # deployment_engineer so Lead can route target runtime repairs properly.
+        if retired and eid == 'deployment_engineer' and (has_active_runtime_gaps or env_needs_reverify):
+            # Align with conductor gate: active runtime prerequisite gaps or invalidated
+            # runtime environment reopen deployment_engineer for readiness recovery.
             retired = False
         if retired and eid == 'report_writer' and has_report_publication_defect:
             # A report-layer 0day packaging block (e.g. non-canonical report_path or missing
@@ -1422,7 +1438,9 @@ def build_planner_view(
         _bound, missing = resolve_inputs_for_expert(store, task_id, eid)
         compact_missing = [_short_missing(contract, idx, reason)
                            for idx, reason in enumerate(missing)]
-        is_ok = (not missing) and (not retired) and (not degraded_restorer) and (not waiting_blocked)
+        if env_needs_reverify and eid in RUNTIME_SENSITIVE_EXPERTS and eid != 'deployment_engineer':
+            compact_missing = [*compact_missing, 'runtime_env_reverify']
+        is_ok = (not compact_missing) and (not retired) and (not degraded_restorer) and (not waiting_blocked)
         outs = [o.port_type.value for o in contract.outputs]
         row_brief: dict = {
             'id': eid,

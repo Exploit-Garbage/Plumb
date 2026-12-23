@@ -154,6 +154,74 @@ def seal_unsubmitted(envelope, reason):
     receipt(envelope, body)
 
 
+def _op_tmp_marker(operation_id):
+    op_id = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(operation_id or 'op'))[:48]
+    return f'plumb-{op_id}-'
+
+
+def _find_escaped_op_pids(operation_id):
+    if not os.path.isdir('/proc'):
+        return []
+    marker = ('/' + _op_tmp_marker(operation_id)).encode('utf-8', errors='surrogateescape')
+    self_pid = os.getpid()
+    self_uid = os.getuid() if hasattr(os, 'getuid') else None
+    found = []
+    try:
+        entries = os.listdir('/proc')
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid <= 1 or pid == self_pid:
+            continue
+        proc_dir = f'/proc/{pid}'
+        if self_uid is not None:
+            try:
+                if os.stat(proc_dir).st_uid != self_uid:
+                    continue
+            except OSError:
+                continue
+        try:
+            with open(f'{proc_dir}/environ', 'rb') as handle:
+                raw = handle.read(262144)
+        except OSError:
+            continue
+        for item in raw.split(b'\x00'):
+            if item.startswith(b'PLUMB_OP_TMP=') and marker in item:
+                found.append(pid)
+                break
+    return found
+
+
+def _cleanup_escaped_op_processes(operation_id):
+    pids = _find_escaped_op_pids(operation_id)
+    if not pids:
+        return True, None
+    denied = None
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in list(pids):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+            except PermissionError as error:
+                denied = error
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            pids = _find_escaped_op_pids(operation_id)
+            if not pids:
+                return True, None
+            time.sleep(0.05)
+    pids = _find_escaped_op_pids(operation_id)
+    if not pids:
+        return True, None
+    if denied is not None:
+        return False, {'errno': denied.errno, 'error': str(denied), 'escaped_pids': pids}
+    return False, {'error': f'Escaped operation processes still alive: {pids}', 'escaped_pids': pids}
+
+
 def reconcile_locked(envelope, prior):
     # Holding the operation lock proves no old runner can cross its launch boundary.
     # The terminal seal also prevents a delayed SSH exec from launching afterwards.
@@ -161,7 +229,11 @@ def reconcile_locked(envelope, prior):
         seal_unsubmitted(envelope, 'Explicit recovery sealed an operation without a submitted target.')
         return
     pid = prior.get('pid')
-    if (prior.get('event') in ('starting', 'started')
+    prior_event = prior.get('event')
+    reconcilable_unconfirmed_finish = (
+        prior_event == 'finished' and prior.get('cleanup_confirmed') is not True
+    )
+    if ((prior_event in ('starting', 'started') or reconcilable_unconfirmed_finish)
             and isinstance(pid, int) and not isinstance(pid, bool) and pid > 0):
         if pid in (os.getpid(), os.getpgrp()):
             emit({**prior, 'event': 'failed', 'cleanup_confirmed': False,
@@ -173,7 +245,43 @@ def reconcile_locked(envelope, prior):
         except OSError as error:
             cleaned = False
             cleanup_error = {'errno': error.errno, 'error': str(error)}
-        if cleaned and not group_exists(pid):
+        escaped_clean, escaped_error = _cleanup_escaped_op_processes(envelope.get('operation_id'))
+        if not escaped_clean and cleanup_error is None:
+            cleanup_error = escaped_error
+        remaining_path_errors = []
+        prior_path_errors = prior.get('cleanup_paths_errors')
+        if isinstance(prior_path_errors, list) and prior_path_errors:
+            malformed_errors = [
+                row for row in prior_path_errors
+                if not (isinstance(row, dict) and isinstance(row.get('path'), str) and row.get('path'))
+            ]
+            retry_paths = [
+                row['path'] for row in prior_path_errors
+                if isinstance(row, dict) and isinstance(row.get('path'), str) and row.get('path')
+            ]
+            if retry_paths:
+                _removed, retry_errors = _cleanup_declared_paths(retry_paths)
+                remaining_path_errors = [*malformed_errors, *retry_errors]
+            else:
+                remaining_path_errors = malformed_errors
+        if cleaned and not group_exists(pid) and escaped_clean and not remaining_path_errors:
+            if reconcilable_unconfirmed_finish:
+                reason = (
+                    prior.get('error')
+                    or 'Remote output stream remained open past process exit; '
+                       'explicit recovery confirmed cleanup.'
+                )
+                receipt(envelope, {
+                    'event': 'finished',
+                    'pid': pid,
+                    'exit_code': prior.get('exit_code'),
+                    'error': reason,
+                    'cleanup_confirmed': True,
+                    'reconciled_after_unconfirmed_finish': True,
+                    'cancelled': bool(prior.get('cancelled', False)),
+                    'timed_out': bool(prior.get('timed_out', False)),
+                })
+                return
             receipt(envelope, {
                 'event': 'finished',
                 'pid': pid,
@@ -184,10 +292,18 @@ def reconcile_locked(envelope, prior):
                 'cancelled': False,
             })
             return
+        err_msg = (
+            cleanup_error['error'] if cleanup_error
+            else (
+                'Declared cleanup paths could not be removed during reconciliation.'
+                if remaining_path_errors
+                else 'Original process group could not be cleaned during reconciliation.'
+            )
+        )
         emit({**prior, 'event': 'failed', 'cleanup_confirmed': False,
               'cleanup_error': cleanup_error,
-              'error': (cleanup_error['error'] if cleanup_error
-                        else 'Original process group could not be cleaned during reconciliation.')})
+              **({'cleanup_paths_errors': remaining_path_errors} if remaining_path_errors else {}),
+              'error': err_msg})
         return
     emit({**prior, 'event': 'failed', 'cleanup_confirmed': False,
           'error': 'Target launch may have started; the original final cleanup receipt is required.'})
@@ -220,7 +336,9 @@ def protocol_main(envelope):
                   'cleanup_confirmed': False, 'error': 'The original operation runner still owns its lock.'})
             return
         prior = stored_receipt(envelope)
-        if prior is not None and prior.get('event') == 'finished':
+        if (prior is not None
+                and prior.get('event') == 'finished'
+                and (prior.get('cleanup_confirmed') is True or not envelope.get('reconcile'))):
             emit(prior)
         elif envelope.get('reconcile'):
             reconcile_locked(envelope, prior)
@@ -758,9 +876,16 @@ def execute(process, request, execution_timeout_s=None):
         cleanup_elapsed_s = max(0.0, time.monotonic() - cleanup_started)
     timeout_error = (f'Command execution exceeded its {timeout_s:g} second execution deadline.'
                      if timed_out.is_set() else None)
+    pipe_drain_error = (
+        'Output stream remained open after command process-group exit; '
+        'cleanup unconfirmed until runner lock releases.'
+        if clean and any(t.is_alive() for t in threads) else None
+    )
     # This confirms the launched process group only, not services intentionally created by it.
     return {'event': 'finished', 'pid': process.pid, 'exit_code': process.poll(),
-            'error': timeout_error or error or (cleanup_error['error'] if cleanup_error else None) or '; '.join(log_errors) or None,
+            'error': (timeout_error or error
+                      or (cleanup_error['error'] if cleanup_error else None)
+                      or '; '.join(log_errors) or pipe_drain_error or None),
             'cleanup_error': cleanup_error,
             'cancelled': cancellation.is_set() or _DISCONNECTED.is_set(),
             'timed_out': timed_out.is_set(),

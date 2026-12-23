@@ -4,6 +4,7 @@ import json
 
 from plumb.contracts.dialogue import validate_dialogue_assessment
 from plumb.contracts.tool_errors import ToolArgumentError
+from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
 
 ASSESSMENTS = 'dialogue_assessments'
 
@@ -48,7 +49,7 @@ def _require_owner(store, turn, runtime):
     claimed = store._repo.load('conversation_turns', turn['turn_id'])[0]
     if (current['status'] != 'running' or claimed['status'] not in ('claimed', 'running')
             or claimed.get('cancel_requested') or claimed.get('owner_id') != turn.get('owner_id')
-            or current.get('response_format') != 'native_text_v2'):
+            or current.get('response_format') not in NATIVE_TEXT_FORMATS):
         raise ValueError('Conversation assessment is outside its active native reply.')
     for key in ('conversation_id', 'task_id', 'message_ids'):
         if current[key] != turn[key] or claimed[key] != turn[key]:

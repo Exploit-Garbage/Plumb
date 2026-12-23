@@ -3,11 +3,25 @@
 from plumb.contracts.deployment_compatibility import (
     compatibility_status, environment_phase, has_compatibility_plan, plan_review_reason,
 )
-from plumb.contracts.deployment_policy import isolated_planning, lead_managed
+from plumb.contracts.deployment_policy import (
+    is_deployment_execution_work, isolated_planning, lead_managed,
+)
 
 COLLECTION = 'lab_environments'
 ENVIRONMENT_EXPERTS = frozenset({'predeploy_planner', 'deployment_engineer', 'env_doctor'})
 DYNAMIC_EXPERTS = frozenset({'dynamic_prober'})
+RUNTIME_SENSITIVE_EXPERTS = frozenset({
+    'surface_mapper',
+    'dynamic_prober',
+    'bypass_tester',
+    'chain_analyst',
+    'unauth_identity_harvester',
+    'auth_rce_expert',
+    'poc_author',
+    'env_restorer',
+    'review_attack_validator',
+    'deployment_engineer',
+})
 
 
 def new_work_purpose(profile_id, purpose=''):
@@ -65,9 +79,42 @@ def research_order_reason(state, purpose, *, work=None):
             and stage.startswith('dag:')
         ):
             gated_purpose = True
-    if gated_purpose:
-        return '本任务先完成隔离部署与宿主就绪验证；普通研究等待部署主线，环境前置和独立审核继续。'
-    return ''
+    if not gated_purpose:
+        return ''
+    # Once materials have been extracted (second stage), a runtime invalidation
+    # (e.g., needs_reverify after unconfirmed lab cleanup) must still gate live
+    # runtime-sensitive work (dynamic_prober, poc_author, etc.) until plumb_lab_verify
+    # passes again, while allowing pure static source/review work to continue.
+    if state.get('material_ready') is True:
+        expert_id = str(getattr(work, 'expert_id', '') or '') if work is not None else ''
+        tags = set(getattr(work, 'effective_tags', ()) or ()) if work is not None else set()
+        stage = str(getattr(work, 'research_stage', '') or '') if work is not None else ''
+        is_runtime_work = (
+            purpose == 'dynamic'
+            or expert_id in RUNTIME_SENSITIVE_EXPERTS
+            or bool({'runtime_dependent', 'environment_changing'} & tags)
+            or stage.startswith('lab:dynamic')
+            or stage.endswith(('dynamic_analysis', ':auto_verify'))
+        )
+        is_explicit_static = (
+            work is not None
+            and not is_runtime_work
+            and (
+                purpose == 'static'
+                or bool({'static_material_dependent', 'public_intelligence_only'} & tags)
+                or (bool(expert_id) and expert_id not in RUNTIME_SENSITIVE_EXPERTS)
+            )
+        )
+        if is_explicit_static:
+            return ''
+        if state.get('needs_reverify'):
+            reason = str(state.get('invalidated_reason') or '').strip()
+            detail = f'（{reason}）' if reason else ''
+            return (
+                f'运行环境需重新核验{detail}；'
+                '动态探测与 PoC 验证等待清理确认及宿主就绪复验（plumb_lab_verify）。'
+            )
+    return '本任务先完成隔离部署与宿主就绪验证；普通研究等待部署主线，环境前置和独立审核继续。'
 
 
 def preparation_pending(store, task_id):
@@ -86,17 +133,47 @@ def has_unplanned_environment(store, task_id):
     state = environment_for(store, task_id)
     if state is None or lead_managed(state):
         return False
+    plans = [
+        row for row in store.list_events(task_id, kinds=('plan',))
+        if row.get('kind') == 'plan' and not row.get('review_only')
+    ]
     if isolated_planning(state):
         if state['status'] not in ('ready', 'blocked', 'static_only'):
             return False
         if any(
             not row.record.exit_review_for
-            and work_purpose(row.record) == 'environment'
+            and (work_purpose(row.record) == 'environment' or is_deployment_execution_work(row.record))
             and row.record.status in ('pending', 'running')
             for row in store.list_work_orders(task_id)
         ):
             return False
-    plans = store.list_events(task_id, kinds=('plan',))
+    elif plans and state['status'] == 'running':
+        running_env_work_ids = {
+            row.record.work_order_id
+            for row in store.list_work_orders(task_id)
+            if not row.record.exit_review_for
+            and (work_purpose(row.record) == 'environment' or is_deployment_execution_work(row.record))
+            and row.record.status == 'running'
+        }
+        current_gen = state.get('generation')
+        prev_gen = plans[-1].get('environment_generation')
+        prev_gen = prev_gen if isinstance(prev_gen, int) and not isinstance(prev_gen, bool) else -1
+        if (running_env_work_ids and isinstance(current_gen, int)
+                and not isinstance(current_gen, bool) and current_gen > prev_gen):
+            delta_events = [
+                ev for ev in store.list_events(task_id, kinds=('environment_progress',))
+                if ev.get('kind') == 'environment_progress'
+                and isinstance(ev.get('generation'), int)
+                and not isinstance(ev.get('generation'), bool)
+                and ev['generation'] > prev_gen
+            ]
+            if (delta_events
+                    and any(ev['generation'] == current_gen for ev in delta_events)
+                    and all(
+                        ev.get('work_order_id') in running_env_work_ids and ev.get('phase') == 'running'
+                        for ev in delta_events
+                    )):
+                return False
     return not plans or plans[-1].get('environment_generation') != state['generation']
 
 

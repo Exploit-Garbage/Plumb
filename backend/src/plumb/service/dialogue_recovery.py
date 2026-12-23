@@ -4,8 +4,9 @@ import json
 
 from plumb.contracts.dialogue import validate_dialogue_output
 from plumb.contracts.executor import UsageRecord
+from plumb.persistence.conversation_messages import MESSAGES
 from plumb.persistence.dialogue_runtime import DialogueRuntime, RUNTIMES, settle_runtime
-from plumb.persistence.dialogue_state import TURNS, change_turn
+from plumb.persistence.dialogue_state import TURNS, change_turn, conversation_turns
 from plumb.persistence.session_runtime import _group_receipt
 from plumb.persistence.source_runtime import RuntimeBusy
 
@@ -17,7 +18,11 @@ _USAGE_FIELDS = frozenset({'provider', 'response_id', 'input_tokens', 'cached_in
 
 def reconcile_dialogue_runtime(service, conversation_id):
     """The caller holds the conversation coordinator lock; children retain the runtime lock."""
-    for _, runtime, _ in service._store._repo.list_collection(RUNTIMES):
+    try:
+        rows = service._store._repo.list_collection(RUNTIMES, conversation_id=conversation_id)
+    except TypeError:
+        rows = service._store._repo.list_collection(RUNTIMES)
+    for _, runtime, _ in rows:
         if runtime['conversation_id'] != conversation_id:
             continue
         turn = service._store._repo.load(TURNS, runtime['turn_id'])[0]
@@ -43,6 +48,37 @@ def reconcile_dialogue_runtime(service, conversation_id):
                     _release_failed_turn(service, turn['turn_id'])
         except RuntimeBusy:
             continue  # A receipt does not release a lock still held by the original owner or child.
+    _reconcile_unstarted_claimed_turns(service, conversation_id)
+
+
+def _reconcile_unstarted_claimed_turns(service, conversation_id):
+    """Settle turns left in 'claimed' with no runtime record after a coordinator crash."""
+    reason = '对话协调器在执行启动前中断，本轮未启动；可明确重试原消息。'
+    for turn in conversation_turns(service._store, conversation_id):
+        if turn.get('status') != 'claimed':
+            continue
+        if service._store._repo.load(RUNTIMES, turn['turn_id']) is not None:
+            continue
+        with service._store.transaction() as store:
+            fresh_turn = store._repo.load(TURNS, turn['turn_id'])
+            if fresh_turn is None or fresh_turn[0].get('status') != 'claimed':
+                continue
+            if store._repo.load(RUNTIMES, turn['turn_id']) is not None:
+                continue
+            now = service._kernel._clock.now()
+            change_turn(store, turn['turn_id'], now, status='failed', cleanup_confirmed=True,
+                        error=reason)
+            for msg_id in fresh_turn[0].get('message_ids', ()):
+                loaded_msg = store._repo.load(MESSAGES, msg_id)
+                if loaded_msg is None or loaded_msg[0].get('routing_state') == 'dismissed':
+                    continue
+                store._repo.save(MESSAGES, msg_id, {
+                    **loaded_msg[0],
+                    'routing_state': 'reply_failed',
+                    'reply_status': 'failed',
+                    'reply_error': reason,
+                    'reason': reason,
+                }, loaded_msg[1])
 
 
 def _needs_recovery(runtime, turn):

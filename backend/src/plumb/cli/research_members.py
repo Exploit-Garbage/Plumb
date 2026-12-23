@@ -119,7 +119,7 @@ def member_lines(agents, state, entries, *, width=80, limit=5):
             for agent in ordered[:max(0, limit)]]
     hidden = len(ordered) - len(rows)
     if hidden:
-        rows.append(_clip(f'+{hidden} 位成员 · /agents 查看全部', width))
+        rows.append(_clip(f'+{hidden} 位成员 · 按 Ctrl+O 查看全部', width))
     return rows
 
 

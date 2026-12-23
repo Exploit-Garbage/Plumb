@@ -80,8 +80,23 @@ def accepted_delivery(store, order) -> dict | None:
     return max(accepted, key=lambda row: row.get('attempt', 0)) if accepted else None
 
 
+def _environment_is_live_ready(store, task_id: str) -> bool:
+    """Honor host environment_state truth: never infer service_ready=True from RuntimeEnvState
+    when lab_environments marks status != 'ready' or needs_reverify=True."""
+    from plumb.contracts.deployment_policy import lead_managed
+    from plumb.contracts.environment import environment_for
+
+    env_state = environment_for(store, task_id)
+    if isinstance(env_state, dict) and not lead_managed(env_state):
+        if env_state.get('status') != 'ready' or env_state.get('needs_reverify'):
+            return False
+    return True
+
+
 def _has_ready_runtime_env(store, task_id: str) -> bool:
     """Return True when PortBus holds an accepted RuntimeEnvState packet with live readiness."""
+    if not _environment_is_live_ready(store, task_id):
+        return False
     env_pkts = list_packets(
         store, task_id, port_type=PortType.RUNTIME_ENV_STATE, allow_provisional=False,
     )
@@ -96,11 +111,102 @@ def _has_ready_runtime_env(store, task_id: str) -> bool:
 
 def _has_prober_runtime_env(store, task_id: str) -> bool:
     """Return True when RuntimeEnvState is ready or any non-stale RuntimeEnvState has http_reachable."""
+    if not _environment_is_live_ready(store, task_id):
+        return False
     if _has_ready_runtime_env(store, task_id):
         return True
     non_stale = list_packets(store, task_id, allow_provisional=True)
     has_env_pkt = any(p.port_type == PortType.RUNTIME_ENV_STATE.value for p in non_stale)
     return has_env_pkt and CAP_HTTP_REACHABLE in _effective_runtime_capabilities(non_stale)
+
+
+def _delivery_observed_in_plans(store, task_id: str, delivery_id: str) -> bool:
+    """Return True once a non-review_only, non-rejected Lead plan event has observed ``delivery_id``."""
+    if not delivery_id or not hasattr(store, 'list_events'):
+        return False
+    for ev in store.list_events(task_id, kinds=('plan',)):
+        if not isinstance(ev, dict):
+            continue
+        if ev.get('review_only') is True or ev.get('rejected') is True:
+            continue
+        work_results = ev.get('work_results')
+        if isinstance(work_results, dict):
+            for info in work_results.values():
+                if isinstance(info, dict) and info.get('delivery_id') == delivery_id:
+                    return True
+        planning_inputs = ev.get('planning_inputs')
+        if isinstance(planning_inputs, (list, tuple)):
+            for row in planning_inputs:
+                if (isinstance(row, (list, tuple)) and len(row) >= 4
+                        and row[0] == 'result' and row[3] == delivery_id):
+                    return True
+    return False
+
+
+def should_yield_auto_verify_to_0day_closure(store, task_id: str, *, now: float | None = None) -> bool:
+    """Bounded, starvation-free predicate for yielding Tier-2 ``:auto_verify`` to Tier-0 closure.
+
+    Returns True iff either:
+      P1: A Tier-0 0day-closure work order (poc_author / review_attack_validator /
+          report_writer / report_compliance) is currently ``PENDING``, ``dispatch_ready``,
+          and not in retry cooldown (even if awaiting Lead's next ``plan_round`` for
+          ``dispatch_guard`` clearance). Once that order enters ``BLOCKED`` or ``WAITING``,
+          P1 immediately becomes False so exploration is never starved.
+      P2: An active accepted positive ``AttackChainSet`` / ``AggregatedChainSet`` packet has
+          no created ``poc_author`` work order yet AND its producer delivery has not yet been
+          observed by any Lead ``plan`` event (single-shot Lead planning window).
+    """
+    from plumb.kernel.environment_dispatch import dispatch_ready
+    from plumb.kernel.runtime_failures import retry_wait_reason
+    from plumb.kernel.scheduling import TIER_0DAY_CLOSURE, dispatch_priority_tier
+
+    check_now = SystemClock().now() if now is None else float(now)
+    orders = [row.record for row in store.list_work_orders(task_id)]
+
+    # P1: Ready/PENDING Tier-0 closure work order waiting for lock or plan clearance.
+    for w in orders:
+        if w.status != statuses.PENDING:
+            continue
+        if dispatch_priority_tier(w) > TIER_0DAY_CLOSURE:
+            continue
+        if not dispatch_ready(store, w):
+            continue
+        if retry_wait_reason(store, task_id, w, check_now):
+            continue
+        return True
+
+    # P2: Fresh positive AttackChainSet not yet seen by Lead and not yet assigned a poc_author.
+    active_chain_pkts = [
+        pkt for pkt in list_packets(store, task_id, allow_provisional=False)
+        if pkt.port_type in (PortType.ATTACK_CHAIN_SET.value, PortType.AGGREGATED_CHAIN_SET.value)
+        and int((pkt.summary_meta or {}).get('chain_count', 0) or 0) > 0
+    ]
+    if not active_chain_pkts:
+        return False
+
+    poc_orders = [w for w in orders if w.expert_id == 'poc_author' and not w.exit_review_for]
+    for pkt in active_chain_pkts:
+        if _delivery_observed_in_plans(store, task_id, pkt.delivery_id):
+            continue
+        pkt_artifact_refs = {
+            str(a.get('artifact_ref') or '')
+            for a in (pkt.artifacts or ())
+            if isinstance(a, dict) and a.get('artifact_ref')
+        }
+        already_assigned = False
+        for pw in poc_orders:
+            bindings = pw.port_bindings if isinstance(pw.port_bindings, dict) else {}
+            if (pkt.packet_id in str(bindings)
+                    or (pkt.work_order_id and pkt.work_order_id in (pw.depends_on or ()))
+                    or (pkt_artifact_refs and pkt_artifact_refs.intersection(pw.inputs or ()))):
+                already_assigned = True
+                break
+        if not already_assigned and not poc_orders:
+            return True
+        if not already_assigned:
+            # If older poc_author orders exist for earlier chains, still yield once for this new packet.
+            return True
+    return False
 
 
 def register_dag_research(
@@ -468,10 +574,14 @@ def _sync_unsynced_bundle_candidates(store, task_id: str, product_id: str) -> No
             )
 
 
-def _active_quota_circuit(store, task_id: str, now: float) -> dict | None:
+def _active_quota_circuit(
+    store, task_id: str, now: float, *, provider_id: str | None = None,
+) -> dict | None:
     """Return active provider quota circuit-breaker info for ``task_id``, or ``None``."""
     if store is None or not hasattr(store, '_repo'):
         return None
+    if provider_id:
+        return quota_circuit_status(store, str(provider_id), now)
     demand = store._repo.load('scheduling_demands', task_id)
     if demand is not None and isinstance(demand[0], dict) and demand[0].get('provider_id'):
         return quota_circuit_status(store, str(demand[0]['provider_id']), now)
@@ -559,7 +669,9 @@ def _is_disruptive_candidate_entry(entry) -> bool:
     return any(tok in haystack for tok in _DISRUPTIVE_CANDIDATE_TOKENS)
 
 
-def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float | None = None) -> str | None:
+def maybe_auto_dispatch_dynamic_prober(
+    store, ids, task_id: str, *, now: float | None = None, provider_id: str | None = None,
+) -> str | None:
     """Auto-dispatch a high-priority delta ``dynamic_prober`` micro-batch with zero Lead latency."""
     if store is None or ids is None:
         return None
@@ -571,12 +683,14 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
     if not is_streaming_dynamic_verification_enabled(store, task_id):
         return None
     check_now = SystemClock().now() if now is None else float(now)
-    if _active_quota_circuit(store, task_id, check_now) is not None:
+    if _active_quota_circuit(store, task_id, check_now, provider_id=provider_id) is not None:
         return None
 
     VulnLedgerReducer.rollback_orphaned_verifying(store, task_id)
 
     if not _has_prober_runtime_env(store, task_id):
+        return None
+    if should_yield_auto_verify_to_0day_closure(store, task_id, now=check_now):
         return None
 
     _sync_unsynced_bundle_candidates(store, task_id, task_stored.record.product_id)
@@ -590,7 +704,7 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
             return None
         if execution_block_reason(tx, task_id):
             return None
-        if _active_quota_circuit(tx, task_id, check_now) is not None:
+        if _active_quota_circuit(tx, task_id, check_now, provider_id=provider_id) is not None:
             return None
         VulnLedgerReducer.rollback_orphaned_verifying(tx, task_id)
         orders = [row.record for row in tx.list_work_orders(task_id)]
@@ -600,8 +714,11 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
             and (
                 w.status == statuses.RUNNING
                 or (
-                    w.status == statuses.PENDING
-                    and str(w.research_stage or '').endswith(':auto_verify')
+                    str(w.research_stage or '').endswith(':auto_verify')
+                    and (
+                        w.status == statuses.PENDING
+                        or (w.status == statuses.WAITING and w.attempts == 0)
+                    )
                 )
             )
             for w in orders
@@ -609,6 +726,8 @@ def maybe_auto_dispatch_dynamic_prober(store, ids, task_id: str, *, now: float |
             return None
 
         if not _has_prober_runtime_env(tx, task_id):
+            return None
+        if should_yield_auto_verify_to_0day_closure(tx, task_id, now=check_now):
             return None
 
         tx_packets = list_packets(tx, task_id, allow_provisional=False)
@@ -1017,7 +1136,10 @@ def run_dag_to_convergence(*, conductor, kernel, store, evidence, ids, task_id: 
             if input_wait_reason(store, task_id):
                 break
             maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id)
-            maybe_auto_dispatch_dynamic_prober(store, ids, task_id, now=kernel._clock.now())
+            provider_id = getattr(getattr(kernel, 'scheduling', None), 'provider_id', None)
+            maybe_auto_dispatch_dynamic_prober(
+                store, ids, task_id, now=kernel._clock.now(), provider_id=provider_id,
+            )
             pending_ready = any(
                 dispatch_ready(store, row.record)
                 and not kernel.session_admission_reason(store, task_id, work=row.record)
@@ -1029,7 +1151,9 @@ def run_dag_to_convergence(*, conductor, kernel, store, evidence, ids, task_id: 
             if hasattr(conductor, '_check_and_pause_on_quota_exhaustion') and conductor._check_and_pause_on_quota_exhaustion(task_id):
                 break
             maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id)
-            maybe_auto_dispatch_dynamic_prober(store, ids, task_id, now=kernel._clock.now())
+            maybe_auto_dispatch_dynamic_prober(
+                store, ids, task_id, now=kernel._clock.now(), provider_id=provider_id,
+            )
             if not outcome.dispatched and not outcome.completed:
                 if kernel.has_active(task_id):
                     kernel.wait_for_activity(task_id)

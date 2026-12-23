@@ -1,9 +1,14 @@
 """One read-only expert overview for the full reader and the optional main sidebar."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+import threading
 
 from plumb.cli.research_members import member_category, member_name, member_phase, member_status
 from plumb.cli.terminal_render import public_message, tool_action
+
+_PROGRESS_TEXT_LOCK = threading.Lock()
+_PROGRESS_TEXT_CACHE: OrderedDict[tuple[str, int, bool, int, int], str] = OrderedDict()
+_MAX_PROGRESS_TEXT_CACHE = 1024
 
 
 def current_work(agent):
@@ -81,7 +86,26 @@ def _progress(work, entries):
                and entry.kind == 'message' and entry.text.strip()]
     if replies:
         latest = max(replies, key=lambda entry: entry.created_at)
-        text = (latest.text if latest.content_format == 'plain_text' else
-                public_message(latest.text, streaming=latest.streaming))
+        if latest.content_format == 'plain_text':
+            text = latest.text
+        else:
+            cache_key = (
+                latest.key,
+                getattr(latest, 'version', 0),
+                bool(latest.streaming),
+                len(latest.text),
+                hash(latest.text),
+            )
+            with _PROGRESS_TEXT_LOCK:
+                cached = _PROGRESS_TEXT_CACHE.get(cache_key)
+                if cached is not None:
+                    _PROGRESS_TEXT_CACHE.move_to_end(cache_key)
+                    return '公开进展：' + cached
+            text = public_message(latest.text, streaming=latest.streaming)
+            with _PROGRESS_TEXT_LOCK:
+                _PROGRESS_TEXT_CACHE[cache_key] = text
+                _PROGRESS_TEXT_CACHE.move_to_end(cache_key)
+                while len(_PROGRESS_TEXT_CACHE) > _MAX_PROGRESS_TEXT_CACHE:
+                    _PROGRESS_TEXT_CACHE.popitem(last=False)
         return '公开进展：' + text
     return '尚无公开研究进展；执行状态不代表已有研究结论'

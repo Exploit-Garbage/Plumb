@@ -6,6 +6,7 @@ import re
 from plumb.cli.terminal_render import (
     entry_title, public_excerpt, public_fragments, short_expert_title, tool_action, tool_failed, tool_name, tool_text,
 )
+from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
 
 
 def display_text(text):
@@ -55,7 +56,7 @@ class ScrollbackTranscript:
         return ''.join(blocks)
 
     def _merge_native_reply(self, entry):
-        if entry.response_format != 'native_text_v2':
+        if entry.response_format not in NATIVE_TEXT_FORMATS:
             return
         if entry.reply_id:
             self.native_items[entry.key] = (entry.reply_id, entry.message_phase)

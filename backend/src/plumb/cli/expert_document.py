@@ -1,21 +1,13 @@
 """Markdown rows and stable message anchors for an independently scrolling reader."""
 
 from bisect import bisect_right
-import io
 
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
-from prompt_toolkit.formatted_text.utils import split_lines
-from rich.console import Console
-from rich.markdown import Markdown
-
-from plumb.cli.scrollback import display_text
+from plumb.cli.markdown_ft import flatten_fragment_lines, render_markdown_lines
 
 
 def markdown_ansi(text, width):
-    output = io.StringIO()
-    console = Console(file=output, width=max(1, width), force_terminal=True, color_system='standard')
-    console.print(Markdown(display_text(text), hyperlinks=False))
-    return ANSI(output.getvalue())
+    """Direct AST-to-FormattedText entry (replaces legacy 8-color Rich->ANSI roundtrip)."""
+    return flatten_fragment_lines(render_markdown_lines(text, max(1, width)))
 
 
 class ReaderDocument:
@@ -70,7 +62,7 @@ class ReaderDocument:
             key, markdown = block['key'], block['markdown']
             stored = self.cache.get(key)
             if stored is None or stored[:2] != (markdown, width):
-                styled = list(split_lines(to_formatted_text(markdown_ansi(markdown, max(1, width - 3)))))
+                styled = render_markdown_lines(markdown, max(1, width - 3))
                 stored = markdown, width, styled
             cache[key] = stored
             start = len(lines)

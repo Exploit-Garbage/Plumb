@@ -6,9 +6,17 @@ import threading
 from pathlib import Path
 
 from plumb.contracts.json_preview import string_prefixes
+from plumb.contracts.ui_stream import (
+    NATIVE_TEXT_FORMATS,
+    RESPONSE_FORMAT_NATIVE_V3,
+    STREAM_CHANNEL_FINAL,
+    STREAM_CHANNEL_THINKING,
+    VALID_RESPONSE_FORMATS,
+)
 from plumb.persistence import provider_cooldown
 from plumb.persistence.session_runtime import (
-    _SAFE_ID, append_jsonl_frame, execution_lock, legacy_stream_blobs, read_jsonl_frames,
+    _SAFE_ID, append_jsonl_frame, execution_lock, legacy_stream_blobs,
+    peek_jsonl_eof_seq, read_jsonl_frames,
 )
 
 RUNTIMES = 'dialogue_runtimes'
@@ -64,7 +72,12 @@ def admission_reason(store, turn, policy, now):
     sessions = [row.record for row in store.list_inflight_sessions()]
     if any(row.role == 'lead' and row.task_id in linked for row in sessions):
         return 'Waiting for the conversation\'s active research Lead.'
-    agents = [body for _, body, _ in store._repo.list_collection('agents')]
+    linked_task_ids = [tid for tid in linked if tid]
+    agents = [
+        body
+        for tid in linked_task_ids
+        for _, body, _ in store._repo.list_collection('agents', task_id=tid)
+    ]
     if any(row['task_id'] in linked and row['lane'] == 'conductor'
            and (row.get('active_session_id') or row.get('active_dialogue_turn_id')) for row in agents):
         return 'Waiting for a linked task Lead and confirmed cleanup.'
@@ -84,9 +97,17 @@ def admission_reason(store, turn, policy, now):
 def _agent(service, store, turn):
     task_id = turn['task_id']
     collection = 'agents' if task_id else 'conversation_agents'
-    candidates = [(body, revision) for _, body, revision in store._repo.list_collection(collection)
-                  if (body.get('task_id') == task_id and body.get('lane') == 'conductor' if task_id
-                      else body['conversation_id'] == turn['conversation_id'])]
+    if task_id:
+        raw = store._repo.list_collection('agents', task_id=task_id)
+        candidates = [(body, revision) for _, body, revision in raw
+                      if body.get('task_id') == task_id and body.get('lane') == 'conductor']
+    else:
+        try:
+            raw = store._repo.list_collection('conversation_agents', conversation_id=turn['conversation_id'])
+        except TypeError:
+            raw = store._repo.list_collection('conversation_agents')
+        candidates = [(body, revision) for _, body, revision in raw
+                      if body['conversation_id'] == turn['conversation_id']]
     if candidates:
         return candidates[0][0], collection, candidates[0][1]
     identifier = service._ids.mint('agent')
@@ -133,6 +154,8 @@ def settle_runtime(service, runtime, result):
         store._repo.save('dialogue_accounting', runtime['turn_id'], {
             'conversation_id': runtime['conversation_id'], 'task_id': runtime['task_id'],
             'turn_id': runtime['turn_id'], 'usage': result['usage'], 'elapsed_s': result['elapsed_s']}, 0)
+        if result.get('status') == 'completed' and result.get('cleanup_confirmed') is True:
+            provider_cooldown.clear_quota_circuit(store, runtime.get('provider_id') or 'default')
         if result['cleanup_confirmed']:
             agent, agent_revision = store._repo.load(runtime['agent_collection'], runtime['agent_id'])
             if agent.get('active_dialogue_turn_id') == runtime['turn_id']:
@@ -155,12 +178,13 @@ class DialogueRuntime:
         self.sequence, self.phases = 0, {}
         self.message_text = {}
         self.message_phases = {}
+        self.message_channels = {}
         self.completed_messages = {}
         self._streams_dir_ready = False
         self._seq_lock = threading.Lock()
 
     def set_response_format(self, value):
-        if value not in ('native_text_v2', 'legacy_json_v1'):
+        if value not in VALID_RESPONSE_FORMATS:
             raise ValueError('Unknown dialogue response format.')
         with self.store.transaction() as store:
             body, revision = store._repo.load(RUNTIMES, self.runtime['turn_id'])
@@ -218,36 +242,69 @@ class DialogueRuntime:
         key = (event.get('thread_id'), event.get('turn_id'), event.get('item_id'))
         text = event.get('text', '')
         self.message_text[key] = self.message_text.get(key, '') + text if event.get('event') == 'delta' else text
-        if self.runtime.get('response_format') == 'native_text_v2':
+        fmt = self.runtime.get('response_format')
+        if fmt in NATIVE_TEXT_FORMATS:
             if event.get('message_phase') is not None:
                 self.message_phases[key] = event['message_phase']
+            phase = self.message_phases.get(key)
+            channel = (
+                STREAM_CHANNEL_THINKING
+                if phase in ('commentary', 'partial_answer')
+                else STREAM_CHANNEL_FINAL
+            )
+            self.message_channels[key] = channel
             if event.get('event') == 'completed':
-                self.completed_messages[key] = {'text': text, 'phase': self.message_phases.get(key)}
+                self.completed_messages[key] = {'text': text, 'phase': phase, 'channel': channel}
             identity = json.dumps(key, ensure_ascii=False, separators=(',', ':'))
-            return {'message_id': self.runtime['reply_id'] + ':native:' + identity,
-                    'reply_id': self.runtime['reply_id'], 'content_format': 'plain_text',
-                    'message_phase': self.message_phases.get(key), 'public_text': self.message_text[key]}
+            payload = {
+                'message_id': self.runtime['reply_id'] + ':native:' + identity,
+                'reply_id': self.runtime['reply_id'],
+                'content_format': 'plain_text',
+                'message_phase': phase,
+                'public_text': self.message_text[key],
+            }
+            if fmt == RESPONSE_FORMAT_NATIVE_V3:
+                payload['stream_channel'] = channel
+            return payload
         # A preview is not a delivery parser: only host validation can accept the final object.
         text = next((value for path, value in string_prefixes(self.message_text[key])
                      if path == ('reply',)), None)
         return {'message_id': self.runtime['reply_id'], 'public_text': text}
 
     def reply_text(self):
-        if self.runtime.get('response_format') != 'native_text_v2':
+        fmt = self.runtime.get('response_format')
+        if fmt not in NATIVE_TEXT_FORMATS:
             return ''
         with self._seq_lock:
+            if fmt == RESPONSE_FORMAT_NATIVE_V3:
+                finals = [
+                    text for key, text in self.message_text.items()
+                    if text and self.message_channels.get(key) == STREAM_CHANNEL_FINAL
+                ]
+                if finals:
+                    return '\n\n'.join(finals)
             return '\n\n'.join(text for text in self.message_text.values() if text)
 
     def answer_text(self, final_text=''):
-        if self.runtime.get('response_format') != 'native_text_v2':
+        fmt = self.runtime.get('response_format')
+        if fmt not in NATIVE_TEXT_FORMATS:
             return ''
         with self._seq_lock:
             if not self.message_text:
                 # Executor-only replies remain compatible; observed item phases cannot be bypassed.
                 return final_text
             completed = list(self.completed_messages.values())
-        finals = [row['text'] for row in completed if row['phase'] == 'final_answer']
+        if fmt == RESPONSE_FORMAT_NATIVE_V3:
+            v3_finals = [
+                row['text'] for row in completed
+                if row.get('channel') == STREAM_CHANNEL_FINAL and row.get('text')
+            ]
+            if v3_finals:
+                return '\n\n'.join(v3_finals)
+        finals = [row['text'] for row in completed if row['phase'] in ('final_answer', 'final')]
         if finals:
+            if fmt == RESPONSE_FORMAT_NATIVE_V3:
+                return '\n\n'.join(part for part in finals if part)
             return finals[-1]
         # A tool roundtrip can split an unphased answer into several completed items.
         # Completion snapshots exclude later unfinished deltas; item identity absorbs replay.
@@ -262,6 +319,48 @@ def _project_dialogue_frame(body, sequence):
         body = {**body, 'text': body['public_text'],
                 'event': 'completed' if body.get('event') == 'completed' else 'updated'}
     return {**body, 'seq': sequence}
+
+
+def fast_forward_dialogue_cursors(evidence, conversation_id: str, *, exclude_turn_ids=()) -> dict[str, int]:
+    """Build EOF dialogue stream cursors without replaying settled turn deltas."""
+    if evidence is None:
+        return {}
+    directory = evidence.conversation_path(conversation_id, 'index').parent
+    if not directory.is_dir():
+        return {}
+    excluded = set(exclude_turn_ids or ())
+    cursors: dict[str, int] = {}
+    jsonl_turns: set[str] = set()
+    streams_dir = directory / 'streams'
+    has_streams_dir = streams_dir.is_dir() and not streams_dir.is_symlink()
+    if has_streams_dir:
+        try:
+            with os.scandir(streams_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith('.jsonl') or entry.is_symlink():
+                        continue
+                    turn_id = name[:-len('.jsonl')]
+                    jsonl_turns.add(turn_id)
+                    if turn_id in excluded:
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    eof_seq = peek_jsonl_eof_seq(Path(entry.path), st=st)
+                    if eof_seq > 0:
+                        cursors[turn_id] = eof_seq
+        except OSError:
+            pass
+    legacy = legacy_stream_blobs(directory, has_streams_dir=has_streams_dir)
+    for turn_id, rows in legacy.items():
+        if turn_id in jsonl_turns or turn_id in excluded:
+            continue
+        max_seq = max((seq for seq, _ in rows), default=0)
+        if max_seq > 0:
+            cursors[turn_id] = max_seq
+    return cursors
 
 
 def stream_frames(evidence, conversation_id, cursors=None):

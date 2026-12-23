@@ -31,7 +31,10 @@ def action_for_message(messages, identifier=''):
             'proposal_turn_id': row.get('dialogue_turn_id')}
 
 
-def project_dialogue_receipts(transcript, messages):
+def project_dialogue_receipts(transcript, messages, *, emit_system_notices=False):
+    """Project settled edit/withdraw markers; pending decisions belong in the non-hijacking CardDeck."""
+    if not emit_system_notices:
+        return
     for row in messages:
         if row['role'] != 'user':
             continue

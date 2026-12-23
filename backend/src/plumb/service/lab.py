@@ -660,9 +660,16 @@ class LabService:
             status = result.get('status', 'failed')
             if status == 'succeeded':
                 status = 'failed'
+            error = (
+                result.get('error')
+                or receipt.get('error')
+                or 'Remote output stream remained open past process exit; cleanup confirmed via reconciliation, output may be incomplete.'
+            )
             return {
                 **result,
                 'status': status,
+                'error': error,
+                'output_complete': False,
                 'cleanup_confirmed': True,
                 'runner_receipt': receipt,
                 'cleanup_reconciled_inline': True,

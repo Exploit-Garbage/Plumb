@@ -5,6 +5,7 @@ import threading
 
 from plumb.kernel.agents import AGENTS
 from plumb.kernel.research_admission import work_admission
+from plumb.workflow.conductor.impact import admission_read_scope
 from plumb.metering import MeteringStore, roll_up
 from plumb.service.progress import delivery_observations
 from plumb.service.work_status import current_delivery, helper_facts_available, work_phase
@@ -78,11 +79,12 @@ def research_members(store, task_id, evidence=None, *, execution=None):
     execution = work_execution_context(store, task_id) if execution is None else execution
     task = execution['task']
     refusal_ctx = _refusal_context(store, task_id, task, works, sessions_by_id, agents_by_id, execution['now'])
-    views = {key: {**_work_view(store, work, deliveries.get(key), successors.get(key), execution,
-                                refusal_ctx=refusal_ctx),
-                   **history.get(key, {'delivery_history': [], 'history_events': []}),
-                   'latest_session_agent_id': latest_owners.get(key)}
-             for key, work in works.items()}
+    with admission_read_scope(store, task_id, now=execution['now']):
+        views = {key: {**_work_view(store, work, deliveries.get(key), successors.get(key), execution,
+                                    refusal_ctx=refusal_ctx),
+                       **history.get(key, {'delivery_history': [], 'history_events': []}),
+                       'latest_session_agent_id': latest_owners.get(key)}
+                 for key, work in works.items()}
     executed = _executed_sessions(sessions, evidence, already_executed=delivered) | delivered
     cleanup = execution['cleanup']
     usage = MeteringStore(store._repo).by_session(task_id)

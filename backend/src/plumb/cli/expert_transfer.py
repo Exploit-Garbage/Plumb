@@ -42,11 +42,23 @@ def _clipboard_command():
     return None
 
 
-def export_record(text, workspace):
+def _safe_export_name(suggested_name):
+    if not isinstance(suggested_name, str) or not suggested_name.strip():
+        return 'tool-record-' + uuid4().hex + '.txt'
+    import re
+    base = Path(suggested_name.strip().replace('\\', '/')).name
+    stem = re.sub(r'[^A-Za-z0-9._-]+', '_', Path(base).stem).strip('._-') or 'record'
+    suffix = re.sub(r'[^A-Za-z0-9.]+', '', Path(base).suffix)
+    if not suffix or len(suffix) > 12 or not suffix.startswith('.'):
+        suffix = '.txt'
+    return f'{stem[:64]}-{uuid4().hex[:8]}{suffix}'
+
+
+def export_record(text, workspace, *, suggested_name=None):
     directory = Path(workspace).resolve(strict=True) / 'terminal-exports'
     directory.mkdir(mode=0o700, exist_ok=True)
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    name = 'tool-record-' + uuid4().hex + '.txt'
+    name = _safe_export_name(suggested_name)
     try:
         return _write_private(descriptor, directory, name, text)
     finally:

@@ -12,8 +12,12 @@ def current_work(store, task_id, latest):
     works = store.list_work_orders(task_id)
     authors = {row.record.work_order_id: row.record for row in works}
     successors = replacements(store, task_id)
+    try:
+        corr_events = store.list_events(task_id, kinds=('expert_exit_review_correction_requested',))
+    except TypeError:
+        corr_events = store.list_events(task_id)
     corrections = {event['supersedes_review_work_order_id']: event['review_work_order_id']
-                   for event in store.list_events(task_id)
+                   for event in corr_events
                    if event.get('kind') == 'expert_exit_review_correction_requested'}
     current, historical = [], []
     for stored in works:
@@ -323,8 +327,17 @@ def _control(store, task_id, continuation, *, publication=None):
                 'Lead 规划阻塞：' + problem['reason'] + '；宿主修复协议后按原准入重新评估。',
                 refs={'planning_problem': problem}))
     if task.status in ('paused', 'pausing', 'cancelled', 'cancelling'):
-        result.append(_blocker('', 'task_' + task.status, 'operator_control',
-            '任务控制状态：' + task.status, 'operator', continuation['reason']))
+        from plumb.kernel.pause import pause_details
+
+        pdetail = pause_details(store, task) if task.status in ('paused', 'pausing') else None
+        psource = pdetail.get('source') if isinstance(pdetail, dict) else None
+        if psource == 'lab_cleanup_unconfirmed':
+            result.append(_blocker('', 'task_' + task.status, 'execution_cleanup',
+                pdetail.get('reason') or ('任务控制状态：' + task.status),
+                'host_coordinator', continuation['reason']))
+        else:
+            result.append(_blocker('', 'task_' + task.status, 'operator_control',
+                '任务控制状态：' + task.status, 'operator', continuation['reason']))
     if continuation['action'] == 'cleanup_required':
         result.append(_blocker('', 'cleanup_unconfirmed', 'execution_cleanup', continuation['reason'],
             'host_coordinator', '核对所列执行归属及清理回执，未知清理保持阻塞。',

@@ -1,6 +1,7 @@
 """Commit an answer and its routing atomically, without admitting research actions."""
 
 from plumb.contracts.dialogue import validate_dialogue_output
+from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
 from plumb.persistence.conversation_messages import MESSAGES
 from plumb.persistence.dialogue_state import TURNS, change_turn
 from plumb.service.conversation_messages import route_supplement
@@ -53,8 +54,9 @@ def _reply_message(service, store, turn, text, kind, *, result=None):
             'text': text, 'status': 'recorded', 'created_at': service._kernel._clock.now(),
             'reply_to': list(turn['message_ids']), 'dialogue_turn_id': turn['turn_id'],
             'frozen_task_id': turn['task_id'], 'frozen_task_revision': turn['task_revision']}
-    if (result or {}).get('response_format') == 'native_text_v2':
-        body.update(content_format='plain_text', response_format='native_text_v2')
+    response_format = (result or {}).get('response_format')
+    if response_format in NATIVE_TEXT_FORMATS:
+        body.update(content_format='plain_text', response_format=response_format)
     store._repo.save(MESSAGES, turn['reply_id'], body, 0)
 
 

@@ -8,7 +8,7 @@ from plumb.cli.expert_history import context_blocks, session_heading
 from plumb.cli.expert_delivery_history import delivery_history_blocks
 from plumb.cli.terminal_render import tool_action
 from plumb.cli.streaming_text import object_start, string_prefixes, without_fence
-from plumb.executor.structured_output import parse_object
+from plumb.executor.structured_output import parse_object_with_span
 
 
 _LABELS = {
@@ -86,10 +86,11 @@ def _entry_blocks(entry, expanded):
         return []
     if entry.kind != 'message':
         return [_block(entry.key, 'status', '**运行记录**\n\n' + entry.text)]
-    body = _structured_reply(entry)
-    if body is None:
+    parsed = _structured_reply(entry)
+    if parsed is None:
         return [_block(entry.key, 'message', _streaming_reply(entry) or entry.text)]
-    blocks = [_block(entry.key, 'message', _reply_markdown(entry.text, body))]
+    body, start, end = parsed
+    blocks = [_block(entry.key, 'message', _reply_markdown(entry.text, body, start, end))]
     references = body.get('artifact_refs', [])
     artifacts = [{'artifact_ref': ref} for ref in (references if isinstance(references, list) else [])
                  if isinstance(ref, str)]
@@ -112,16 +113,21 @@ def _structured_reply(entry):
     if entry.message_phase == 'commentary':
         return None
     try:
-        body = parse_object(entry.text)
+        body, start, end = parse_object_with_span(entry.text)
     except ValueError:
         # An incomplete or malformed public reply remains readable as received.
         return None
-    return body if any(key in body for key in ('work_order_id', 'progress_narrative', 'next_work_orders')) else None
+    if not any(key in body for key in ('work_order_id', 'progress_narrative', 'next_work_orders')):
+        return None
+    return body, start, end
 
 
-def _reply_markdown(source, body):
-    source, start = object_start(source)
-    _, end = json.JSONDecoder().raw_decode(source, start)
+def _reply_markdown(source, body, start=None, end=None):
+    if start is None or end is None:
+        try:
+            _, start, end = parse_object_with_span(source)
+        except ValueError:
+            start, end = 0, len(source)
     prefix, suffix = without_fence(source[:start]), without_fence(source[end:])
     label = '研究交付' if 'work_order_id' in body else '公开规划'
     parts = [prefix, '### ' + label, _fields(body), suffix]

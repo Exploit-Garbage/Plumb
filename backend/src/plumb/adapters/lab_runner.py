@@ -30,6 +30,9 @@ MAX_SCRIPT_PIPELINES = 64
 MAX_SCRIPT_STAGES = 16
 MAX_SCRIPT_WORDS = 129
 MAX_SCRIPT_WORD_BYTES = 8192
+MAX_STREAM_HEAD_BYTES = 64 * 1024
+MAX_STREAM_TAIL_BYTES = 192 * 1024
+MAX_REMOTE_LOG_BYTES = 32 * 1024 * 1024
 FIXED_SOURCE_WORKER_CODE = r"""
 import json
 import os
@@ -358,7 +361,7 @@ def pump(stream, kind, runtime, errors, failed):
         errors.append(f'Cannot open {kind} log: {error}')
         failed.set()
     try:
-        pump_output(stream, kind, output, errors, failed)
+        pump_output(stream, kind, output, errors, failed, log_path=path)
     except OSError as error:
         errors.append(f'Cannot read {kind}: {error}')
         failed.set()
@@ -371,17 +374,73 @@ def pump(stream, kind, runtime, errors, failed):
             failed.set()
 
 
-def pump_output(stream, kind, output, errors, failed):
+def _emit_bytes(kind, payload):
+    for offset in range(0, len(payload), 8192):
+        piece = payload[offset:offset + 8192]
+        emit({'event': kind, 'data': base64.b64encode(piece).decode('ascii')})
+
+
+def pump_output(stream, kind, output, errors, failed, *, log_path=None,
+                head_limit=MAX_STREAM_HEAD_BYTES, tail_limit=MAX_STREAM_TAIL_BYTES,
+                log_limit=MAX_REMOTE_LOG_BYTES):
+    head_sent = 0
+    tail_buf = bytearray()
+    after_head_bytes = 0
+    logged_bytes = 0
+    log_capped = False
     while chunk := os.read(stream.fileno(), 8192):
-        try:
-            if output:
-                output.write(chunk)
-                output.flush()
-        except OSError as error:
-            errors.append(f'Cannot save {kind} log: {error}')
-            failed.set()
-            output = None  # Continue draining so a full pipe cannot strand this command.
-        emit({'event': kind, 'data': base64.b64encode(chunk).decode('ascii')})
+        if output:
+            try:
+                remaining_log = log_limit - logged_bytes
+                if remaining_log > 0:
+                    piece = chunk if len(chunk) <= remaining_log else chunk[:remaining_log]
+                    output.write(piece)
+                    output.flush()
+                    logged_bytes += len(piece)
+                    if len(piece) < len(chunk):
+                        log_capped = True
+                else:
+                    log_capped = True
+            except OSError as error:
+                errors.append(f'Cannot save {kind} log: {error}')
+                failed.set()
+                output = None  # Continue draining so a full pipe cannot strand this command.
+
+        if head_sent < head_limit:
+            take = min(len(chunk), head_limit - head_sent)
+            _emit_bytes(kind, chunk[:take])
+            head_sent += take
+            overflow = chunk[take:]
+        else:
+            overflow = chunk
+
+        if overflow:
+            after_head_bytes += len(overflow)
+            if tail_limit > 0:
+                if len(overflow) >= tail_limit:
+                    tail_buf = bytearray(overflow[-tail_limit:])
+                else:
+                    excess = len(tail_buf) + len(overflow) - tail_limit
+                    if excess > 0:
+                        del tail_buf[:excess]
+                    tail_buf.extend(overflow)
+
+    if after_head_bytes > 0:
+        omitted = after_head_bytes - len(tail_buf)
+        if omitted > 0:
+            total = head_sent + after_head_bytes
+            log_note = ''
+            if log_path:
+                suffix = f' (capped at {log_limit} bytes)' if log_capped else ''
+                log_note = f'; remote log: {log_path}{suffix}'
+            notice = (
+                f'\n[... plumb: truncated {omitted} middle bytes of {kind} '
+                f'({total} bytes total; kept first {head_sent} + last {len(tail_buf)} bytes'
+                f'{log_note}) ...]\n'
+            ).encode('utf-8')
+            _emit_bytes(kind, notice)
+        if tail_buf:
+            _emit_bytes(kind, bytes(tail_buf))
 
 
 def runtime_paths(runtime):
@@ -538,7 +597,7 @@ def cleanup_outcome(process):
         return False, {'errno': error.errno, 'error': str(error)}
 
 
-def watch_input(cancelled, pending=b''):
+def watch_input(cancelled, pending=b'', *, allow_stdin_eof=True):
     while True:
         if b'\n' in pending:
             line, pending = pending.split(b'\n', 1)
@@ -547,7 +606,12 @@ def watch_input(cancelled, pending=b''):
             continue
         chunk = os.read(sys.stdin.fileno(), 65536)
         if not chunk:
-            break
+            if allow_stdin_eof:
+                break
+            # In protocol mode stdin never yields EOF: poll briefly instead of treating an
+            # immediate empty read (interactive tty quirk) as operator cancellation.
+            time.sleep(0.01)
+            continue
         pending += chunk
     cancelled.set()
 
@@ -844,7 +908,7 @@ def execute(process, request, execution_timeout_s=None):
         for thread in threads:
             thread.start()
         threading.Thread(target=watch_input, args=(cancellation, request.get('_pending_input', b'')),
-                         daemon=True).start()
+                         kwargs={'allow_stdin_eof': False}, daemon=True).start()
         receipt(request, {'event': 'started', 'pid': process.pid, 'cleanup_confirmed': False}, durable=False)
         poll_wait = 0.01
         while process.poll() is None:

@@ -310,6 +310,7 @@ def register_dag_research(
         )
         needs_deploy_first = (
             has_deployment
+            and (effective_policy or {}).get('research_order') != 'parallel_static'
             and not has_container_contract
             and not runtime_ready
             and (
@@ -326,7 +327,7 @@ def register_dag_research(
             deploy_work = WorkOrder(
                 work_order_id=deploy_id,
                 task_id=task_id,
-                goal='Deploy target service and verify runtime readiness into RuntimeEnvState.',
+                goal='全量部署目标全部随包模块与服务并完成同入口可达/登录验收，产出 RuntimeEnvState。',
                 acceptance=('Deliver truthful deployment_result.json and readiness verification.',),
                 expert_id='deployment_engineer',
                 status=statuses.PENDING,
@@ -983,11 +984,19 @@ def should_advance_epoch(store, task_id: str) -> str | None:
 
     cred_pkts = [
         p for p in packets
-        if p.port_type in (PortType.CREDENTIAL_INVENTORY.value, PortType.HARVESTED_IDENTITY_SET.value)
+        if (
+            (
+                p.port_type in (PortType.CREDENTIAL_INVENTORY.value, PortType.HARVESTED_IDENTITY_SET.value)
+                and ('auth_ready' in p.capabilities
+                     or int(p.summary_meta.get('credential_count', 0)) > 0
+                     or int(p.summary_meta.get('harvested_count', 0)) > 0)
+            )
+            or (
+                p.port_type == PortType.ATTACK_CHAIN_SET.value
+                and int(p.summary_meta.get('unlocked_state_count', 0)) > 0
+            )
+        )
         and int(p.epoch) == epoch
-        and ('auth_ready' in p.capabilities
-             or int(p.summary_meta.get('credential_count', 0)) > 0
-             or int(p.summary_meta.get('harvested_count', 0)) > 0)
     ]
     if cred_pkts:
         latest_cred_seq = max(_seq(p.packet_id) for p in cred_pkts)
@@ -1002,7 +1011,7 @@ def should_advance_epoch(store, task_id: str) -> str | None:
             and _seq(p.packet_id) > latest_cred_seq
         ]
         if not followup_pkts:
-            return 'Newly harvested credentials/identities are available on PortBus without a follow-up audit wave.'
+            return 'Newly harvested credentials/identities or unlocked states are available on PortBus without a follow-up audit wave.'
 
     route_pkts = [p for p in packets if p.port_type == PortType.ROUTE_REGISTRY.value]
     total_routes = max(

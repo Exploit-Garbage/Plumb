@@ -168,6 +168,10 @@ class SessionRequest:
     max_tool_calls: int | None = None
     max_lab_ops: int | None = None
     max_stagnation_turns: int | None = None
+    auto_extend_lease: bool = False
+    lease_extension_s: float = 900.0
+    lease_extension_tool_calls: int = 120
+    max_total_timeout_s: float = 86400.0
     scope: str = ''
     allowed_read_roots: tuple[str, ...] = field(default_factory=tuple)
     is_cancelled: Callable[[], bool] | None = None

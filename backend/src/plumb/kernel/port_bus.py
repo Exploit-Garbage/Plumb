@@ -85,6 +85,28 @@ _RCE_RECOMMENDATIONS_BY_STACK: tuple[tuple[frozenset[str], tuple[str, ...]], ...
 _DEFAULT_RCE_RECOMMENDATIONS: tuple[str, ...] = (
     'vuln_code_exec', 'vuln_route_bypass', 'vuln_sqli',
 )
+_BREADTH_STATIC_SWEEP_PRIORITY: tuple[str, ...] = (
+    'cred_config_hunter',
+    'vuln_crypto_misuse',
+    'vuln_file_access',
+    'sca_analyst',
+    'vuln_admin_surface',
+    'vuln_authz_vertical',
+    'vuln_authz_horizontal',
+    'vuln_xxe_xml',
+    'vuln_ssrf',
+    'vuln_sqli',
+    'vuln_server_injection',
+    'vuln_object_injection',
+    'vuln_protocol_auth',
+    'vuln_http_protocol',
+    'vuln_business_logic',
+    'vuln_sandbox_app',
+    'vuln_sandbox_runtime',
+    'vuln_mem_primitive',
+    'vuln_rop_chain',
+)
+_HANDOFF_EXPOSURE_RE = re.compile(r'handoff_exposure\[([a-z0-9_]+)\]', re.IGNORECASE)
 
 PACKET_PROVISIONAL = 'provisional'
 PACKET_ACCEPTED = 'accepted'
@@ -1186,27 +1208,263 @@ def _compute_spine_next(
     return frontier[:2]
 
 
+def _is_stage5_static_specialist(expert_id: str) -> bool:
+    return expert_id.startswith('vuln_') or expert_id in ('cred_config_hunter', 'sca_analyst')
+
+
+def _inflight_stage5_static_experts(store, task_id: str) -> set[str]:
+    from plumb.kernel import statuses
+
+    if not hasattr(store, 'list_work_orders'):
+        return set()
+    active_statuses = {statuses.PENDING, statuses.RUNNING}
+    experts: set[str] = set()
+    for row in store.list_work_orders(task_id):
+        work = row.record
+        if work.exit_review_for or work.status not in active_statuses:
+            continue
+        if _is_stage5_static_specialist(work.expert_id):
+            experts.add(work.expert_id)
+    return experts
+
+
+def _extract_exposure_signals(
+    store,
+    task_id: str,
+    *,
+    ready_non_retired: set[str],
+    completed_experts: set[str],
+    inflight_experts: set[str],
+) -> tuple[list[str], list[str]]:
+    """Surface unrun handoff_exposure[<expert_id>] and observed_surface_signals from accepted deliveries."""
+    if not hasattr(store, 'list_work_orders') or not hasattr(store, 'list_deliveries_for_work_order'):
+        return [], []
+    handoff_unrun: list[str] = []
+    surface_signals: list[str] = []
+    seen_signals: set[str] = set()
+    blocked_or_done = completed_experts | inflight_experts
+    for row in store.list_work_orders(task_id):
+        work = row.record
+        if work.exit_review_for:
+            continue
+        for drow in store.list_deliveries_for_work_order(work.work_order_id):
+            if drow.get('disposition') != 'accepted':
+                continue
+            out = drow.get('output') or {}
+            items = out.get('open_items') or ()
+            if not isinstance(items, (list, tuple)):
+                continue
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                for match in _HANDOFF_EXPOSURE_RE.finditer(item):
+                    target = match.group(1).strip().lower()
+                    if (target in ready_non_retired
+                            and target not in blocked_or_done
+                            and target not in handoff_unrun):
+                        handoff_unrun.append(target)
+                low = item.lower()
+                marker = 'observed_surface_signals:'
+                pos = low.find(marker)
+                if pos >= 0:
+                    snippet = item[pos + len(marker):].strip()[:140]
+                    if snippet and snippet not in seen_signals:
+                        seen_signals.add(snippet)
+                        surface_signals.append(snippet)
+    # Preserve the initial full-surface signal plus the latest incremental signal(s), up to 3.
+    if len(surface_signals) > 3:
+        surface_signals = [surface_signals[0], *surface_signals[-2:]]
+    return handoff_unrun[:8], surface_signals[:3]
+
+
+def _wo_sequence_num(work_order_id: str) -> int:
+    m = re.search(r'(\d+)$', str(work_order_id or ''))
+    return int(m.group(1)) if m else 0
+
+
+def _normalize_handoff_surface_key(detail: str) -> str:
+    head = re.split(r'\s+[—–-]{1,2}\s+', detail.strip(), maxsplit=1)[0]
+    cleaned = re.sub(r'[^a-z0-9_./:>-]+', ' ', head.lower()).strip()
+    return cleaned[:72] or 'generic'
+
+
+def _extract_handoff_details(
+    store,
+    task_id: str,
+    *,
+    ready_non_retired: set[str],
+    completed_experts: set[str],
+    inflight_experts: set[str],
+) -> tuple[list[dict], list[dict]]:
+    """Preserve structured handoff_exposure context for Lead and surface one-shot followups.
+
+    - ``handoff_targets``: unrun targets with concrete source/surface/preliminary-risk summary.
+    - ``handoff_followup``: cross-expert new surfaces targeting an already-completed specialist,
+      strictly bounded to at most 1 follow-up per ``(target, surface)`` (cleared once a later
+      work order for ``target`` exists or is inflight).
+    """
+    if not hasattr(store, 'list_work_orders') or not hasattr(store, 'list_deliveries_for_work_order'):
+        return [], []
+    work_orders = [row.record for row in store.list_work_orders(task_id) if not row.record.exit_review_for]
+    latest_wo_num_by_expert: dict[str, int] = {}
+    for w in work_orders:
+        num = _wo_sequence_num(w.work_order_id)
+        if num > latest_wo_num_by_expert.get(w.expert_id, 0):
+            latest_wo_num_by_expert[w.expert_id] = num
+
+    handoff_targets: list[dict] = []
+    handoff_followup: list[dict] = []
+    seen_targets: set[tuple[str, str]] = set()
+    seen_followups: set[tuple[str, str]] = set()
+
+    for work in work_orders:
+        src_num = _wo_sequence_num(work.work_order_id)
+        for drow in store.list_deliveries_for_work_order(work.work_order_id):
+            if drow.get('disposition') != 'accepted':
+                continue
+            out = drow.get('output') or {}
+            items = out.get('open_items') or ()
+            if not isinstance(items, (list, tuple)):
+                continue
+            for item in items:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                for match in _HANDOFF_EXPOSURE_RE.finditer(item):
+                    target = match.group(1).strip().lower()
+                    if target not in ready_non_retired or target == work.expert_id:
+                        continue
+                    tail = item[match.end():].lstrip(':：—–- \t').strip()
+                    if not tail:
+                        continue
+                    surface = _normalize_handoff_surface_key(tail)
+                    entry = {
+                        'target': target,
+                        'from': work.expert_id,
+                        'surface': surface,
+                        'summary': tail[:160],
+                    }
+                    key = (target, surface)
+                    if target not in completed_experts and target not in inflight_experts:
+                        if key not in seen_targets:
+                            seen_targets.add(key)
+                            handoff_targets.append(entry)
+                    elif target in completed_experts and target not in inflight_experts:
+                        # Require a concrete coordinate signal (path/line/arrow/binary/symbol) before
+                        # surfacing a one-shot follow-up so vague boilerplate never causes churn.
+                        has_coord = bool(re.search(r'(->|:\d+|\.(?:java|py|js|ts|go|rb|php|cs|c|cc|cpp|so|dll|exe|jar|war|xml|jsp)\b|/[a-z0-9_.-]+)', tail, re.IGNORECASE))
+                        if has_coord and latest_wo_num_by_expert.get(target, 0) <= src_num and key not in seen_followups:
+                            seen_followups.add(key)
+                            handoff_followup.append(entry)
+    return handoff_targets[:6], handoff_followup[:6]
+
+
+def _compute_static_sweep_summary(
+    *,
+    ready_non_retired: set[str],
+    ports_summary: dict[str, dict],
+    detected_stacks: set[str],
+    needs_restore: bool,
+    completed_static: set[str],
+    inflight_static: set[str],
+    handoff_unrun: Sequence[str],
+    surface_signals: Sequence[str],
+    handoff_targets: Sequence[dict] = (),
+    handoff_followup: Sequence[dict] = (),
+) -> dict | None:
+    """Compact breadth-first Stage-5 static sweep radar for Lead."""
+    if PortType.ROUTE_REGISTRY.value not in ports_summary or needs_restore:
+        return None
+    eff = _effective_stacks(detected_stacks)
+    ordered_candidates: list[str] = []
+    for eid in handoff_unrun:
+        if _is_stage5_static_specialist(eid) and eid not in ordered_candidates:
+            ordered_candidates.append(eid)
+    if eff:
+        for stack_keys, experts in _RCE_RECOMMENDATIONS_BY_STACK:
+            if eff & stack_keys:
+                for eid in experts:
+                    if eid not in ordered_candidates:
+                        ordered_candidates.append(eid)
+    for eid in _BREADTH_STATIC_SWEEP_PRIORITY:
+        if eid not in ordered_candidates:
+            ordered_candidates.append(eid)
+    for eid in sorted(ready_non_retired):
+        if _is_stage5_static_specialist(eid) and eid not in ordered_candidates:
+            ordered_candidates.append(eid)
+
+    done_or_running = completed_static | inflight_static
+    unrun = [
+        eid for eid in ordered_candidates
+        if _is_stage5_static_specialist(eid)
+        and eid in ready_non_retired
+        and eid not in done_or_running
+    ]
+    summary: dict = {
+        'completed': len(completed_static),
+        'remaining': len(unrun),
+        'unrun': unrun[:24],
+    }
+    if handoff_unrun:
+        summary['handoff_unrun'] = list(handoff_unrun[:6])
+    if handoff_targets:
+        summary['handoff_targets'] = list(handoff_targets[:6])
+    if handoff_followup:
+        summary['handoff_followup'] = list(handoff_followup[:6])
+    if surface_signals:
+        summary['signals'] = list(surface_signals[:3])
+    return summary
+
+
 def _compute_recommended_rce_specialists(
     *,
     ready_non_retired: set[str],
     ports_summary: dict[str, dict],
     detected_stacks: set[str],
     needs_restore: bool,
+    completed_static: set[str] | frozenset[str] = frozenset(),
+    inflight_static: set[str] | frozenset[str] = frozenset(),
+    handoff_unrun: Sequence[str] = (),
 ) -> list[str]:
-    """Recommend 2-3 stack-matched RCE vuln_* specialists only after RouteRegistry is ready."""
+    """Recommend 3 rolling unrun stack-matched static specialists once RouteRegistry is ready.
+
+    Wave 1 preserves the core stack-matched RCE trio; once Wave 1 starts or completes,
+    prioritizes unrun handoff targets and breadth-sweep specialists (cred_config_hunter,
+    vuln_crypto_misuse, vuln_file_access, sca_analyst, and remaining stack-applicable vuln_*).
+    """
     if PortType.ROUTE_REGISTRY.value not in ports_summary or needs_restore:
         return []
     eff = _effective_stacks(detected_stacks)
+    done_or_running = set(completed_static) | set(inflight_static)
     picks: list[str] = []
+    # First: any still-unrun primary stack core RCE specialists (first matching stack family).
     if eff:
         for stack_keys, experts in _RCE_RECOMMENDATIONS_BY_STACK:
             if eff & stack_keys:
                 for eid in experts:
-                    if eid in ready_non_retired and eid not in picks:
+                    if eid in ready_non_retired and eid not in done_or_running and eid not in picks:
                         picks.append(eid)
-    if not picks:
+                break
+    # Next: evidence-backed handoffs and breadth-first static sweep specialists
+    # (cred_config_hunter, vuln_crypto_misuse, vuln_file_access, sca_analyst, and remaining vuln_*).
+    if len(picks) < 3:
+        for eid in handoff_unrun:
+            if (_is_stage5_static_specialist(eid)
+                    and eid in ready_non_retired
+                    and eid not in done_or_running
+                    and eid not in picks):
+                picks.append(eid)
+        for eid in _BREADTH_STATIC_SWEEP_PRIORITY:
+            if eid in ready_non_retired and eid not in done_or_running and eid not in picks:
+                picks.append(eid)
+        if eff:
+            for stack_keys, experts in _RCE_RECOMMENDATIONS_BY_STACK:
+                if eff & stack_keys:
+                    for eid in experts:
+                        if eid in ready_non_retired and eid not in done_or_running and eid not in picks:
+                            picks.append(eid)
+    if len(picks) < 3:
         for eid in _DEFAULT_RCE_RECOMMENDATIONS:
-            if eid in ready_non_retired and eid not in picks:
+            if eid in ready_non_retired and eid not in done_or_running and eid not in picks:
                 picks.append(eid)
     return picks[:3]
 
@@ -1495,11 +1753,55 @@ def build_planner_view(
         condition_blocked_count=len(condition_blocked_board),
         recoverable_condition_blocked_keys=recoverable_cb_keys,
     )
+    completed_static = {
+        eid for eid in completed_audits if _is_stage5_static_specialist(eid)
+    }
+    if PortType.SUPPLY_CHAIN_INVENTORY.value in completed_singletons:
+        completed_static.add('sca_analyst')
+    completed_any = set(completed_static) | {
+        pkt.producer_expert_id for pkt in active_packets if pkt.status == PACKET_ACCEPTED
+    }
+    inflight_static = _inflight_stage5_static_experts(store, task_id)
+    inflight_any = set(inflight_static)
+    if hasattr(store, 'list_work_orders'):
+        from plumb.kernel import statuses as _statuses
+
+        for _row in store.list_work_orders(task_id):
+            _work = _row.record
+            if not _work.exit_review_for and _work.status in (_statuses.PENDING, _statuses.RUNNING):
+                inflight_any.add(_work.expert_id)
+    handoff_unrun, surface_signals = _extract_exposure_signals(
+        store, task_id,
+        ready_non_retired=ready_non_retired,
+        completed_experts=completed_any,
+        inflight_experts=inflight_any,
+    )
+    handoff_targets, handoff_followup = _extract_handoff_details(
+        store, task_id,
+        ready_non_retired=ready_non_retired,
+        completed_experts=completed_any,
+        inflight_experts=inflight_any,
+    )
     recommended_rce = _compute_recommended_rce_specialists(
         ready_non_retired=ready_non_retired,
         ports_summary=ports_summary,
         detected_stacks=detected_stacks,
         needs_restore=needs_restore,
+        completed_static=completed_static,
+        inflight_static=inflight_static,
+        handoff_unrun=handoff_unrun,
+    )
+    static_sweep = _compute_static_sweep_summary(
+        ready_non_retired=ready_non_retired,
+        ports_summary=ports_summary,
+        detected_stacks=detected_stacks,
+        needs_restore=needs_restore,
+        completed_static=completed_static,
+        inflight_static=inflight_static,
+        handoff_unrun=handoff_unrun,
+        surface_signals=surface_signals,
+        handoff_targets=handoff_targets,
+        handoff_followup=handoff_followup,
     )
 
     surface_cursor: dict = {
@@ -1538,6 +1840,7 @@ def build_planner_view(
             active_chains.append({
                 'wo': pkt.work_order_id, 'pkt': pkt.packet_id,
                 **({'chain_ids': list(meta.get('chain_ids') or ())[:6]} if meta.get('chain_ids') else {}),
+                **({'open_frontiers': list(meta.get('open_frontiers') or ())[:5]} if meta.get('open_frontiers') else {}),
             })
         elif pkt.port_type == PortType.VERIFIED_EXPLOIT_SET.value:
             active_pocs.append({
@@ -1556,6 +1859,7 @@ def build_planner_view(
         'surface_cursor': surface_cursor,
         'spine_next': spine_next,
         'recommended_rce_specialists': recommended_rce,
+        **({'static_sweep': static_sweep} if static_sweep is not None else {}),
         'on_demand_enrichment': {
             'policy': 'gap_only',
             'experts': ready_enrichment,
@@ -1631,6 +1935,9 @@ def build_planner_view(
         view.pop('zero_candidate_streak', None)
         if 'waiting_experts' in view:
             view['waiting_experts'] = view['waiting_experts'][:6]
+        if isinstance(view.get('static_sweep'), dict):
+            view['static_sweep']['unrun'] = list(view['static_sweep'].get('unrun') or ())[:8]
+            view['static_sweep'].pop('signals', None)
         for entry in view['experts']:
             entry.pop('t', None)
             entry.pop('match', None)

@@ -34,7 +34,7 @@ kb_policy:
 ### 一、原生分母判定（先分真假自研 native，防纯托管空转与上游库误报）
 1. **先盘点产品自研 native 制品**：优先识别产品自有 ELF/PE/Mach-O、JNI `.so`/`.dll`、CGO、Node/Python native addon 与自研解码器；
 2. **纯托管快速收敛**：若产品为纯托管语言且核查确认无自研 native 扩展（或仅含无关离线辅助工具/标准运行时），给出检索作用域与阳性对照后直接标 `class_state="other"` + `not_applicable` 收口；
-3. **自研 vs 上游库分界**：落在未修改上游开源库（如标准 glibc/OpenSSL）的缺陷归 `sca_analyst`，落在产品自研代码或 fork 封装修改层的归本专家。
+3. **自研 vs 业务直达随包原生库**：未暴露外部输入的通用库（glibc/OpenSSL）归 `sca_analyst`；产品自研、fork 修改层或**一方业务直传不可信数据的随包原生解析器与厂商定制插件**禁一刀切跳过，须先查可达边界与定制插件符号，再将纯版本 CVE 核对交 `sca_analyst`。
 
 ### 二、六类原生内存原语与高阶缺陷视角
 1. `mp01-stack-fixed-buffer-overflow`（`stack_overflow`）：栈帧/定长缓冲拷贝越界、off-by-one/NUL 终止符缺失、字符串安全化/命令构造缓冲容量不足；

@@ -642,6 +642,47 @@ class VulnLedgerReducer:
         return entry, stale_ids
 
     @classmethod
+    def reopen_unblocked(
+        cls,
+        store,
+        *,
+        task_id: str,
+        unlocked_by_packet_id: str,
+        reason: str = '',
+        max_reopens: int = 1,
+    ) -> list[VulnLedgerEntry]:
+        """Reopen CONDITION_BLOCKED entries once when new runtime facts/credentials unlock them.
+
+        Strictly bounded by ``max_reopens`` per point (default 1) via transition history so
+        reopening can never oscillate or cause infinite verification loops.
+        """
+        reopened: list[VulnLedgerEntry] = []
+        cap = max(1, int(max_reopens))
+        for entry in cls.list_entries(store, task_id):
+            if entry.state != STATE_CONDITION_BLOCKED:
+                continue
+            prior_reopens = sum(
+                1 for h in (entry.history or ())
+                if isinstance(h, dict) and str(h.get('actor') or '') == 'unlocked_state_reopen'
+            )
+            if prior_reopens >= cap:
+                continue
+            updated = cls._persist_transition(
+                store,
+                task_id=task_id,
+                product_id=entry.product_id,
+                source_expert_id=entry.source_expert_id,
+                point_id=entry.point_id,
+                new_state=STATE_STATIC_CANDIDATE,
+                actor='unlocked_state_reopen',
+                delivery_id=unlocked_by_packet_id,
+                clear_verifier_work_order_id=True,
+                reason=reason or f'Reopened by newly unlocked state packet {unlocked_by_packet_id}',
+            )
+            reopened.append(updated)
+        return reopened
+
+    @classmethod
     def record_specialist_review(
         cls,
         store,

@@ -689,21 +689,16 @@ class Sprint1ContractAlignmentTest(unittest.TestCase):
     # 6. Helper Script 5: package_static_audit.py (vuln_code_exec & vuln_route_bypass)
     # ------------------------------------------------------------------
     def test_06_package_static_audit_script_code_exec_and_route_bypass(self) -> None:
-        # (A) vuln_code_exec 18 semantic units + script_eval candidate
+        # (A) vuln_code_exec 4 execution-boundary semantic units + script_eval candidate
         ce_units = [
-            'ce01-os-command-string', 'ce02-structured-command-argv',
-            'ce03-external-program-delegate', 'ce04-native-code-eval',
-            'ce05-expression-language', 'ce06-template-engine',
-            'ce07-remote-code-loading', 'ce08-script-engine',
-            'ce09-action-descriptor', 'ce10-job-or-scheduler',
-            'ce11-plugin-loader', 'ce12-custom-dsl',
-            'ce13-stateful-log-parser', 'ce14-web-server-map-helper',
-            'ce15-configuration-dsl', 'ce16-recovery-script',
-            'ce17-recursive-shell', 'ce18-encoding-normalization',
+            'exec-process-boundary',
+            'exec-eval-boundary',
+            'exec-load-dispatch-boundary',
+            'exec-deferred-boundary',
         ]
         ce_draft_rows = []
         for u in ce_units:
-            if u == 'ce08-script-engine':
+            if u == 'exec-eval-boundary':
                 ce_draft_rows.append({
                     'sub_item_id': u,
                     'result': 'candidate',

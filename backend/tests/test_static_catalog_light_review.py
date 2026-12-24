@@ -158,14 +158,10 @@ class _CodeExecLightReviewIntegrationTest(unittest.TestCase):
     """The ordinary code-exec audit can pass machine checks and a bounded review end-to-end."""
 
     UNITS = (
-        'ce01-os-command-string', 'ce02-structured-command-argv',
-        'ce03-external-program-delegate', 'ce04-native-code-eval',
-        'ce05-expression-language', 'ce06-template-engine',
-        'ce07-remote-code-loading', 'ce08-script-engine',
-        'ce09-action-descriptor', 'ce10-job-or-scheduler', 'ce11-plugin-loader',
-        'ce12-custom-dsl', 'ce13-stateful-log-parser', 'ce14-web-server-map-helper',
-        'ce15-configuration-dsl', 'ce16-recovery-script', 'ce17-recursive-shell',
-        'ce18-encoding-normalization',
+        'exec-process-boundary',
+        'exec-eval-boundary',
+        'exec-load-dispatch-boundary',
+        'exec-deferred-boundary',
     )
 
     def setUp(self):

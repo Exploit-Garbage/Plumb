@@ -30,6 +30,7 @@ from plumb.executor.app_server_transport import AppServerTransport, RpcError
 from plumb.executor.app_server_startup import STARTING_SLOTS, StartupCancelled
 from plumb.executor.app_server_steering import Steering
 from plumb.executor.observation_policy import validate_request
+from plumb.executor.session_lease import maybe_extend_session_lease
 
 
 INTERRUPT_TIMEOUT_SECONDS = 3.0
@@ -355,6 +356,8 @@ class _Runtime:
             else None
         )
         now = time.monotonic()
+        self.started_at = now
+        self._lease_started_at = now
         self.deadline = now + self.request_timeout_s if self.request_timeout_s is not None else None
         self.last_turn_activity = now
         self.in_host_tool_call = False
@@ -626,7 +629,14 @@ class _Runtime:
         self.state.turn_id = result['turn']['id']
         turn_started_at = time.monotonic()
         if self.request_timeout_s is not None:
-            self.deadline = turn_started_at + self.request_timeout_s
+            turn_deadline = turn_started_at + self.request_timeout_s
+            self.deadline = (
+                max(self.deadline, turn_deadline)
+                if self.deadline is not None and int(getattr(self, 'lease_extensions_count', 0)) > 0
+                else turn_deadline
+            )
+        if int(getattr(self, 'lease_extensions_count', 0)) == 0:
+            self._lease_started_at = turn_started_at
         self.last_turn_activity = turn_started_at
         self.in_host_tool_call = False
         self.transport.publish({'phase': 'turn', 'thread_id': self.state.thread_id,
@@ -837,6 +847,8 @@ class _Runtime:
         now = time.monotonic()
         if self.deadline is not None and now >= self.deadline:
             if self._has_timely_turn_completion():
+                return False
+            if maybe_extend_session_lease(self, trigger='wall_timeout', now=now):
                 return False
             self.last_timeout_kind = 'wall_timeout'
             return True

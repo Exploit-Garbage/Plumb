@@ -54,24 +54,10 @@ CLOSED_RESULTS: frozenset[str] = frozenset({'candidate', 'refuted', 'not_applica
 ALL_RESULTS: frozenset[str] = frozenset({'candidate', 'refuted', 'not_applicable', 'unresolved'})
 
 CODE_EXEC_UNITS: tuple[str, ...] = (
-    'ce01-os-command-string',
-    'ce02-structured-command-argv',
-    'ce03-external-program-delegate',
-    'ce04-native-code-eval',
-    'ce05-expression-language',
-    'ce06-template-engine',
-    'ce07-remote-code-loading',
-    'ce08-script-engine',
-    'ce09-action-descriptor',
-    'ce10-job-or-scheduler',
-    'ce11-plugin-loader',
-    'ce12-custom-dsl',
-    'ce13-stateful-log-parser',
-    'ce14-web-server-map-helper',
-    'ce15-configuration-dsl',
-    'ce16-recovery-script',
-    'ce17-recursive-shell',
-    'ce18-encoding-normalization',
+    'exec-process-boundary',
+    'exec-eval-boundary',
+    'exec-load-dispatch-boundary',
+    'exec-deferred-boundary',
 )
 ROUTE_METHOD_IDS: tuple[str, ...] = tuple(f'mf{idx:02d}' for idx in range(1, 13))
 
@@ -406,7 +392,8 @@ def _build_rows_and_model(
         actual_units = sorted(r['sub_item_id'] for r in rows)
         if actual_units != sorted(CODE_EXEC_UNITS):
             raise PackageAuditError(
-                f'vuln_code_exec semantic_unit mode requires exact 18 units; got {len(actual_units)} '
+                f'vuln_code_exec semantic_unit mode requires exact {len(CODE_EXEC_UNITS)} units '
+                f'{list(CODE_EXEC_UNITS)!r}; got {len(actual_units)} '
                 f'(missing={sorted(set(CODE_EXEC_UNITS) - set(actual_units))!r})'
             )
 

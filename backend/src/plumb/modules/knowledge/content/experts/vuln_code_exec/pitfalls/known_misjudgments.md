@@ -1,45 +1,33 @@
 ---
-title: "代码与命令执行通用误判与踩坑自查"
+title: "代码与命令执行常见误判与反早停自查"
 doc_class: "pitfall"
 owner: "vuln_code_exec"
-must_read: true
-source: {kind: "manual", ref: "跨语言静态审计 trace 复盘沉淀（2026-12-01）", at: "2026-12-01"}
+must_read: false
+source: {kind: "manual+retro", ref: "representation-fidelity and external-binary portal handoff pitfalls", at: "2026-12-23"}
 annex: ["known_misjudgments__case_law.md"]
 constraints:
   applies_to:
     - {kind: "expert_class", match: "eq:E"}
-    - {kind: "stage", match: "in:[S10,S11]"}
+    - {kind: "stage", match: "eq:S10"}
+    - {kind: "stage", match: "eq:S11"}
   misjudge_signals:
-    - "只扫残缺的还原源码目录，漏掉运行环境活跃模块中的核心脚本/命令执行入口，交出 18/18 unresolved"
-    - "先花大量轮次手拼 17 列 CSV 与 reconciliation 报表，没剩时间追踪真实 source→sink 污点链"
-    - "把登录态、admin 角色、CSRF 或内网 bind 当作代码执行候选的 refuted/not_applicable 理由"
-    - "未用 package_static_audit.py 一键打包，手工序列化导致 baseline anchor 错配、计数漂移或输出非法 JSON"
-    - "只凭扩展名或字面串判断模板/表达式引擎，缺失引擎版本、方言与净化器三证据"
-    - "stateful 候选只交单条空 GET，或 request.burp 缺失 controlled_inputs 声明的定位字段"
-    - "未发动态验证却自封 confirmed/achieved，或把静态分析拖到超时仍无结构化交付"
-    - "命中首个候选后早停吞掉同类其他一方调用点，或仅凭三方库源码判表达式/模板/脚本为 not_applicable"
-    - "18 个语义单元大面积复制同一 row_locator 与同一组 evidence_refs 刷表，或把 class_state 错填为 condition_blocked/null"
+    - "见外部二进制走结构化 argv[] 即判 refuted 收尾，未做传送门 D1–D4 画像，静默丢失次级 SQL 拼接、路径穿越、原生内存解析或凭据暴露的 handoff_exposure"
+    - "遇到反编译失败桩未先用本机异构第二反编译器定向还原，直接肉眼扫几百 KB 汇编漏掉局部变量传递的复合实参槽"
+    - "对反编译失败/不可读方法体或截断读取的大文件直接判 refuted"
+    - "按变量名直觉只追个别实参，跳过中间 builder/helper 构造的复合实参槽位"
+    - "被工单 goal 中的“未授权”措辞诱导，跳过或否证登录/管理员/CSRF/特性开关后的执行原语"
+    - "4 道边界合并成 4×1 汇总行导致 sinks_reviewed=1，或将客户端浏览器 XSS 误报为服务端 script_eval"
   contrast_ref:
     - "experts/vuln_code_exec/methodology/investigation_protocol"
-    - "experts/vuln_code_exec/methodology/semantic_sink_coverage"
+    - "experts/vuln_code_exec/techniques/applicability_matrix"
+    - "dynamic_prober"
+    - "chain_analyst"
+validity: {as_of: "2026-12-23", review_by: "2027-06-23"}
 ---
-
-## 概述
-
-交付前必核：**是否通过 `code_exec_recon.py` 分离一方/三方并全量穷尽调用点（禁早停、禁拿三方库判负、禁 18 行刷表）、绝不拿认证筛候选、`class_state` 严守 6 枚举、`package_static_audit.py` 打包 + `--preflight-out` 0 错。**
 
 ## 正文
 
-### 通用踩坑与修正表（跨语言 / 跨框架 / 跨产品）
-
-| 踩坑类型 | 典型表现 | 根因与危害 | 通用修正动作 |
-|---|---|---|---|
-| **1. 只扫残缺还原目录** | 仅在 `restored_code/src` 里 grep，漏掉运行态活跃模块与配置 | 大体积产品高危入口常在未还原包或配置中，导致 `0 candidate` | Wave 0 跑 `code_exec_recon.py` 对齐接口分片+源码+提取目录；命中未还原活跃模块时在 `$W/` 靶向拆解 |
-| **2. 命中首点早停吞同类** | 在某单元（如脚本/表达式/命令）找到 1 个入口即收工，不再查同类的持久化/工作流/REST 调用点 | 丢掉高危异步或未受外层 Filter 覆盖的执行路径 | 按 `W1-1` 一方调用点台账逐一清点，Wave 2 5 路正交穷尽，同单元多个独立入口**全部独立拆点**挂入 `point_ids` |
-| **3. 仅看三方库误判 `not_applicable`** | 在依赖包里看到表达式/模板/脚本引擎类，未在第一方代码搜 Builder/Evaluator 调用方就写“无 HTTP 入口” | 漏掉第一方封装在 REST/RPC/后台任务里的真实求值链 | 依赖在位时必查 `recon/clusters_index.json` 的 `first_party` 命中及所有包装器调用方，逐一实证后才可下负结论 |
-| **4. 18 行刷表与 `class_state` 枚举越界** | 18 行复制同一 `row_locator`/同一组 `evidence_refs`，或填 `condition_blocked`/`null` 等非法 `class_state` | 浅层漏报或触发 `expert.class_state_domain` 直接 `partial` 返工 | 每行引用本簇独立清点证据；`class_state` 只用 6 合法值（`not_applicable` 固定配 `other`），打包后必跑 `--preflight-out` 0 错 |
-| **5. 拿权限门槛否决候选** | `class_reason` 写“requires auth / admin only / CSRF”并标 `refuted` | 抹掉可与下游路由/越权串联的高危 RCE | 外部可控输入可达执行原语即保留 `candidate`，认证/角色/CSRF/内网 bind 一律记 `auth_precondition`/`blocking_controls` |
-| **6. 引擎归属缺三证据** | 仅凭后缀猜脚本/模板/表达式引擎，缺版本、方言或拦截器落点 | 漏查沙箱逃生口并触发 `g6` 门禁打回 | `script_eval`/`template_injection`/`expression_eval` 必齐 `execution_identity`（依赖/SPI 版本、方言、拦截器落点） |
-| **7. 伪造或残缺验证请求** | `request.burp` 缺 `controlled_inputs` 定位字段、`stateful` 仅 1 条请求或 `trigger.md` 留 `TBD` | 下游无法重放且触发 L0 拦截 | 必填定位字段须原样出现在对应 HTTP 区域；`stateful` 必配 `request_01.burp`+`request_02.burp` |
-| **8. 手拼多文件/跨工单错引/越界自封** | 手写 CSV/JSON、复用旧工单 `host-observation-*`、对大包发 `archive_extract` 或静态自封 `achieved` | 连环返工或触发 `prerequisite_blocked` | 统一用 `package_static_audit.py` + `--preflight-out`；只引本工单观测；静态固定 `confirmed=false`、顶层 `status="complete"` |
-| **9. 单文件台账膨胀或强制截断丢点** | 把 5 簇上千行全塞进数 MB 单文件致超时，或强行把总表截断到 30 KB 导致抽样漏掉关键调用点，或往 `out/` 写几十 MB 中间 `.jsonl` | 巨表拖垮单轮时长，强制截断则漏掉高危候选 | **按簇分片零截断**：Wave 0 输出 5 份去重分簇清单 `recon/cluster_w2_1..5.json`，Wave 1 分片写 `w1_sink_w2_1..5.md`，Wave 2 各读本簇分片，严禁写 `$PLUMB_SESSION_OUT/` 中间文件 |
+1. **严防“结构化 `argv[]` 判 `refuted` 后静默吞掉外部二进制风险”**：无 Shell 仅说明不能在 OS Shell 层注入命令，绝不代表底层原生二进制安全。凡外部二进制/JNI/FFI 接收了非常量输入，必须追全每个实参构造源 + 查其动态链接库与能力，按 D1–D4 初步定级并在 `Delivery.open_items` 抛出 `handoff_exposure[<target_expert_id>]: <caller -> binary> — <参数源与初步风险判断>` 给 Lead。
+2. **严守三阶表示层保真阶梯**：遇反编译失败体，先用本机异构第二反编译器定向还原至 `$W/re_decompiled/`；高阶均败才用脚本程序化解析低阶实参槽；载体物理缺失标 `unresolved`。
+3. **严守全槽位守恒 × 次级解释器反证 × 权限正交**：追穿全部非常量复合实参槽；黑名单按次级解释器语法反证；认证/admin/CSRF 只记 `auth_precondition`/`blocking_controls`；`sinks_reviewed` 真实守恒；禁报客户端 XSS。
+4. **防机检返工**：`class_state` 仅用 6 值（`not_applicable` 配 `other`）；`execution_identity` 按 `--print-schema` 写结构化对象；`stateful` 配双 `.burp`；打包后必跑 `python3 "$CHK" "$PLUMB_SESSION_OUT"` 自检 0 错再提交。

@@ -11,6 +11,11 @@ from plumb.context.accounting import tool_result_accounting
 from plumb.executor.dialogue_profile import tool_call_allowed
 from plumb.executor.lead_tools import names as planning_tool_names
 from plumb.executor.codex_environment import executor_environment
+from plumb.executor.session_lease import (
+    effective_max_tool_calls,
+    maybe_extend_session_lease,
+    record_lease_progress,
+)
 
 MAX_PROTOCOL_FAILURES = 12
 SAME_ARGUMENT_FAILURE_LIMIT = 10
@@ -101,7 +106,7 @@ def answer_tool(runtime, message):
         runtime.transport.write({'id': message['id'], 'result': result})
         return
     tool_name = str(params.get('tool') or '')
-    max_calls = getattr(request, 'max_tool_calls', None)
+    max_calls = effective_max_tool_calls(runtime, request)
     is_finalizing = bool(getattr(runtime, 'finalizing', False))
     is_finalization_only = bool(getattr(request, 'finalization_only', False))
     is_finalization_staging = (
@@ -118,6 +123,9 @@ def answer_tool(runtime, message):
     staging_allowance_exhausted = False
     current_count = int(getattr(runtime, 'tool_calls_count', 0))
     over_budget = isinstance(max_calls, int) and max_calls > 0 and (current_count + 1) > max_calls
+    if over_budget and maybe_extend_session_lease(runtime, trigger='tool_budget'):
+        max_calls = effective_max_tool_calls(runtime, request)
+        over_budget = isinstance(max_calls, int) and max_calls > 0 and (current_count + 1) > max_calls
     if is_finalization_staging and (over_budget or is_finalizing):
         used_staging = int(getattr(runtime, 'finalization_staging_calls', 0))
         if used_staging < MAX_FINALIZATION_STAGING_CALLS:
@@ -235,6 +243,7 @@ def answer_tool(runtime, message):
             if callable(observer):
                 observer(params.get('turnId'), tool_name, params.get('arguments'), soft_output, False)
             return
+    maybe_extend_session_lease(runtime, trigger='proactive_check')
     runtime.in_host_tool_call = True
     budget_stack = _push_active_runtime(runtime)
     try:
@@ -243,6 +252,7 @@ def answer_tool(runtime, message):
         _pop_active_runtime(budget_stack)
         runtime.in_host_tool_call = False
         runtime.last_turn_activity = time.monotonic()
+    record_lease_progress(runtime, tool_name, params.get('arguments'), output, success=success)
     view = model_result(params.get('tool'), output, request.tool_result_projection)
     view = _attach_soft_budget_notice(
         runtime,
@@ -277,9 +287,13 @@ def _attach_soft_budget_notice(runtime, request, view, *, counted_tool_call: boo
         return view
     checks = []
     if counted_tool_call:
-        max_calls = getattr(request, 'max_tool_calls', None)
+        used_calls = int(getattr(runtime, 'tool_calls_count', 0))
+        max_calls = effective_max_tool_calls(runtime, request)
         if isinstance(max_calls, int) and not isinstance(max_calls, bool) and max_calls >= 4:
-            checks.append(('tool_calls', int(getattr(runtime, 'tool_calls_count', 0)), max_calls))
+            if (used_calls / max_calls) >= 0.75 or (max_calls - used_calls) <= 3:
+                if maybe_extend_session_lease(runtime, trigger='tool_notice'):
+                    max_calls = effective_max_tool_calls(runtime, request)
+            checks.append(('tool_calls', used_calls, max_calls))
     if counted_lab_op:
         max_lab_ops = getattr(request, 'max_lab_ops', None)
         if isinstance(max_lab_ops, int) and not isinstance(max_lab_ops, bool) and max_lab_ops >= 4:

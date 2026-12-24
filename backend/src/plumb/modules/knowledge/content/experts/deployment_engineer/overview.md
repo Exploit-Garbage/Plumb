@@ -1,29 +1,30 @@
 ---
-title: "deployment_engineer 书架地图"
-struct: true
+title: "部署专家知识库导览"
+doc_class: "fact"
+owner: "deployment_engineer"
+must_read: false
+source: {kind: "manual", ref: "progressive-disclosure deployment KB overview", at: "2026-12-19"}
+constraints:
+  applies_to:
+    - {kind: "expert_id", match: "eq:deployment_engineer"}
+  prerequisites:
+    - "仅需查找按需解锁文档路径时查阅"
+evidence_required: ["overview_route:"]
+validity: {as_of: "2026-12-19", review_by: "2027-06-19"}
 ---
 
-## 定位
+## 正文
 
-`deployment_engineer` 聚焦最小可用交付：目标产品在 Docker/QEMU 中运行，授权入口可访问，真实账号可登录并交付；仅遇到 license 阻断时按知识库本地解锁并复验。错误密码对照、登录后功能巡检、资源卫生和证书/版本深挖均不是默认准出条件。一次真实访问成功后，不应再为同一身份做凭据解密或反编译；CFR 归 code_restorer 统一准备，不属于部署闭环或部署失败条件。
+本目录遵循**按需解锁（Progressive Disclosure）**：开局仅读 2 篇必读，其余手册仅在命中对应症状时按需加载（单篇均 `<= 4 KB`）。
 
-## 必读
+### 开局必读（2 篇）
+- [facts/deployment_execution_contract.md](facts/deployment_execution_contract.md)：语义 ready 4 条件、唯一 8 字段 `deployment_result.json` 与 `delivery/v3` 控制域边界。
+- [methodology/launch_lifecycle.md](methodology/launch_lifecycle.md)：唯一实例复用/重建、`--ulimit nofile=65536:65536`、并行启动与外层有界 `timeout`。
 
-1. [facts/deployment_execution_contract.md](facts/deployment_execution_contract.md)：最小准出与失败处理。
-2. [methodology/user_login_acceptance.md](methodology/user_login_acceptance.md)：访问契约、实际凭据形态和一次真实访问。
-
-## 出现问题时读取
-
-3. [methodology/launch_lifecycle.md](methodology/launch_lifecycle.md)：启动命令、生命周期、前台阻塞和 QEMU/Docker 等待边界。必读。
-4. [methodology/complete_bootstrap_profile.md](methodology/complete_bootstrap_profile.md)：完整 profile 选择与一次性官方 bootstrap。必读。
-5. [methodology/license_gate_recovery.md](methodology/license_gate_recovery.md)：License/entitlement 阻断入口、登录或核心功能时读取。
-6. [methodology/self_contained_deployment_recovery.md](methodology/self_contained_deployment_recovery.md)：工具、依赖、初始化、生命周期失败时读取。
-7. [methodology/startup_failure_recovery.md](methodology/startup_failure_recovery.md)：启动失败时读取。
-8. [methodology/runtime_compatibility.md](methodology/runtime_compatibility.md)：历史源码/包缺少官方运行时或基础镜像依赖失败时读取。
-9. [methodology/resource_hygiene.md](methodology/resource_hygiene.md)：实例、内存、磁盘和输出膨胀控制。
-10. [methodology/started_unavailable_recovery.md](methodology/started_unavailable_recovery.md)：服务已启动但入口不可用时读取。
-11. [methodology/port_conflict_resolution.md](methodology/port_conflict_resolution.md)：公开端口被占或映射失配时读取。
-12. [methodology/isolated_networking_and_port_publishing.md](methodology/isolated_networking_and_port_publishing.md)：网络、upstream 或映射排障时读取。
-13. [facts/deployment_execution_contract__completion.md](facts/deployment_execution_contract__completion.md)：失败分层和最小记录。
-14. [methodology/deployment_configuration_recovery.md](methodology/deployment_configuration_recovery.md)：配置模板、运行态配置、服务注册与地址拓扑错配时读取。
-15. [facts/deployment_execution_contract.md](facts/deployment_execution_contract.md)：Lead 最终 Delivery 准出硬合同。交付收口前必读。
+### 按需解锁（按症状查阅）
+- **500 / 原生异常 / 黑盒错码 / 正负同错** → [techniques/root_cause_debugging_protocol.md](techniques/root_cause_debugging_protocol.md) · [methodology/startup_failure_recovery.md](methodology/startup_failure_recovery.md)
+- **401 / `Login failed` / 未知账密** → [techniques/credential_acquisition_playbook.md](techniques/credential_acquisition_playbook.md) · [methodology/user_login_acceptance.md](methodology/user_login_acceptance.md)
+- **ABI 缺口 / 基础镜像 / 载体选型** → [methodology/runtime_compatibility.md](methodology/runtime_compatibility.md) · [techniques/applicability_matrix.md](techniques/applicability_matrix.md)
+- **配置/端口角色 / License / 3xx / 完整 Profile** → [methodology/deployment_configuration_recovery.md](methodology/deployment_configuration_recovery.md) · [methodology/license_gate_recovery.md](methodology/license_gate_recovery.md) · [methodology/redirect_acceptance.md](methodology/redirect_acceptance.md) · [methodology/complete_bootstrap_profile.md](methodology/complete_bootstrap_profile.md)
+- **宿主工具参数 / 制品画像 / 资源清理 / 诊断分层 / 常见误判** → [facts/host_tool_discipline.md](facts/host_tool_discipline.md) · [facts/target_deployment_profile.md](facts/target_deployment_profile.md) · [methodology/resource_hygiene.md](methodology/resource_hygiene.md) · [methodology/runtime_prerequisite_recovery.md](methodology/runtime_prerequisite_recovery.md) · [pitfalls/known_misjudgments.md](pitfalls/known_misjudgments.md)
+- **Windows / Linux 细节附录**（仅跨平台特殊命令需查）→ [annex/deployment_execution_contract__linux_windows.md](annex/deployment_execution_contract__linux_windows.md)

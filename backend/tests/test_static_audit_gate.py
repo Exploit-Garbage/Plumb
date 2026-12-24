@@ -205,7 +205,7 @@ class StaticAuditMaterialsBindingTest(unittest.TestCase):
         static_audit = rebound.artifact_contract['static_audit']
         self.assertEqual(static_audit['coverage_policy'], policy['static_audit_coverage'])
         self.assertEqual(static_audit['coverage_policy']['unit'], 'semantic_unit')
-        self.assertIn('ce01-os-command-string',
+        self.assertIn('exec-process-boundary',
                       static_audit['coverage_policy']['required_sub_item_ids'])
         self.assertEqual(static_audit['assigned_baseline_identities'], [
             {'key': 'interfaces', 'identifier': 'if-1'}])
@@ -650,14 +650,10 @@ class StaticAuditGateTest(unittest.TestCase):
                 'coverage_reconciliation.json': json.dumps(reconciliation, ensure_ascii=False)}
 
     CODE_EXEC_SINK_IDS = (
-        'ce01-os-command-string', 'ce02-structured-command-argv',
-        'ce03-external-program-delegate', 'ce04-native-code-eval',
-        'ce05-expression-language', 'ce06-template-engine',
-        'ce07-remote-code-loading', 'ce08-script-engine',
-        'ce09-action-descriptor', 'ce10-job-or-scheduler', 'ce11-plugin-loader',
-        'ce12-custom-dsl', 'ce13-stateful-log-parser', 'ce14-web-server-map-helper',
-        'ce15-configuration-dsl', 'ce16-recovery-script', 'ce17-recursive-shell',
-        'ce18-encoding-normalization',
+        'exec-process-boundary',
+        'exec-eval-boundary',
+        'exec-load-dispatch-boundary',
+        'exec-deferred-boundary',
     )
 
     def code_exec_semantic_work(self):
@@ -758,7 +754,7 @@ class StaticAuditGateTest(unittest.TestCase):
         documents['coverage_reconciliation.json'] = json.dumps(reconciliation)
 
         report_lines = documents['analysis_report.md'].splitlines()
-        first = report_lines.index('### semantic_unit: ce01-os-command-string')
+        first = report_lines.index('### semantic_unit: exec-process-boundary')
         report_lines[first + 2] = 'sinks_reviewed: 2'
         report_lines[first + 3] = 'traced_sinks: 2'
         report_lines[first + 4] = 'excluded_sinks: 0'
@@ -774,7 +770,7 @@ class StaticAuditGateTest(unittest.TestCase):
                 ('p1', 'i2', 'point-p1'), ('p2', 'i3', 'point-p2')):
             point = {
                 'point_id': point_id, 'expert_id': 'vuln_code_exec',
-                'coverage_ids': ['c-ce01-os-command-string'], 'expert_class_state': 'other',
+                'coverage_ids': ['c-exec-process-boundary'], 'expert_class_state': 'other',
                 'baselines': [{'key': 'baseline', 'identifier': interface_id}],
                 'trace_ref': trace_id, 'auth_precondition': 'anonymous',
                 'blocking_controls': [], 'blocking_control_coverage': 'unclear',
@@ -821,7 +817,7 @@ class StaticAuditGateTest(unittest.TestCase):
     def test_code_exec_sink_difference_cannot_disappear(self):
         documents = self.code_exec_semantic_documents()
         report_lines = documents['analysis_report.md'].splitlines()
-        first = report_lines.index('### semantic_unit: ce01-os-command-string')
+        first = report_lines.index('### semantic_unit: exec-process-boundary')
         report_lines[first + 2] = 'sinks_reviewed: 2'
         report_lines[first + 3] = 'traced_sinks: 1'
         documents['analysis_report.md'] = '\n'.join(report_lines) + '\n'
@@ -831,7 +827,7 @@ class StaticAuditGateTest(unittest.TestCase):
     def test_code_exec_excluded_sink_count_must_reconcile(self):
         documents = self.code_exec_semantic_documents()
         report_lines = documents['analysis_report.md'].splitlines()
-        first = report_lines.index('### semantic_unit: ce01-os-command-string')
+        first = report_lines.index('### semantic_unit: exec-process-boundary')
         report_lines[first + 2] = 'sinks_reviewed: 2'
         report_lines[first + 3] = 'traced_sinks: 0'
         report_lines[first + 4] = 'excluded_sinks: 2'
@@ -849,7 +845,7 @@ class StaticAuditGateTest(unittest.TestCase):
         work = self.code_exec_semantic_work()
         documents = self.code_exec_semantic_documents()
         documents['analysis_report.md'] = documents['analysis_report.md'].replace(
-            '"semantic_unit_denominator": 18', '"semantic_unit_denominator":3255')
+            '"semantic_unit_denominator": 4', '"semantic_unit_denominator":3255')
         self.assertIn('report.semantic_unit_mismatch', self.problems(work, documents))
 
     def test_valid_zero_candidate_contract_passes(self):

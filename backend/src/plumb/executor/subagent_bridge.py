@@ -51,15 +51,42 @@ class SubagentBridge:
             raise ValueError('max_children must be a positive integer.')
         self.max_children = max_children
         self._children: dict[str, SubagentHandle] = {}
+        self._settled_children: set[str] = set()
         self._calls: dict[str, dict] = {}
+
+    def _sync_children(self):
+        """Refresh cached child statuses from the runner so completed children release concurrency slots."""
+        peek = getattr(self.runner, 'peek', None)
+        if not callable(peek):
+            return
+        for child_id, handle in list(self._children.items()):
+            if handle.status not in ('queued', 'running'):
+                continue
+            snapshot = peek(child_id)
+            if snapshot is not None:
+                self._children[child_id] = self._coerce(snapshot, handle)
 
     def spawn(self, *, expert_id, prompt):
         self._require_capability()
-        active = sum(handle.status in ('queued', 'running') for handle in self._children.values())
-        if active >= self.max_children:
-            raise ExecutorError('subagent_capacity_exceeded: parent child limit reached.',
-                                diagnostics={'error_kind': 'subagent_capacity_exceeded',
-                                             'max_children': self.max_children})
+        self._sync_children()
+        active_handles = [handle for handle in self._children.values() if handle.status in ('queued', 'running')]
+        if len(active_handles) >= self.max_children:
+            return {
+                'status': 'failed',
+                'code': 'subagent_capacity_exceeded',
+                'error': (
+                    f'subagent_capacity_exceeded: parent child limit ({self.max_children}) reached; '
+                    'wait for or stop an active child before spawning another.'
+                ),
+                'max_children': self.max_children,
+                'active_count': len(active_handles),
+                'active_child_ids': [h.child_id for h in active_handles],
+                'guidance': (
+                    'Call plumb_subagent_wait(child_id=...) or plumb_subagent_stop(child_id=...) '
+                    'on one of active_child_ids to free a concurrency slot before calling '
+                    'plumb_subagent_spawn again.'
+                ),
+            }
         spec = SubagentSpec(
             parent_task_id=self.parent_task_id, parent_session_id=self.parent_session_id,
             parent_agent_id=self.parent_agent_id, expert_id=expert_id, prompt=prompt,
@@ -70,6 +97,7 @@ class SubagentBridge:
         return handle.as_dict()
 
     def list(self):
+        self._sync_children()
         return [handle.as_dict() for handle in self._children.values()]
 
     def call(self, name, arguments=None, *, call_id=None):
@@ -120,19 +148,31 @@ class SubagentBridge:
                             diagnostics={'error_kind': 'subagent_call_inflight'})
 
     def wait(self, child_id):
+        self._sync_children()
         handle = self._owned(child_id)
         if handle.status in ('completed', 'blocked', 'cancelled'):
-            return {**handle.as_dict(), 'replayed': True}
+            if child_id in self._settled_children:
+                return {**handle.as_dict(), 'replayed': True}
+            self._settled_children.add(child_id)
+            return handle.as_dict()
         updated = self._coerce(self.runner.wait(child_id), handle)
         self._children[child_id] = updated
+        if updated.status in ('completed', 'blocked', 'cancelled'):
+            self._settled_children.add(child_id)
         return updated.as_dict()
 
     def stop(self, child_id):
+        self._sync_children()
         handle = self._owned(child_id)
         if handle.status in ('completed', 'blocked', 'cancelled'):
-            return {**handle.as_dict(), 'replayed': True}
+            if child_id in self._settled_children:
+                return {**handle.as_dict(), 'replayed': True}
+            self._settled_children.add(child_id)
+            return handle.as_dict()
         updated = self._coerce(self.runner.stop(child_id), handle)
         self._children[child_id] = updated
+        if updated.status in ('completed', 'blocked', 'cancelled'):
+            self._settled_children.add(child_id)
         return updated.as_dict()
 
     def _require_capability(self):

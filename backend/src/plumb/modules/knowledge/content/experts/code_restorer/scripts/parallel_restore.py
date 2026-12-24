@@ -23,12 +23,25 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from typing import Any
 import zipfile
 
 COVERAGE_CONTRACT = 'restoration-coverage/v3'
 DEDUP_SCHEMA = 'parallel-restore-dedup/v1'
+NESTED_ARCHIVE_SUFFIXES: frozenset[str] = frozenset({
+    '.jar', '.war', '.ear', '.zip', '.apk', '.whl', '.egg', '.nupkg', '.asar',
+    '.tar', '.tgz', '.tbz2', '.txz',
+})
+NESTED_BINARY_SUFFIXES: frozenset[str] = frozenset({
+    '.so', '.dll', '.exe', '.wasm', '.pyc', '.pyo', '.dex', '.dylib',
+})
+P1_PRIORITY_KEYWORDS: tuple[str, ...] = (
+    'web-inf/classes', '.war', 'auth', 'security', 'idcs', 'oauth', 'oidc', 'jwt',
+    'jose', 'saml', 'pki', 'crypto', 'xml', 'parser', 'jdbc', 'task', 'util',
+    'sdo', 'gdal', 'map', 'spatial', 'sgtech', 'broker', 'realm', 'login', 'sso',
+)
 
 STANDARD_RUNTIME_FILENAMES: frozenset[str] = frozenset({
     'rt.jar',
@@ -166,6 +179,200 @@ def _zip_contains_jvm_code(path: Path) -> bool:
     except (OSError, zipfile.BadZipFile):
         return False
     return False
+
+
+def _zip_has_direct_bytecode(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path, 'r') as zf:
+            for name in zf.namelist():
+                if name.lower().endswith(('.class', '.dex')):
+                    return True
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return False
+
+
+def _is_nested_member_interesting(member_name: str) -> bool:
+    lower = member_name.lower()
+    if lower.endswith(('.tar.gz', '.tar.bz2', '.tar.xz')):
+        return True
+    p = PurePosixPath(lower)
+    if p.suffix in NESTED_ARCHIVE_SUFFIXES or p.suffix in NESTED_BINARY_SUFFIXES:
+        return True
+    if '.so.' in p.name:
+        return True
+    return False
+
+
+def _expand_nested_containers(
+    candidates: list[tuple[Path, str, bool]],
+    *,
+    stage_root: Path,
+    max_depth: int = 5,
+    max_total_bytes: int = 2 * 1024 * 1024 * 1024,
+) -> tuple[list[tuple[Path, str, bool]], set[Path], int]:
+    """Recursively unpack nested archives/binaries to a fixed point.
+
+    Returns ``(all_candidates, wrapper_only_containers, expanded_container_count)``.
+    ``wrapper_only_containers`` holds outer containers (e.g. ``.ear`` or wrapper ``.zip``)
+    that contain nested code carriers but zero direct ``.class``/``.dex`` files, so the
+    caller can avoid invoking CFR uselessly on the empty wrapper while still restoring
+    every extracted child carrier.
+    """
+    all_items: list[tuple[Path, str, bool]] = list(candidates)
+    wrapper_only: set[Path] = set()
+    seen_parent_sha: set[str] = set()
+    queue: list[tuple[Path, str, bool, int]] = [(p, rel, om, 0) for p, rel, om in candidates]
+    extracted_bytes = 0
+    expanded_count = 0
+
+    while queue:
+        parent_path, parent_rel, parent_omitted, depth = queue.pop(0)
+        if depth >= max_depth or not parent_path.is_file():
+            continue
+        magic = _read_magic(parent_path, 8)
+        is_zip = magic.startswith(b'PK\x03\x04') or magic.startswith(b'PK\x05\x06')
+        lower_name = parent_path.name.lower()
+        is_tar = (
+            not is_zip
+            and lower_name.endswith(('.tar', '.tgz', '.tar.gz', '.tbz2', '.tar.bz2', '.txz', '.tar.xz'))
+        )
+        if not (is_zip or is_tar):
+            continue
+
+        try:
+            parent_sha = _sha256_file(parent_path)
+        except OSError:
+            continue
+        if parent_sha in seen_parent_sha:
+            continue
+
+        extracted_children: list[tuple[Path, str]] = []
+        has_direct_bytecode = False
+        parent_slug = SAFE_SLUG_RE.sub('_', parent_path.name).strip('_')[:48] or 'container'
+        child_dir = stage_root / f'd{depth}_{parent_slug}_{parent_sha[:8]}'
+
+        if is_zip:
+            try:
+                with zipfile.ZipFile(parent_path, 'r') as zf:
+                    interesting = []
+                    for info in zf.infolist():
+                        if info.is_dir() or info.file_size <= 0:
+                            continue
+                        low = info.filename.lower()
+                        if low.endswith(('.class', '.dex')):
+                            has_direct_bytecode = True
+                        elif _is_nested_member_interesting(info.filename):
+                            interesting.append(info)
+                    if interesting:
+                        seen_parent_sha.add(parent_sha)
+                        expanded_count += 1
+                        for info in interesting:
+                            norm = PurePosixPath(info.filename)
+                            if norm.is_absolute() or '..' in norm.parts:
+                                continue
+                            if extracted_bytes + info.file_size > max_total_bytes:
+                                continue
+                            dest = child_dir.joinpath(*norm.parts)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            if not dest.is_file():
+                                with zf.open(info, 'r') as src, dest.open('wb') as dst:
+                                    shutil.copyfileobj(src, dst)
+                            extracted_bytes += info.file_size
+                            logical_rel = f'{parent_rel}!{norm.as_posix()}'
+                            extracted_children.append((dest.resolve(), logical_rel))
+            except (OSError, zipfile.BadZipFile):
+                continue
+        elif is_tar:
+            try:
+                with tarfile.open(parent_path, 'r:*') as tf:
+                    interesting_t = []
+                    for member in tf.getmembers():
+                        if not member.isfile() or member.size <= 0:
+                            continue
+                        if _is_nested_member_interesting(member.name):
+                            interesting_t.append(member)
+                    if interesting_t:
+                        seen_parent_sha.add(parent_sha)
+                        expanded_count += 1
+                        for member in interesting_t:
+                            norm = PurePosixPath(member.name)
+                            if norm.is_absolute() or '..' in norm.parts:
+                                continue
+                            if extracted_bytes + member.size > max_total_bytes:
+                                continue
+                            dest = child_dir.joinpath(*norm.parts)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            if not dest.is_file():
+                                src_f = tf.extractfile(member)
+                                if src_f is None:
+                                    continue
+                                with src_f, dest.open('wb') as dst:
+                                    shutil.copyfileobj(src_f, dst)
+                            extracted_bytes += member.size
+                            logical_rel = f'{parent_rel}!{norm.as_posix()}'
+                            extracted_children.append((dest.resolve(), logical_rel))
+            except (OSError, tarfile.TarError):
+                continue
+
+        if extracted_children:
+            if not has_direct_bytecode:
+                wrapper_only.add(parent_path.resolve())
+            for child_abs, child_rel in extracted_children:
+                all_items.append((child_abs, child_rel, parent_omitted))
+                queue.append((child_abs, child_rel, parent_omitted, depth + 1))
+
+    return all_items, wrapper_only, expanded_count
+
+
+def _carrier_priority(rel_label: str, kind: str) -> tuple[int, str]:
+    low = rel_label.lower()
+    if kind in ('elf_native', 'wasm'):
+        return (2, low)
+    if any(k in low for k in P1_PRIORITY_KEYWORDS):
+        return (0, low)
+    return (1, low)
+
+
+def _disassemble_native_fallback(
+    carrier_path: Path,
+    carrier_kind: str,
+    out_subdir: Path,
+    timeout_s: float,
+) -> int:
+    """Extract bounded read-only symbols/imports/exports/WAT for native or WASM carriers."""
+    if carrier_kind not in ('elf_native', 'wasm', 'pe_or_managed'):
+        return 0
+    sym_dir = out_subdir / 'native_symbols'
+    wrote = 0
+    cmds: list[tuple[str, list[str]]] = []
+    if carrier_kind == 'wasm':
+        w2w = shutil.which('wasm2wat')
+        if w2w:
+            cmds.append(('module.wat', [w2w, str(carrier_path)]))
+    elif carrier_kind == 'pe_or_managed':
+        objdump = shutil.which('objdump')
+        if objdump:
+            cmds.append(('objdump_headers_disasm.txt', [objdump, '-x', '-d', str(carrier_path)]))
+    elif carrier_kind == 'elf_native':
+        readelf = shutil.which('readelf')
+        nm = shutil.which('nm')
+        if readelf:
+            cmds.append(('readelf_dyn_syms.txt', [readelf, '-d', '-Ws', str(carrier_path)]))
+        elif nm:
+            cmds.append(('nm_dynamic.txt', [nm, '-D', '--defined-only', str(carrier_path)]))
+    for fname, cmd in cmds:
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=min(timeout_s, 15.0), check=False,
+            )
+            if proc.returncode == 0 and (proc.stdout or '').strip():
+                sym_dir.mkdir(parents=True, exist_ok=True)
+                (sym_dir / fname).write_text(proc.stdout[:512 * 1024], encoding='utf-8')
+                wrote += 1
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return wrote
 
 
 def _is_plain_text_sample(path: Path) -> tuple[bool, bool]:
@@ -591,8 +798,10 @@ def _restore_one_unique_carrier(
     auto_tools: dict[str, Any] | None = None,
     omitted_from_list: bool = False,
 ) -> dict[str, Any]:
-    slug_parts = [SAFE_SLUG_RE.sub('_', p).strip('_') or 'unit' for p in PurePosixPath(rel_label).parts]
+    slug_parts = [SAFE_SLUG_RE.sub('_', p).strip('_') or 'unit' for p in PurePosixPath(rel_label.replace('!', '/')).parts]
     rel_stem = '_'.join(slug_parts)
+    if len(rel_stem) > 100:
+        rel_stem = rel_stem[-100:].lstrip('_') or 'unit'
     subdir_name = f'{rel_stem}__{sha256[:8]}'
     out_subdir = src_root / subdir_name
     out_subdir.mkdir(parents=True, exist_ok=True)
@@ -672,6 +881,10 @@ def _restore_one_unique_carrier(
         disassembled = _disassemble_jvm_fallback(
             carrier_path, carrier_kind, out_subdir, (auto_tools or {}).get('javap_bin'), timeout_s
         )
+        if not disassembled and carrier_kind in ('elf_native', 'wasm'):
+            disassembled = _disassemble_native_fallback(
+                carrier_path, carrier_kind, out_subdir, timeout_s
+            )
         reason = (
             f'omitted_from_carrier_list_{carrier_kind}'
             if omitted_from_list
@@ -741,13 +954,17 @@ def _restore_one_unique_carrier(
         return res
 
     stderr_tail = (proc.stderr or proc.stdout or '').strip()[-240:]
+    disassembled_native = False
+    if carrier_kind == 'pe_or_managed' and produced == 0:
+        disassembled_native = bool(_disassemble_native_fallback(carrier_path, carrier_kind, out_subdir, timeout_s))
+        produced = _has_nonempty_restored_files(out_subdir)
     res = {
         'sha256': sha256,
         'status': 'unresolved',
         'output_subdir': subdir_name,
         'file_count': produced,
         'resource_files': resource_files,
-        'disassembled': False,
+        'disassembled': disassembled_native,
         'reason': f'exit_code={proc.returncode}' + (f': {stderr_tail}' if stderr_tail else ''),
     }
     if res['file_count'] > 0:
@@ -810,6 +1027,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help='Do not skip unmodified standard language runtime carriers')
     parser.add_argument('--no-auto-discover', action='store_true',
                         help='Disable automatic discovery of installed lab decompilers/javap')
+    parser.add_argument('--no-recursive-nested', action='store_true',
+                        help='Disable recursive unpacking of nested .ear/.war/.jar/.zip/.tar containers')
+    parser.add_argument('--max-nest-depth', type=int, default=5,
+                        help='Maximum recursive nested archive unpacking depth (default: 5)')
     parser.add_argument('--location', type=Path, default=None,
                         help='Explicit output path for restoration-coverage/v3 location.json')
     parser.add_argument('--dedup-map', type=Path, default=None,
@@ -839,6 +1060,14 @@ def main(argv: list[str] | None = None) -> int:
             carrier_list=args.carrier_list,
             input_root=args.input_root,
         )
+        wrapper_only_containers: set[Path] = set()
+        nested_containers_expanded = 0
+        if not args.no_recursive_nested:
+            candidates, wrapper_only_containers, nested_containers_expanded = _expand_nested_containers(
+                candidates,
+                stage_root=artifact_dir / '_nested_stage',
+                max_depth=max(1, args.max_nest_depth),
+            )
         auto_tools = _auto_discover_tools(
             cfr_jar=args.cfr_jar,
             ilspy_bin=args.ilspy_bin,
@@ -854,6 +1083,15 @@ def main(argv: list[str] | None = None) -> int:
         for abs_path, rel_label, omitted_from_list in candidates:
             if not abs_path.is_file():
                 missing_carriers.append(str(abs_path))
+                continue
+            if abs_path.resolve() in wrapper_only_containers:
+                slug_parts = [SAFE_SLUG_RE.sub('_', p).strip('_') or 'unit' for p in PurePosixPath(rel_label.replace('!', '/')).parts]
+                rel_s = '_'.join(slug_parts)[-90:].lstrip('_') or 'wrap'
+                non_code_archive_resources += _extract_jvm_assembly_resources(
+                    abs_path,
+                    src_dir / (rel_s + '__cfg'),
+                )
+                excluded_carriers.append({'path': str(abs_path), 'reason': 'container_expanded'})
                 continue
             if _matches_exclude_patterns(abs_path, rel_label, args.exclude_pattern or []):
                 excluded_carriers.append({'path': str(abs_path), 'reason': 'excluded_by_pattern'})
@@ -898,7 +1136,11 @@ def main(argv: list[str] | None = None) -> int:
 
         results_by_sha: dict[str, dict[str, Any]] = {}
         if by_sha:
-            max_workers = min(args.workers, len(by_sha))
+            ordered_items = sorted(
+                by_sha.items(),
+                key=lambda kv: _carrier_priority(kv[1]['canonical_rel'], kv[1]['kind']),
+            )
+            max_workers = min(args.workers, len(ordered_items))
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 future_to_sha = {
                     pool.submit(
@@ -915,7 +1157,7 @@ def main(argv: list[str] | None = None) -> int:
                         auto_tools=auto_tools,
                         omitted_from_list=bool(info.get('omitted_from_list')),
                     ): sha
-                    for sha, info in by_sha.items()
+                    for sha, info in ordered_items
                 }
                 for fut in as_completed(future_to_sha):
                     sha = future_to_sha[fut]
@@ -982,6 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
             'resource_extracted_carrier_count': resource_extracted_carriers,
             'disassembled_carrier_count': disassembled_carriers,
             'non_code_resource_count': non_code_skipped,
+            'nested_containers_expanded': nested_containers_expanded,
             'unresolved_by_kind': dict(sorted(unresolved_by_kind.items())),
             'missing_carrier_paths': missing_carriers,
             'entries': dedup_entries,
@@ -1018,6 +1261,7 @@ def main(argv: list[str] | None = None) -> int:
             'excluded_standard_runtime_count': std_skipped,
             'already_readable_source_count': readable_skipped,
             'non_code_resource_count': non_code_skipped,
+            'nested_containers_expanded': nested_containers_expanded,
             'unresolved_by_kind': dict(sorted(unresolved_by_kind.items())),
             'delivery_hint': {
                 'submit_relative_path': f'restored_code/{artifact_id}/location.json',

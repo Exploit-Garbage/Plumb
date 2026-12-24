@@ -17,8 +17,6 @@ constraints:
     - "将宿主端口、容器状态或孤立安装器退出码当成功"
     - "未区分 public entry 与 internal component 端口"
     - "把页面 200 或壳层可达当作用户登录成功"
-  stop_conditions:
-    - "目标形态无法证据化判断，且两种隔离载体均失败 -> blocked"
 evidence_required:
   - "material_kind"
   - "carrier"

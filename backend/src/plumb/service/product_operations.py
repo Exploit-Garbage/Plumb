@@ -1,6 +1,7 @@
 """One production face for Dynamic DAG product research, its scheduler, and learning ledger."""
 
 from plumb.contracts.deployment import deployment_contract
+from plumb.contracts.host_tools import grant_for
 from plumb.contracts.research_experts import append_goal_constraint
 from plumb.kernel import statuses
 from plumb.kernel.execution import finish_stopped_task
@@ -52,6 +53,12 @@ class ProductOperations:
                 self._deployment.register(task_id, contract)
             with self._store.transaction() as store:
                 self._sources.bind(store, task_id, source_receipts or [])
+                grant = grant_for(store, task_id) or {}
+                node_spec = grant.get('node') or {}
+                has_live_lab = (
+                    authorization.get('lab_observation') is None
+                    and bool(node_spec and node_spec.get('allow_setup'))
+                )
                 register_dag_research(
                     store=store,
                     evidence=self._evidence,
@@ -60,7 +67,7 @@ class ProductOperations:
                     manifest=manifest,
                     regime=regime,
                     max_cycles=max_cycles,
-                    has_deployment=(contract is not None),
+                    has_deployment=(contract is not None) or has_live_lab,
                     bootstrap=bootstrap,
                 )
         except (OSError, ValueError) as error:

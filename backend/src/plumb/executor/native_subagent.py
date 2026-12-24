@@ -92,6 +92,12 @@ class NativeAppServerSubagentRunner:
         self._publish(child)
         return {'child_id': thread_id, 'status': child.status}
 
+    def peek(self, child_id):
+        child = self.children.get(child_id)
+        if child is None:
+            return None
+        return self._result(child)
+
     def wait(self, child_id):
         child = self._owned(child_id)
         while child.status in ('queued', 'running'):

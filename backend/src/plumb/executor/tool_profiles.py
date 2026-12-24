@@ -104,33 +104,12 @@ def config_paths(cwd=None, *, include_requirements=True, include_user=True, secr
                          include_requirements=include_requirements, include_user=include_user)
 
 
-def _default_user_home() -> Path | None:
-    try:
-        return Path.home().resolve()
-    except (RuntimeError, OSError):
-        return None
-
-
-def _project_config_parents(directory: Path) -> list[Path]:
-    """Walk project ancestor directories up to the enclosing git root, excluding $HOME."""
-    user_home = _default_user_home()
-    parents: list[Path] = []
-    for parent in (directory, *directory.parents):
-        if user_home is not None and parent == user_home:
-            # $HOME/.codex/config.toml belongs to the default user-home layer, not a project layer.
-            break
-        parents.append(parent)
-        if (parent / '.git').exists():
-            break
-    return parents
-
-
 def _config_paths(cwd, codex_home, *, include_requirements=True, include_user=True):
     paths = [codex_home / 'config.toml', SYSTEM_CONFIG_PATH, Path('/etc/codex/managed_config.toml')]
     if include_requirements:
         paths.append(Path('/etc/codex/requirements.toml'))
     directory = Path(cwd).resolve() if cwd else Path.cwd()
-    paths.extend(parent / '.codex/config.toml' for parent in _project_config_parents(directory))
+    paths.extend(parent / '.codex/config.toml' for parent in (directory, *directory.parents))
     return [path for path in dict.fromkeys(paths) if path.is_file()
             and (include_user or not ignored_user_layer(path, codex_home))]
 
@@ -145,35 +124,27 @@ def config_identity(cwd=None, *, secret_env_names=()):
     return identity
 
 
-def _disabled_mcp_entry(config) -> str:
-    """Build a transport-matched disabled MCP override valid under Codex --strict-config.
-
-    Codex >= 0.166 validates each ``mcp_servers.<name>`` table both when merged with an
-    inherited layer (where mixing ``command`` and ``url`` fails with ``url is not supported
-    for stdio``) and when standalone (where ``{enabled=false}`` without a transport fails
-    with ``invalid transport``). Matching the entry's transport kind satisfies both cases
-    while ``enabled=false`` still prevents connection and tool exposure.
-    """
-    if isinstance(config, dict) and isinstance(config.get('url'), str) and config['url'].strip():
-        return '{url="https://disabled.invalid",enabled=false}'
-    return '{command="/bin/true",enabled=false}'
-
-
 def disabled_mcp_settings(cwd=None, *, ignore_user_config=False, secret_env_names=()):
     paths = config_paths(cwd, include_requirements=False, include_user=not ignore_user_config,
                          secret_env_names=secret_env_names)
     servers = {}
     for path in paths:
-        raw_servers = tomllib.loads(path.read_text()).get('mcp_servers', {})
-        if isinstance(raw_servers, dict):
-            for name, config in raw_servers.items():
-                servers[name] = config
+        for name, spec in (tomllib.loads(path.read_text()).get('mcp_servers') or {}).items():
+            servers[name] = spec if isinstance(spec, dict) else {}
     if not servers:
         return ()
-    entries = ','.join(
-        f'{json.dumps(name)}={_disabled_mcp_entry(servers[name])}' for name in sorted(servers)
-    )
-    return ('mcp_servers={' + entries + '}',)
+    # Partial MCP entries are validated before inherited fields are merged in current
+    # Codex versions. Match each entry's transport (url vs stdio) so Codex does not
+    # reject a merged ``url`` + ``command`` table while ``enabled=false`` blocks connection.
+    parts = []
+    for name in sorted(servers):
+        spec = servers[name]
+        if isinstance(spec.get('url'), str) and spec['url'].strip():
+            stub = '{url="http://127.0.0.1:1/disabled",enabled=false}'
+        else:
+            stub = '{command="/bin/true",enabled=false}'
+        parts.append(json.dumps(name) + '=' + stub)
+    return ('mcp_servers={' + ','.join(parts) + '}',)
 
 
 def binary_identity(executable):

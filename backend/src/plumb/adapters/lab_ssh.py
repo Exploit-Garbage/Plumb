@@ -22,6 +22,8 @@ RECEIPT_DRAIN_AFTER_EXIT_SECONDS = 2.0
 RECEIPT_PROBE_INTERVAL_SECONDS = 30.0
 REMOTE_CANCELLATION_GRACE_SECONDS = 25.0
 MAX_RUNNER_RECEIPT_BYTES = 64 * 1024
+MAX_CAPTURED_HEAD_CHARS = 64 * 1024
+MAX_CAPTURED_TAIL_CHARS = 192 * 1024
 SSH_POOL_IDLE_TTL_SECONDS = 300.0
 SSH_POOL_KEEPALIVE_SECONDS = 30
 SSH_POOL_MAX_CHANNELS_PER_CONN = 6
@@ -518,6 +520,60 @@ def _recover_final_receipt(state, probe, reason):
     return True
 
 
+def _append_captured(state, kind, text, on_output=None):
+    if not text:
+        return
+    caps = state.setdefault('_stream_caps', {})
+    tracker = caps.setdefault(kind, {'head_chars': 0, 'after_head_chars': 0, 'tail': []})
+    head_limit = MAX_CAPTURED_HEAD_CHARS
+    tail_limit = MAX_CAPTURED_TAIL_CHARS
+    if tracker['head_chars'] < head_limit:
+        take = min(len(text), head_limit - tracker['head_chars'])
+        head_piece = text[:take]
+        state[kind].append(head_piece)
+        tracker['head_chars'] += take
+        if on_output:
+            on_output(kind, head_piece)
+        overflow = text[take:]
+    else:
+        overflow = text
+    if overflow:
+        tracker['after_head_chars'] += len(overflow)
+        if tail_limit > 0:
+            if len(overflow) >= tail_limit:
+                tracker['tail'] = [overflow[-tail_limit:]]
+                tracker['tail_chars'] = tail_limit
+            else:
+                tracker['tail'].append(overflow)
+                tracker['tail_chars'] = tracker.get('tail_chars', 0) + len(overflow)
+                while tracker['tail_chars'] > tail_limit and tracker['tail']:
+                    excess = tracker['tail_chars'] - tail_limit
+                    first = tracker['tail'][0]
+                    if len(first) <= excess:
+                        tracker['tail'].pop(0)
+                        tracker['tail_chars'] -= len(first)
+                    else:
+                        tracker['tail'][0] = first[excess:]
+                        tracker['tail_chars'] -= excess
+
+
+def _finalize_captured(state, kind):
+    caps = state.get('_stream_caps') or {}
+    tracker = caps.get(kind)
+    if not tracker or tracker['after_head_chars'] == 0:
+        return ''.join(state[kind])
+    tail_text = ''.join(tracker['tail'])
+    omitted = tracker['after_head_chars'] - len(tail_text)
+    if omitted > 0:
+        total = tracker['head_chars'] + tracker['after_head_chars']
+        notice = (
+            f'\n[... plumb: truncated {omitted} middle chars of {kind} on local receiver '
+            f'({total} chars total; kept first {tracker["head_chars"]} + last {len(tail_text)} chars) ...]\n'
+        )
+        return ''.join(state[kind]) + notice + tail_text
+    return ''.join(state[kind]) + tail_text
+
+
 def _drain(channel, state, on_output):
     activity = False
     for _ in range(16):
@@ -533,9 +589,7 @@ def _drain(channel, state, on_output):
             break
         activity = True
         text = channel.recv_stderr(65536).decode('utf-8', errors='replace')
-        state['stderr'].append(text)
-        if on_output:
-            on_output('stderr', text)
+        _append_captured(state, 'stderr', text, on_output)
     return activity
 
 
@@ -543,9 +597,7 @@ def _frame(frame, state, on_output):
     kind = frame['event']
     if kind in ('stdout', 'stderr'):
         text = state['decoders'][kind].decode(base64.b64decode(frame['data']))
-        state[kind].append(text)
-        if on_output:
-            on_output(kind, text)
+        _append_captured(state, kind, text, on_output)
     elif kind == 'started':
         state['pid'] = frame['pid']
     elif kind in ('finished', 'failed'):
@@ -554,7 +606,9 @@ def _frame(frame, state, on_output):
 
 def _result(state):
     for kind, decoder in state['decoders'].items():
-        state[kind].append(decoder.decode(b'', final=True))
+        tail_piece = decoder.decode(b'', final=True)
+        if tail_piece:
+            _append_captured(state, kind, tail_piece)
     receipt = state['receipt'] or {}
     status = 'cancelled' if receipt.get('cancelled') else 'failed'
     if (not receipt.get('cancelled') and receipt.get('exit_code') == 0
@@ -569,7 +623,7 @@ def _result(state):
         status = 'failed'
         missing_receipt_error = 'Remote execution exceeded its execution deadline.'
     return {'status': status, 'exit_code': receipt.get('exit_code'), 'pid': state['pid'],
-            'stdout': ''.join(state['stdout']), 'stderr': ''.join(state['stderr']),
+            'stdout': _finalize_captured(state, 'stdout'), 'stderr': _finalize_captured(state, 'stderr'),
             'cleanup_confirmed': receipt.get('cleanup_confirmed', False),
             'error': state.get('transport_error') or receipt.get('error') or missing_receipt_error,
             'cleanup_scope': 'command_process_group', 'runner_receipt': receipt,

@@ -269,19 +269,231 @@ def _serialize_index_csv(rows: list[dict[str, str]]) -> str:
     return buf.getvalue()
 
 
-def process_chains(jsonl_path: Path | None, out_dir: Path) -> dict[str, Any]:
+def _active_ready_registry_points(registry_path: Path | None) -> list[str]:
+    """Return active & chain-ready point_ids from validated_vulnerability_registry.csv."""
+    if registry_path is None or not registry_path.is_file():
+        return []
+    points: list[str] = []
+    with registry_path.open(encoding='utf-8', newline='') as handle:
+        for row in csv.DictReader(handle):
+            state = str(row.get('row_state') or '').strip().lower()
+            ready = str(row.get('chain_readiness') or '').strip().lower()
+            pid = str(row.get('point_id') or '').strip()
+            if state == 'active' and ready == 'ready' and pid and pid not in points:
+                points.append(pid)
+    return points
+
+
+_PROBE_RECEIPT_RE = re.compile(r'\b(?:host-observation|lab)-\d+\b', re.IGNORECASE)
+_SYNTAX_ONLY_FALSIFY_RE = re.compile(
+    r'^(?:[^a-zA-Z0-9]*)(?:syntax error|parse error|invalid syntax|ora-03048|ora-00933|ora-00936|400 bad request)\b',
+    re.IGNORECASE,
+)
+
+
+def _validate_no_chain_probing_ledger(
+    active_points: list[str],
+    probing_ledger: Path | None,
+    *,
+    explicit_ledger_requested: bool = False,
+) -> list[dict[str, str]]:
+    """Enforce empirical symmetry without forcing wasteful replay of every low-value point.
+
+    1. Whenever a probing ledger is explicitly passed or discovered on disk, ALWAYS parse,
+       validate (real runtime receipts, observed capability census, non-syntax-only blocker),
+       and render its entries — even when running on a remote host where the controller-local
+       validated_vulnerability_registry.csv is not co-located.
+    2. When active_points is non-empty, additionally require the ledger to exist and cover
+       at least one active registry point.
+    """
+    if probing_ledger is None or not probing_ledger.is_file():
+        if active_points or explicit_ledger_requested:
+            detail = (
+                f'active validated_vulnerability_registry.csv contains {len(active_points)} ready point(s) '
+                f'({", ".join(active_points[:5])})'
+                if active_points else f'--probing-ledger path does not exist: {probing_ledger}'
+            )
+            raise ChainDeliveryError(
+                f'Refusing zero-probe no-chain delivery ({detail}): '
+                'supply --probing-ledger work/domain_probing_ledger.jsonl with real runtime probing '
+                'evidence (closure_evidence_ref, runtime_capability_census, falsification_reason).'
+            )
+        return []
+    entries: list[dict[str, str]] = []
+    active_set = set(active_points)
+    covered_points: set[str] = set()
+    with probing_ledger.open(encoding='utf-8') as handle:
+        for line_no, raw in enumerate(handle, 1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ChainDeliveryError(f'{probing_ledger}:{line_no}: invalid JSON: {exc}') from exc
+            if not isinstance(obj, dict):
+                raise ChainDeliveryError(f'{probing_ledger}:{line_no}: record must be a JSON object')
+            pids = _string_list(obj.get('point_ids') or obj.get('point_id'))
+            if not pids:
+                raise ChainDeliveryError(f'{probing_ledger}:{line_no}: point_id / point_ids required')
+            refs = _string_list(obj.get('closure_evidence_ref') or obj.get('runtime_probe_evidence_refs') or obj.get('evidence_refs'))
+            if not any(_PROBE_RECEIPT_RE.search(r) for r in refs):
+                raise ChainDeliveryError(
+                    f'{probing_ledger}:{line_no}: closure_evidence_ref / runtime_probe_evidence_refs '
+                    'must include at least one real runtime receipt (host-observation-* or lab-*)'
+                )
+            census = obj.get('runtime_capability_census')
+            census_text = (json.dumps(census, ensure_ascii=False) if isinstance(census, (dict, list))
+                           else str(census or '').strip())
+            if len(census_text) < 8:
+                raise ChainDeliveryError(
+                    f'{probing_ledger}:{line_no}: runtime_capability_census must record real observed runtime facts'
+                )
+            reason = str(obj.get('falsification_reason') or '').strip()
+            if len(reason) < 8:
+                raise ChainDeliveryError(
+                    f'{probing_ledger}:{line_no}: falsification_reason must state the concrete runtime blocker'
+                )
+            if _SYNTAX_ONLY_FALSIFY_RE.search(reason) and not re.search(
+                r'(priv|permission|role|sandbox|allowlist|whitelist|403|denied|forbid|read-only|权限|角色|沙箱|白名单)',
+                reason,
+                re.IGNORECASE,
+            ):
+                raise ChainDeliveryError(
+                    f'{probing_ledger}:{line_no}: syntax/parse error alone is not a valid capability '
+                    'falsification_reason; fix probe grammar or document the observed policy/privilege boundary'
+                )
+            domain = str(obj.get('runtime_domain') or obj.get('target_domain') or 'runtime').strip()
+            if active_set:
+                covered_points.update(p for p in pids if p in active_set)
+            entries.append({
+                'point_ids': ', '.join(pids),
+                'domain': domain,
+                'refs': ', '.join(refs[:4]),
+                'census': census_text[:180],
+                'reason': reason[:180],
+            })
+    if not entries:
+        raise ChainDeliveryError(
+            f'{probing_ledger}: probing ledger is empty; record at least one concrete runtime probing entry.'
+        )
+    if active_set and not covered_points:
+        raise ChainDeliveryError(
+            f'{probing_ledger}: must record at least one concrete runtime probing entry covering '
+            f'an active registry point ({", ".join(active_points[:5])})'
+        )
+    return entries
+
+
+def _build_no_chain_report_md(probing_entries: list[dict[str, str]]) -> str:
+    if not probing_entries:
+        return _build_report_md([], 0)
+    lines = [
+        '# Attack Chain Analysis Report',
+        '',
+        '- Conclusion: `no-chain` (empirically falsified after runtime domain probing)',
+        '- Total chains: `0`',
+        f'- Probed domain records: `{len(probing_entries)}`',
+        '',
+        '| Active Points | Runtime Domain | Evidence Refs | Observed Capability Census | Falsification Reason |',
+        '|---|---|---|---|---|',
+    ]
+    for e in probing_entries:
+        lines.append(
+            f"| `{e['point_ids']}` | `{e['domain']}` | `{e['refs']}` | "
+            f"{e['census'].replace('|', '/')} | {e['reason'].replace('|', '/')} |"
+        )
+    lines.append('')
+    return '\n'.join(lines)
+
+
+def _discover_default_registry(explicit: Path | None) -> Path | None:
+    if explicit is not None:
+        return explicit
+    sess_dir = os.environ.get('PLUMB_SESSION_DIR')
+    if sess_dir:
+        cand = Path(sess_dir) / 'inputs' / 'validated_vulns' / 'validated_vulnerability_registry.csv'
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _discover_default_probing_ledger(explicit: Path | None, jsonl_path: Path | None) -> Path | None:
+    if explicit is not None:
+        return explicit
+    work_dir = os.environ.get('PLUMB_SESSION_WORK')
+    if work_dir:
+        cand = Path(work_dir) / 'domain_probing_ledger.jsonl'
+        if cand.is_file():
+            return cand
+    if jsonl_path is not None:
+        cand = jsonl_path.parent / 'domain_probing_ledger.jsonl'
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _discover_default_state_graph(explicit: Path | None, jsonl_path: Path | None) -> Path | None:
+    if explicit is not None:
+        return explicit
+    work_dir = os.environ.get('PLUMB_SESSION_WORK')
+    if work_dir:
+        cand = Path(work_dir) / 'state_graph.json'
+        if cand.is_file():
+            return cand
+    if jsonl_path is not None:
+        cand = jsonl_path.parent / 'state_graph.json'
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _stage_state_graph(state_graph: Path | None, out_dir: Path) -> bool:
+    if state_graph is None or not state_graph.is_file():
+        return False
+    try:
+        doc = json.loads(state_graph.read_text(encoding='utf-8'))
+    except Exception as exc:
+        raise ChainDeliveryError(f'{state_graph}: invalid state_graph.json: {exc}') from exc
+    if not isinstance(doc, dict):
+        raise ChainDeliveryError(f'{state_graph}: state_graph.json must be a JSON object')
+    _atomic_write_text(
+        out_dir / 'state_graph.json',
+        json.dumps(doc, ensure_ascii=False, indent=2) + '\n',
+    )
+    return True
+
+
+def process_chains(
+    jsonl_path: Path | None,
+    out_dir: Path,
+    *,
+    registry_path: Path | None = None,
+    probing_ledger: Path | None = None,
+    state_graph: Path | None = None,
+) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     chains_root = out_dir / 'chains'
+    resolved_registry = _discover_default_registry(registry_path)
+    resolved_ledger = _discover_default_probing_ledger(probing_ledger, jsonl_path)
+    resolved_graph = _discover_default_state_graph(state_graph, jsonl_path)
 
     if jsonl_path is None or not jsonl_path.exists():
+        active_pts = _active_ready_registry_points(resolved_registry)
+        probed = _validate_no_chain_probing_ledger(
+            active_pts, resolved_ledger, explicit_ledger_requested=probing_ledger is not None,
+        )
         _atomic_write_text(out_dir / 'chain_index.csv', _serialize_index_csv([]))
-        _atomic_write_text(out_dir / 'attack_chain_report.md', _build_report_md([], 0))
+        _atomic_write_text(out_dir / 'attack_chain_report.md', _build_no_chain_report_md(probed))
+        graph_saved = _stage_state_graph(resolved_graph, out_dir)
         return {
             'ok': True,
             'conclusion': 'no-chain',
             'chain_count': 0,
             'complete_chain_count': 0,
             'deduplicated_variants': 0,
+            'probed_domain_records': len(probed),
+            **({'state_graph_saved': True} if graph_saved else {}),
         }
 
     if not jsonl_path.is_file():
@@ -302,14 +514,21 @@ def process_chains(jsonl_path: Path | None, out_dir: Path) -> dict[str, Any]:
             raw_records.append((line_no, obj))
 
     if not raw_records:
+        active_pts = _active_ready_registry_points(resolved_registry)
+        probed = _validate_no_chain_probing_ledger(
+            active_pts, resolved_ledger, explicit_ledger_requested=probing_ledger is not None,
+        )
         _atomic_write_text(out_dir / 'chain_index.csv', _serialize_index_csv([]))
-        _atomic_write_text(out_dir / 'attack_chain_report.md', _build_report_md([], 0))
+        _atomic_write_text(out_dir / 'attack_chain_report.md', _build_no_chain_report_md(probed))
+        graph_saved = _stage_state_graph(resolved_graph, out_dir)
         return {
             'ok': True,
             'conclusion': 'no-chain',
             'chain_count': 0,
             'complete_chain_count': 0,
             'deduplicated_variants': 0,
+            'probed_domain_records': len(probed),
+            **({'state_graph_saved': True} if graph_saved else {}),
         }
 
     jsonl_base = jsonl_path.parent.resolve()
@@ -472,6 +691,7 @@ def process_chains(jsonl_path: Path | None, out_dir: Path) -> dict[str, Any]:
         out_dir / 'attack_chain_report.md',
         _build_report_md(final_rows, dedup_count),
     )
+    graph_saved = _stage_state_graph(resolved_graph, out_dir)
 
     return {
         'ok': True,
@@ -479,6 +699,7 @@ def process_chains(jsonl_path: Path | None, out_dir: Path) -> dict[str, Any]:
         'chain_count': len(final_rows),
         'complete_chain_count': len(active_complete_ids),
         'deduplicated_variants': dedup_count,
+        **({'state_graph_saved': True} if graph_saved else {}),
     }
 
 
@@ -488,13 +709,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help='Input JSONL of verified chains (missing/empty emits no-chain)')
     parser.add_argument('--out-dir', required=True, type=Path,
                         help='Session output directory (writes chain_index.csv, report, chains/*)')
+    parser.add_argument('--registry', type=Path, default=None,
+                        help='Optional validated_vulnerability_registry.csv for active-point symmetry check')
+    parser.add_argument('--probing-ledger', type=Path, default=None,
+                        help='Runtime probing ledger JSONL (always validated and rendered when present)')
+    parser.add_argument('--state-graph', type=Path, default=None,
+                        help='Optional state_graph.json checkpoint for multi-wave chain continuation')
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        outcome = process_chains(args.from_jsonl, args.out_dir.resolve())
+        outcome = process_chains(
+            args.from_jsonl,
+            args.out_dir.resolve(),
+            registry_path=args.registry,
+            probing_ledger=args.probing_ledger,
+            state_graph=args.state_graph,
+        )
         print(json.dumps(outcome, ensure_ascii=False, indent=2))
         return 0
     except (ChainDeliveryError, OSError) as exc:

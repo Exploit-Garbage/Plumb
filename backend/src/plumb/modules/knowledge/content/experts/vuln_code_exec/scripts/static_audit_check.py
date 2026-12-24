@@ -23,24 +23,10 @@ STATE_RESULTS = {
 }
 ALL_RESULTS = {'candidate', 'refuted', 'not_applicable', 'unresolved'}
 SEMANTIC_UNIT_IDS = (
-    'ce01-os-command-string',
-    'ce02-structured-command-argv',
-    'ce03-external-program-delegate',
-    'ce04-native-code-eval',
-    'ce05-expression-language',
-    'ce06-template-engine',
-    'ce07-remote-code-loading',
-    'ce08-script-engine',
-    'ce09-action-descriptor',
-    'ce10-job-or-scheduler',
-    'ce11-plugin-loader',
-    'ce12-custom-dsl',
-    'ce13-stateful-log-parser',
-    'ce14-web-server-map-helper',
-    'ce15-configuration-dsl',
-    'ce16-recovery-script',
-    'ce17-recursive-shell',
-    'ce18-encoding-normalization',
+    'exec-process-boundary',
+    'exec-eval-boundary',
+    'exec-load-dispatch-boundary',
+    'exec-deferred-boundary',
 )
 SEMANTIC_REPORT_FIELDS = ('sweep_scope', 'sinks_reviewed', 'traced_sinks',
                           'excluded_sinks', 'trace_orphans', 'conclusion')
@@ -109,7 +95,9 @@ def _negative_semantics(snapshot, rows):
                 f'Row {index} / {coverage_id} needs a concrete handler/action-specific negative reason; '
                 'a generic group enumeration is not enough.',
                 pointer='class_reason'))
-        if any(term in lowered for term in AUTH_REFUTATION_TERMS):
+        if any(term in lowered for term in AUTH_REFUTATION_TERMS) and not re.search(
+            r'\bnot\s+(?:a\s+|as\s+)?refutation\b|\brecorded\s+only\s+as\b', lowered
+        ):
             problems.append(problem(
                 'expert.auth_as_refutation', 'coverage_matrix.csv',
                 f'Row {index} / {coverage_id} records access control semantics as a negative result. '
@@ -754,3 +742,55 @@ def check(snapshot):
             problems.extend(_execution_identity_semantics(point_id, point_state, point))
             problems.extend(_request_semantics(point_id, point, documents))
     return problems
+
+
+def _load_out_dir_snapshot(out_dir):
+    import csv
+    from pathlib import Path
+
+    root = Path(out_dir)
+    rows = []
+    matrix_path = root / 'coverage_matrix.csv'
+    if matrix_path.is_file():
+        with matrix_path.open(encoding='utf-8') as handle:
+            for row in csv.DictReader(handle):
+                for list_key in ('point_ids', 'gap_ids', 'evidence_refs'):
+                    raw = (row.get(list_key) or '').strip()
+                    if raw.startswith('['):
+                        try:
+                            row[list_key] = json.loads(raw)
+                        except json.JSONDecodeError:
+                            pass
+                rows.append(row)
+    reconcil = {}
+    rec_path = root / 'coverage_reconciliation.json'
+    if rec_path.is_file():
+        reconcil = json.loads(rec_path.read_text(encoding='utf-8'))
+    points, documents = {}, {}
+    for path in sorted(root.rglob('*')):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding='utf-8', errors='replace')
+        documents[rel] = text
+        if rel.startswith('points/') and rel.endswith('/point.json'):
+            points[path.parent.name] = json.loads(text)
+    return {
+        'expert_id': 'vuln_code_exec',
+        'rows': rows,
+        'groups': reconcil.get('groups') or [],
+        'points': points,
+        'documents': documents,
+        'coverage_policy': {'version': 1, 'unit': 'semantic_unit', 'required_sub_item_ids': list(SEMANTIC_UNIT_IDS)},
+    }
+
+
+if __name__ == '__main__':
+    import sys
+
+    if len(sys.argv) < 2:
+        print(json.dumps({'ok': False, 'error': 'usage: static_audit_check.py <out_dir>'}))
+        sys.exit(2)
+    issues = check(_load_out_dir_snapshot(sys.argv[1]))
+    print(json.dumps({'ok': not issues, 'problem_count': len(issues), 'problems': issues}, ensure_ascii=False, indent=2))
+    sys.exit(0 if not issues else 1)

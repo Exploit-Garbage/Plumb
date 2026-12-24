@@ -10,20 +10,15 @@ module_map: ["static_analysis"]
 toolbox_allow: ["*"]
 subagents: true
 forbidden: ["cross_class_verdict", "write_kb", "modify_evidence_store_directly", "self_declare_achieved", "read_other_expert_kb"]
-static_audit_coverage: {"version": 1, "unit": "semantic_unit", "required_sub_item_ids": ["ce01-os-command-string", "ce02-structured-command-argv", "ce03-external-program-delegate", "ce04-native-code-eval", "ce05-expression-language", "ce06-template-engine", "ce07-remote-code-loading", "ce08-script-engine", "ce09-action-descriptor", "ce10-job-or-scheduler", "ce11-plugin-loader", "ce12-custom-dsl", "ce13-stateful-log-parser", "ce14-web-server-map-helper", "ce15-configuration-dsl", "ce16-recovery-script", "ce17-recursive-shell", "ce18-encoding-normalization"]}
+static_audit_coverage: {"version": 1, "unit": "semantic_unit", "required_sub_item_ids": ["exec-process-boundary", "exec-eval-boundary", "exec-load-dispatch-boundary", "exec-deferred-boundary"]}
 exit_gate:
   id: "gate-vuln_code_exec"
   items:
-    - {id: "g1", assert: "候选四问闭环：入口、可控参数、执行原语、触发条件", check_kind: "manual", source_doc: "experts/vuln_code_exec/methodology/investigation_protocol"}
-    - {id: "g2", assert: "候选含 sink(file:line)与污点链；同类多调用点分别拆点", check_kind: "evidence_ref", source_doc: "experts/vuln_code_exec/methodology/investigation_protocol"}
-    - {id: "g3", assert: "ce01..ce18 覆盖闭合（一方调用方穷尽，禁三方库误否与刷表）", check_kind: "schema", source_doc: "experts/vuln_code_exec/methodology/investigation_protocol"}
-    - {id: "g4", assert: "verification_spec 交 dynamic_prober（静态即可报 met）；禁发攻击请求", check_kind: "manual", source_doc: "experts/vuln_code_exec/techniques/applicability_matrix"}
-    - {id: "g5", assert: "权限/CSRF 只记触发条件，禁作筛除；不判越权", check_kind: "manual", source_doc: "experts/vuln_code_exec/pitfalls/known_misjudgments"}
-    - {id: "g6", assert: "引擎归属三证据齐（名与版本、方言、拦截/净化器落点）", check_kind: "evidence_ref", source_doc: "experts/vuln_code_exec/techniques/applicability_matrix"}
-    - {id: "g7", assert: "候选按共享六件套拆点，绑定参数/原语/污点/执行身份/触发条件", check_kind: "schema", source_doc: "common/contract/vuln_per_point_audit"}
-    - {id: "g8", assert: "外部可写 action/job/plugin/schedule/restore descriptor 闭合写+读侧；无则记排除", check_kind: "schema", source_doc: "experts/vuln_code_exec/methodology/investigation_protocol"}
-    - {id: "g9", assert: "日志解析/Web map-helper/配置 DSL/恢复脚本/递归 shell 闭合全链；排除证不重解析", check_kind: "schema", source_doc: "experts/vuln_code_exec/methodology/stateful_shell_sources"}
-    - {id: "gz", assert: "打包与 preflight 0 错并暂存即报 met，顶层 status=complete，禁自封 achieved", check_kind: "manual", source_doc: "experts/vuln_code_exec/pitfalls/known_misjudgments"}
+    - {id: "g1", assert: "4 边界经单脚本总账、失败桩三阶还原与 Subagent 并行核查，全槽追源且账实守恒（禁 4×1），暂存 coverage_matrix.csv、coverage_reconciliation.json、analysis_report.md", check_kind: "schema", semantic_review_required: false, source_doc: "experts/vuln_code_exec/methodology/investigation_protocol"}
+    - {id: "g2", assert: "有 candidate 按六件套拆点（sink.location、污点链、controlled_inputs、execution_identity 三证据与 request*.burp）；无报 not_applicable", check_kind: "evidence_ref", applicability: "conditional", semantic_review_required: false, source_doc: "common/contract/vuln_per_point_audit"}
+    - {id: "g3", assert: "能力与权限正交：即使 goal 写未授权，登录/admin/CSRF/bind/开关仅记 auth_precondition/blocking_controls，禁否证；禁发包", check_kind: "manual", semantic_review_required: false, source_doc: "experts/vuln_code_exec/pitfalls/known_misjudgments"}
+    - {id: "g4", assert: "有 candidate 交 verification_spec 给 dynamic_prober（静态即 met）；无报 not_applicable", check_kind: "manual", applicability: "conditional", semantic_review_required: false, source_doc: "experts/vuln_code_exec/techniques/applicability_matrix"}
+    - {id: "gz", assert: "QA 完 refuted 反证、打包 0 错暂存、缺口与跨边界 handoff_exposure 入 open_items 即 met，status=complete，external_input_requests=[] 且 runtime_prerequisite_gaps=[]；禁自封 achieved", check_kind: "manual", semantic_review_required: false, source_doc: "experts/vuln_code_exec/pitfalls/known_misjudgments"}
 budget_default: {rounds: 16, tokens: 600000, wall_clock_s: 5400, cost_usd: 12.0}
 sandbox: "read-write"
 io_contract_ref: "expert_io_contracts.md §4.5/vuln_code_exec"
@@ -31,37 +26,24 @@ kb_policy:
   b_class_isolation: false
   annex_default: "deny"
   must_read_extra: []
-  reading_order_hint: ["experts/vuln_code_exec/pitfalls/known_misjudgments"]
+  reading_order_hint: []
   cross_link_allow: ["dynamic_prober", "api_extractor"]
 ---
 
-## 目标与铁律（`<= 90 min`；`max_children=5` 按波 `wait`，`wait`/`close` 原样传 `spawn` 返回 ID）
+## 4 道服务端执行边界（仅服务端/宿主进程，禁浏览器 XSS；无内置脚本）
 
-穷尽代码/脚本/表达式/模板/动态加载/命令执行入口（`ce01..ce18`）。**本地用 `plumb_session_read`；远端用 `$W="$PLUMB_SESSION_WORK"` 绝对路径（禁相对 `work/`）**。
-- **权限铁律**：登录/admin/CSRF/Filter/内网 bind **禁筛除候选**，只记 `auth_precondition`/`blocking_controls`；禁发目标请求，交 `dynamic_prober`。
-- **反早停**：18 单元为分母**非上限**；同类多一方调用点（同步入口 + 持久化/工作流执行器）**必分别拆点**，禁早停、禁只看三方库判 `not_applicable`。
+1. **`exec-process-boundary`（进程与参数）**：外部进程/Shell/解释器/工具/钩子（**无 Shell ≠ 安全**——缺 `--`/前导 `-` 或参数入次级求值槽即候选；查环境/路径、`<0x20` 与递归 Shell）。
+2. **`exec-eval-boundary`（求值与编译）**：脚本/规则/表达式/服务端模板/DSL 及**DB/计算引擎内嵌脚本、UDF/存储过程与驱动钩子**（区分求值体 vs 数据；实证沙箱逃生图；查全量一方调用方）。
+3. **`exec-load-dispatch-boundary`（装载与派发）**：可控路径/标识/URI 加载或派发模块/库/插件/类/远程对象/函数（含 JNI/FFI 原生库；查逃逸与白名单）。
+4. **`exec-deferred-boundary`（持久化二阶）**：写 DB/配置/规则/模板/插件/任务/恢复包/日志，再由他处/后台/重载送边界 1–3（读写闭合，`stateful` 双 `.burp`）。
 
-## 四段正交多 Subagent 流（见 `docs/pitfalls/known_misjudgments.md`）
+## 4 公理 + 强制 Subagent 三波流（`max_children=5`）
 
-0. **Wave 0（1 键分片摸排）**：`plumb_session_read` 读 `taskpack.json`、`inputs/_index.json`、`docs/pitfalls/known_misjudgments.md`（`<= 5` 次），写 `$W/taskpack_anchor.json`。下发 `docs/scripts/code_exec_recon.py`（`$RECON`）跑 `python3 "$RECON" --interfaces <iface> --extracted <tree> --code <src> --out-dir "$W/recon"`，产出 5 份**去重零截断** `cluster_w2_1..5.json`，读 `recon_summary.md`（禁发 `archive_extract*`）。
-1. **Wave 1（2 路分片建账，`<= 25` 调用/路、`<= 5 min`；全 `wait` 后进 Wave 2）**：基于 `$W/recon/cluster_w2_1..5.json`（`expert_id="vuln_code_exec"`，**按簇分片写 `$W/`，禁写单文件巨表、禁抽样截断、禁写 `$PLUMB_SESSION_OUT`**）：
-   - `W1-1`（→ `$W/w1_sink_index.md` + `$W/w1_sink_w2_1..5.md`）：不重抄全量，只按簇补写关键包装器/Command/Builder/Executor 上游调用方；
-   - `W1-2`（→ `$W/w1_engines_and_descriptors.md`）：固化引擎三证据（名与版本/方言/拦截器，`g6`）与描述符/调度/插件/Web helper/恢复脚本（`g8/g9`）。
-2. **Wave 2（5 路按分片深审，`<= 35` 调用/路、`<= 15 min`；全 `wait` 后进 Wave 3）**：**每路只读本簇 `$W/recon/cluster_w2_k.json` + `$W/w1_sink_w2_k.md`** 穷尽一方调用点（限写 `$W/w2_<cluster>/result.json`，**禁写 `$PLUMB_SESSION_OUT` `.jsonl` 或 >1 MB 临时文件**，交 `{cluster, units, candidates, exclusions, gaps}`）：
-   - `W2-1`（`w2_1`：`ce01,ce02,ce03,ce17`）：OS 命令串、argv 参数注入、外部 delegate、递归 shell；
-   - `W2-2`（`w2_2`：`ce05,ce06,ce18`）：表达式、模板、解码归一化链（**引擎在位必全搜一方调用方，禁看三方库判负**；覆同步与“先写后算”）；
-   - `W2-3`（`w2_3`：`ce04,ce07,ce08`）：脚本引擎、原生求值、动态/远程类加载（**同类多入口必拆多点，禁吞同类**）；
-   - `W2-4`（`w2_4`：`ce09,ce10,ce11,ce12`+`g8`）：action/job/schedule/plugin/自定义 DSL 写+读闭合；
-   - `W2-5`（`w2_5`：`ce13,ce14,ce15,ce16`+`g9`）：日志解析、Web map-helper、配置 DSL、恢复脚本。
-3. **Wave 3（`W3-QA` → 至多 1 轮补派 → 打包预检提交）**：
-   - 汇总 `$W/audit_draft.json`（先 `python3 "$PKG" --print-schema` 核字段）：`class_state` 仅 6 值（`script_eval|command_construct|template_injection|expression_eval|native_exec|other`，`not_applicable` 配 `other`，**禁 `condition_blocked`/`null`**）；每点齐 `controlled_inputs`（`request_locator` 现于 `request*.burp`）、`execution_identity` 三证据、`stateful` 配双 `.burp`；一行一组 `group-<coverage_id>`，同单元多点全挂 `point_ids`。
-   - **必派 `W3-QA`（`<= 25` 调用）**：逐簇对照 `$W/recon/cluster_w2_1..5.json` 与 `$W/w1_sink_index.md` 查①漏拆②三方库误否③刷表④认证筛候选⑤枚举与计数守恒；有漏且 `< 65 min` 补派至多 1 轮（`<= 2` 路、`<= 30` 调用/路）。
-   - **打包 + preflight（禁手拼）**：清 `$PLUMB_SESSION_OUT`，下发 `common/scripts/package_static_audit.py`（`$PKG`）与 `docs/scripts/static_audit_check.py`（`$CHK`），依次跑：
-     `python3 "$PKG" --draft "$W/audit_draft.json" --taskpack "$W/taskpack_anchor.json" --expert-id vuln_code_exec --out-dir "$PLUMB_SESSION_OUT" --envelope-hint "$W/delivery_envelope_hint.json"`
-     `python3 "$RECON" --preflight-out "$PLUMB_SESSION_OUT" --checker "$CHK"`
-   - `ok=true` 后写 `$PLUMB_SESSION_OUT/artifact_batch_plan.json` 调 `plumb_artifact_submit_batch`（无则逐路径提交），仅输出紧凑 Delivery JSON（`status="complete"`，`artifacts=[]`，`artifact_refs=[...]`，覆 `g1..g9,gz`）。
+- **公理 1 · 三阶表示层保真**：读全才准 `refuted`。独立扫一方失败桩，落于边界/可达类**禁 `refuted`**：① **按需异构反编译**（探 `$PATH` 与 `/opt/plumb/preparation-tools/` 另一高阶反编译器还原失败单文件至 `$W/re_decompiled/`）；② **脚本提取低阶**（高阶均败/原生体用脚本析字节码/IL/反汇编实参槽，禁肉眼扫）；③ 载体物理缺失标 `unresolved`。
+- **公理 2 · 全槽追源 × 跨边界克制交接**：**禁按名挑参**，追穿 Sink **全部非常量实参槽**（含 builder 复合串）并按次级语法反证；若可控输入进入外部二进制/JNI 但无 OS Shell 注入，仅对有确凿坐标的跨类面在 `open_items` 记精简 `handoff_exposure[<expert_id>]: <file:line->binary> — <入参源与初步风险>`（宁缺毋滥，禁泛泛套话）。
+- **公理 3 · 归属分层 × 权限正交**：先剥三方库压向「一方 ∪ 同厂商 ∪ 伴生」；**哪怕 `goal` 写未授权，登录/admin/CSRF/开关后执行面平等立项**（权限记 `auth_precondition`/`blocking_controls`）。
+- **公理 4 · 账实守恒**：`audit_draft.json` 逐 Sink 入账并回填 `semantic_unit_summaries` 真实计数（**禁 4×1 合并致 `sinks_reviewed: 1`**）。
 
-## 返工与受限补交纪律
-
-- 打回读 `context/rework/summary.json` 修正，重跑打包与 preflight 并本会话重新暂存，禁复用旧 `staged-artifact-*`/`host-observation-*`；
-- 最终回复必为 Delivery JSON（禁 `{}`/文本）；缺核心输入报 `partial`/`blocked`，禁自封 `achieved`。
+0. **Wave 0 · 单脚本建账 + 异构还原**：读 `taskpack.json` 与 `inputs/_index.json`，写 `$W="$PLUMB_SESSION_WORK"/taskpack_anchor.json`。**1 个 Python 脚本（`<=120s`）**产 `$W/ledger_b1..b4.json` + `$W/ledger_unreadable.json`，**调异构反编译器还原一方失败文件至 `$W/re_decompiled/` 回扫 4 边界**。
+1. **Wave 1 · 并行 Subagent 深审**：主 Agent 禁串行翻源码；用 `plumb_subagent_spawn` 派 4–5 路子 Agent 包干 4 边界 + `$W/re_decompiled/`，全部 `plumb_subagent_wait` 后汇总 `$W/w1_<slice>.json`。
+2. **Wave 2 · QA 攻 `refuted` + 打包**：跑 `--print-schema` 写 `$W/audit_draft.json`（逐 Sink 入账 + `semantic_unit_summaries` 计数 + `execution_identity`）；派 `QA` 攻 `refuted`（查未重反编译、漏复合实参槽、权限误筛与计数守恒，有漏补 1 轮）。打包 `$PLUMB_SESSION_OUT`（`class_state`：`script_eval|command_construct|template_injection|expression_eval|native_exec|other`，`not_applicable` 配 `other`；`findings.kind="vuln-code-exec"`），`python3 "$CHK" "$PLUMB_SESSION_OUT"` 0 错暂存交 Delivery JSON（`status="complete"`，`artifacts=[]`，`artifact_refs=[...]`，覆 `g1..g4,gz`）。

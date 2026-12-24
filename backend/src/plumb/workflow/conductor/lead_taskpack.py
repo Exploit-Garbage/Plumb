@@ -34,8 +34,10 @@ _PLAN_CONTRACT_LINES = (
     'plan_contract: deploy-first when live deploy is needed (deployment_engineer->extractor->code_restorer->'
     'api_extractor->vuln_*+cred_config_hunter+sca_analyst+free_auditor(on-demand)->dynamic_prober->chain_analyst->poc_author->review_attack_validator->report_writer).',
     'plan_contract: omit material_requirements unless binding target/prereq material; request_id and source_refs are mutually exclusive.',
-    'plan_contract: follow port_planner_view (spine_next->recommended_rce_specialists; skip completed_singleton_ports, '
+    'plan_contract: follow port_planner_view (spine_next->recommended_rce_specialists+static_sweep; skip completed_singleton_ports, '
     'stack_mismatch, waiting_experts & degraded_experts; Stages 1-4 serial, bypassing Stage 3 on code_restoration_degraded; '
+    'Stage 5 breadth-first static sweep: proactively roll unrun applicable specialists from static_sweep.unrun/handoff_unrun/signals '
+    '(incl. cred_config_hunter, vuln_crypto_misuse, vuln_file_access, sca_analyst & vuln_*) before locking all slots into a single non-RCE thread; '
     'on_demand_enrichment gap-only; keep acceptance to 1-3 goal-level criteria; never solo-reuse WAITING orders).',
     'plan_contract: keep STATIC_CANDIDATE/CONDITION_BLOCKED/NOT_REPRODUCED/REFUTED distinct (never call CONDITION_BLOCKED or NOT_REPRODUCED falsified); '
     'track coverage_gaps & completed_audits (require independent_reason delta before re-auditing); dispatch report_writer when verification settles at 0 confirmed.',

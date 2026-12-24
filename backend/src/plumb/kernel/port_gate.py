@@ -2123,6 +2123,27 @@ def extract_packet_capabilities_and_meta(
                                 vals = c_item.get(k)
                                 if isinstance(vals, list):
                                     refs.update(str(v).strip() for v in vals if str(v).strip())
+            if 'state_graph.json' in raw_by_path:
+                try:
+                    sg_doc = json.loads(raw_by_path['state_graph.json'].decode('utf-8'))
+                except Exception:
+                    sg_doc = None
+                if isinstance(sg_doc, dict) and isinstance(sg_doc.get('frontiers'), list):
+                    closed_states = {'done', 'pruned', 'falsified', 'closed', 'completed', 'exhausted'}
+                    open_frontiers: list[str] = []
+                    for item in sg_doc['frontiers']:
+                        if isinstance(item, dict):
+                            st = str(item.get('status') or 'open').strip().lower()
+                            if st in closed_states:
+                                continue
+                            label = str(item.get('id') or item.get('name') or item.get('target') or item.get('domain') or '').strip()
+                            if label:
+                                open_frontiers.append(label[:64])
+                        elif isinstance(item, str) and item.strip():
+                            open_frontiers.append(item.strip()[:64])
+                    if open_frontiers:
+                        meta['open_frontiers_count'] = len(open_frontiers)
+                        meta['open_frontiers'] = open_frontiers[:6]
             if refs:
                 meta['referenced_points'] = sorted(refs)
         elif slot.port_type == PortType.VERIFIED_EXPLOIT_SET:

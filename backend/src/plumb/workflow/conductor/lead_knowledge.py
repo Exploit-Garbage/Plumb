@@ -71,15 +71,45 @@ def role_lines(report, roster, *, store=None, task_id=None):
                 if contract is not None and (contract.plane != 'research_dag' or eid in ('deployment_engineer', 'env_doctor')):
                     ready_role_hints[eid] = contract.summary[:60]
 
+        raw_sweep = view.get('static_sweep')
+        static_sweep = None
+        if isinstance(raw_sweep, dict):
+            unrun = [
+                eid for eid in raw_sweep.get('unrun', ())
+                if roster_set is None or eid in roster_set
+            ]
+            handoff_unrun = [
+                eid for eid in raw_sweep.get('handoff_unrun', ())
+                if roster_set is None or eid in roster_set
+            ]
+            handoff_targets = [
+                row for row in raw_sweep.get('handoff_targets', ())
+                if isinstance(row, dict) and (roster_set is None or row.get('target') in roster_set)
+            ]
+            handoff_followup = [
+                row for row in raw_sweep.get('handoff_followup', ())
+                if isinstance(row, dict) and (roster_set is None or row.get('target') in roster_set)
+            ]
+            static_sweep = {
+                'completed': raw_sweep.get('completed', 0),
+                'remaining': len(unrun),
+                'unrun': unrun,
+                **({'handoff_unrun': handoff_unrun} if handoff_unrun else {}),
+                **({'handoff_targets': handoff_targets} if handoff_targets else {}),
+                **({'handoff_followup': handoff_followup} if handoff_followup else {}),
+                **({'signals': list(raw_sweep.get('signals') or ())} if raw_sweep.get('signals') else {}),
+            }
+
         compact_view = {
             'schema': view.get('schema', 'port_planner_view/v1'),
             'surface_cursor': view.get('surface_cursor', {}),
             'spine_next': spine_next,
             'recommended_rce_specialists': recommended_rce,
+            **({'static_sweep': static_sweep} if static_sweep is not None else {}),
             'on_demand_enrichment': on_demand_enrichment,
             'completed_singleton_ports': view.get('completed_singleton_ports', {}),
             'completed_audits': view.get('completed_audits', {}),
-            **({'publication': view['publication']} if view.get('publication') else {}),
+            **({'inflight_static_wos': view['inflight_static_wos']} if view.get('inflight_static_wos') else {}),
             'coverage_gaps': view.get('coverage_gaps', []),
             'ready_ports': view.get('ready_ports', {}),
             'vuln_ledger': view.get('vuln_ledger', {}),
@@ -101,6 +131,11 @@ def role_lines(report, roster, *, store=None, task_id=None):
             compact_view['coverage_gaps'] = compact_view['coverage_gaps'][:5]
             if 'waiting_experts' in compact_view:
                 compact_view['waiting_experts'] = compact_view['waiting_experts'][:6]
+            if isinstance(compact_view.get('static_sweep'), dict):
+                if 'handoff_targets' in compact_view['static_sweep']:
+                    compact_view['static_sweep']['handoff_targets'] = compact_view['static_sweep']['handoff_targets'][:3]
+                if 'handoff_followup' in compact_view['static_sweep']:
+                    compact_view['static_sweep']['handoff_followup'] = compact_view['static_sweep']['handoff_followup'][:3]
             line = 'port_planner_view: ' + json.dumps(compact_view, ensure_ascii=False, separators=(',', ':'))
         if len(line.encode('utf-8')) >= 12288:
             compact_view['waiting_by_missing_ports'] = {
@@ -110,6 +145,10 @@ def role_lines(report, roster, *, store=None, task_id=None):
             compact_view['condition_blocked_board'] = compact_view['condition_blocked_board'][:2]
             compact_view['coverage_gaps'] = compact_view['coverage_gaps'][:3]
             compact_view['verification_queue'] = []
+            if isinstance(compact_view.get('static_sweep'), dict):
+                compact_view['static_sweep'].pop('signals', None)
+                compact_view['static_sweep'].pop('handoff_targets', None)
+                compact_view['static_sweep'].pop('handoff_followup', None)
             line = 'port_planner_view: ' + json.dumps(compact_view, ensure_ascii=False, separators=(',', ':'))
         return (line,)
 

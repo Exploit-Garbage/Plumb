@@ -17,6 +17,10 @@ from plumb.executor.host_calls import (
     MAX_FINALIZATION_STAGING_CALLS,
     answer_tool,
 )
+from plumb.executor.session_lease import (
+    effective_max_tool_calls,
+    maybe_extend_session_lease,
+)
 
 DEFAULT_FINALIZATION_GRACE_S = 180.0
 from plumb.executor.app_server_protocol import Notification
@@ -166,6 +170,7 @@ class NativeGoalRuntime(_Runtime):
             self.probe_setup(self)
         self.quiescing = False
         self.started_at = time.monotonic()
+        self._lease_started_at = self.started_at
         self.soft_deadline = self.started_at + self.soft_timeout_s if self.soft_timeout_s is not None else None
         self._submit_turn(prompt + RESEARCH_INSTRUCTIONS + '\nCandidate Delivery schema (only '
                           'submit when ready; interim research progress may be prose):\n'
@@ -280,13 +285,16 @@ class NativeGoalRuntime(_Runtime):
         return bool(failed) and any(not item.get('repeated_error') for item in failed)
 
     def _slice_budget_reason(self) -> str | None:
-        if self.soft_deadline is not None and time.monotonic() >= self.soft_deadline:
-            return 'host_slice_budget_finalization'
+        now = time.monotonic()
+        if self.soft_deadline is not None and now >= self.soft_deadline:
+            if not maybe_extend_session_lease(self, trigger='soft_timeout', now=now):
+                return 'host_slice_budget_finalization'
         if self.max_lab_ops is not None and int(getattr(self, 'lab_op_calls', 0)) >= self.max_lab_ops:
             return 'host_slice_budget_finalization'
-        max_calls = getattr(self.request, 'max_tool_calls', None)
+        max_calls = effective_max_tool_calls(self, self.request)
         if isinstance(max_calls, int) and max_calls > 0 and int(getattr(self, 'tool_calls_count', 0)) >= max_calls:
-            return 'host_slice_budget_finalization'
+            if not maybe_extend_session_lease(self, trigger='tool_budget', now=now):
+                return 'host_slice_budget_finalization'
         return None
 
     def _research_reason(self):

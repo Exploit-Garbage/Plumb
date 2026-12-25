@@ -231,7 +231,9 @@ def _closure_priority_yield_reason(
     reform = research_enabled(store, task_id)
     dispatch_guard_fn = None
     if reform:
-        from plumb.workflow.conductor.impact import dispatch_guard as dispatch_guard_fn
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
+
+        dispatch_guard_fn = get_orchestration_ports().dispatch_guard
     cand_is_kernel_auto = str(getattr(work, 'research_stage', '') or '').endswith(
         (':auto_verify', ':auto_extract')
     )

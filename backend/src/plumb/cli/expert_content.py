@@ -6,6 +6,7 @@ from datetime import datetime
 
 from plumb.cli.expert_history import context_blocks, session_heading
 from plumb.cli.expert_delivery_history import delivery_history_blocks
+from plumb.cli.i18n import is_en, tr
 from plumb.cli.terminal_render import tool_action
 from plumb.cli.streaming_text import object_start, string_prefixes, without_fence
 from plumb.executor.structured_output import parse_object_with_span
@@ -31,13 +32,50 @@ _LABELS = {
     'staging_status': '暂存状态', 'simulation': '仿真标记', 'read_receipt': '读取回执',
     'host_observation_id': '宿主观测编号', 'environment_generation': '环境代次',
 }
+_LABELS_EN = {
+    'work_order_id': 'WorkOrder', 'status': 'Status', 'step': 'Step', 'findings': 'Findings',
+    'open_items': 'Open Items', 'goal_coverage': 'Goal Coverage', 'criterion_id': 'Criterion',
+    'criterion_ids': 'Criteria', 'verdict': 'Self-Check Verdict', 'reason': 'Reason',
+    'evidence_ref': 'Evidence Ref', 'evidence_refs': 'Evidence Refs', 'evidence_id': 'Evidence ID',
+    'evidence_produced': 'Submitted Observations', 'kind': 'Kind', 'content': 'Content',
+    'material_dependencies': 'Material Dependencies', 'artifact_paths': 'Required Files',
+    'exit_gate_coverage': 'Exit Gate Coverage', 'gate_id': 'Exit Gate', 'item_id': 'Check Item',
+    'artifacts': 'Submitted Files', 'artifact_refs': 'Staged Refs', 'artifact_ref': 'Artifact Ref',
+    'relative_path': 'Filename', 'media_type': 'Media Type', 'bytes': 'Bytes',
+    'progress_narrative': 'Public Progress', 'next_work_orders': 'Proposed Next Orders',
+    'path': 'Path', 'text': 'Text', 'document': 'Document', 'material': 'Material',
+    'documents': 'Documents', 'validation': 'Validation', 'metadata': 'Metadata',
+    'command': 'Command', 'cwd': 'Working Dir', 'stdout': 'Stdout', 'stderr': 'Stderr',
+    'aggregatedOutput': 'Output', 'exit_code': 'Exit Code', 'exitCode': 'Exit Code',
+    'offset': 'Page Offset', 'limit': 'Limit', 'next_offset': 'Next Offset',
+    'truncated': 'Source Truncated', 'has_more': 'Has More', 'error': 'Error',
+    'staging_status': 'Staging Status', 'simulation': 'Simulation', 'read_receipt': 'Read Receipt',
+    'host_observation_id': 'Host Observation ID', 'environment_generation': 'Env Generation',
+}
 _STAGES = {'staged': '已暂存，尚未提交验收', 'submitted': '已提交，是否接纳以验收记录为准',
            'accepted': '已接纳的交付文件'}
+_STAGES_EN = {'staged': 'Staged, not yet submitted for verification', 'submitted': 'Submitted; acceptance determined by host gate',
+              'accepted': 'Accepted delivery files'}
 _RAW_FIELDS = {'stdout', 'stderr', 'aggregatedOutput', 'command'}
 _TOOL_LITERAL_FIELDS = _RAW_FIELDS | {'text', 'content'}
 _TOOL_STATES = {'succeeded': '成功', 'failed': '失败', 'blocked': '受阻', 'cancelled': '已取消',
                 'completed': '已返回', 'pending': '等待中', 'running': '执行中',
                 'in_progress': '执行中', 'inProgress': '执行中', 'started': '执行中', 'delta': '执行中'}
+_TOOL_STATES_EN = {'succeeded': 'Succeeded', 'failed': 'Failed', 'blocked': 'Blocked', 'cancelled': 'Cancelled',
+                   'completed': 'Returned', 'pending': 'Pending', 'running': 'Running',
+                   'in_progress': 'Running', 'inProgress': 'Running', 'started': 'Running', 'delta': 'Running'}
+
+
+def _label(key: str) -> str:
+    return (_LABELS_EN if is_en() else _LABELS).get(key, key)
+
+
+def _stage_desc(stage: str) -> str:
+    return (_STAGES_EN if is_en() else _STAGES)[stage]
+
+
+def _tool_state_map() -> dict[str, str]:
+    return _TOOL_STATES_EN if is_en() else _TOOL_STATES
 
 
 def timeline_blocks(agent, entries, expanded=(), *, agents=()):
@@ -56,7 +94,11 @@ def timeline_blocks(agent, entries, expanded=(), *, agents=()):
             blocks.append(heading)
         rows = _entry_blocks(entry, expanded)
         if rows:
-            stamp = datetime.fromtimestamp(entry.created_at).strftime('%H:%M:%S') if entry.created_at else '时间未记录'
+            stamp = (
+                datetime.fromtimestamp(entry.created_at).strftime('%H:%M:%S')
+                if entry.created_at
+                else tr('时间未记录', 'time unrecorded')
+            )
             rows[0]['markdown'] = '*' + stamp + '*\n\n' + rows[0]['markdown']
         blocks.extend(rows)
     for work in agent.get('work_orders', []):
@@ -85,7 +127,7 @@ def _entry_blocks(entry, expanded):
     if entry.kind not in ('message', 'error', 'status', 'summary') or not entry.text:
         return []
     if entry.kind != 'message':
-        return [_block(entry.key, 'status', '**运行记录**\n\n' + entry.text)]
+        return [_block(entry.key, 'status', tr('**运行记录**\n\n', '**Runtime Log**\n\n') + entry.text)]
     parsed = _structured_reply(entry)
     if parsed is None:
         return [_block(entry.key, 'message', _streaming_reply(entry) or entry.text)]
@@ -103,7 +145,7 @@ def _plan_blocks(entry):
     plan = (entry.item or {}).get('plan')
     if not entry.text and not plan:
         return []
-    parts = ['### 公开计划', entry.text]
+    parts = [tr('### 公开计划', '### Public Plan'), entry.text]
     if plan is not None:
         parts.append(_value(plan))
     return [_block(entry.key, 'message', '\n\n'.join(part for part in parts if part))]
@@ -129,10 +171,13 @@ def _reply_markdown(source, body, start=None, end=None):
         except ValueError:
             start, end = 0, len(source)
     prefix, suffix = without_fence(source[:start]), without_fence(source[end:])
-    label = '研究交付' if 'work_order_id' in body else '公开规划'
+    label = tr('研究交付', 'Research Delivery') if 'work_order_id' in body else tr('公开规划', 'Public Plan')
     parts = [prefix, '### ' + label, _fields(body), suffix]
     if 'work_order_id' in body:
-        parts.append('此处为专家提交内容；交付接纳与目标验收由宿主记录确定。')
+        parts.append(tr(
+            '此处为专家提交内容；交付接纳与目标验收由宿主记录确定。',
+            'Specialist submission shown; delivery acceptance and Goal verification are determined by host records.',
+        ))
     return '\n\n'.join(part for part in parts if part)
 
 
@@ -149,11 +194,20 @@ def _streaming_reply(entry):
     if entry.message_phase not in ('final', 'final_answer') and not roots.intersection({
             'work_order_id', 'progress_narrative', 'next_work_orders', 'findings', 'artifact_refs'}):
         return None
-    parts = [without_fence(source[:start]), '**结构化交付接收中，字段可能尚未完整。**']
+    parts = [
+        without_fence(source[:start]),
+        tr('**结构化交付接收中，字段可能尚未完整。**', '**Receiving structured delivery; fields may be incomplete.**'),
+    ]
     for path, value in fields:
-        label = ' / '.join(f'第{key + 1}项' if isinstance(key, int) else _LABELS.get(key, key) for key in path)
+        label = ' / '.join(
+            tr(f'第{key + 1}项', f'Item {key + 1}') if isinstance(key, int) else _label(key)
+            for key in path
+        )
         parts.append('**' + label + '**\n\n' + value)
-    parts.append('以上是已收到的公开文本；其他字段在交付接收完整后呈现，尚不表示验收通过。')
+    parts.append(tr(
+        '以上是已收到的公开文本；其他字段在交付接收完整后呈现，尚不表示验收通过。',
+        'Received public text shown; remaining fields appear upon completion and do not imply acceptance.',
+    ))
     return '\n\n'.join(part for part in parts if part)
 
 
@@ -162,23 +216,24 @@ def _fields(body):
 
 
 def _field(key, value):
-    label = _LABELS.get(key, key)
+    label = _label(key)
     if key in _RAW_FIELDS and isinstance(value, str):
         return '**' + label + '**\n\n' + _fence(value, 'sh' if key == 'command' else '')
     body = _value(value)
-    return '**' + label + ('**\n\n' if '\n' in body or isinstance(value, (dict, list)) else '：** ') + body
+    sep = '**\n\n' if '\n' in body or isinstance(value, (dict, list)) else tr('：** ', ':** ')
+    return '**' + label + sep + body
 
 
 def _value(value):
     if isinstance(value, dict):
-        return _fields(value) if value else '（空）'
+        return _fields(value) if value else tr('（空）', '(empty)')
     if isinstance(value, list):
         return '\n\n'.join(f'{index}. ' + _value(row).replace('\n', '\n   ')
-                           for index, row in enumerate(value, 1)) if value else '无'
+                           for index, row in enumerate(value, 1)) if value else tr('无', 'none')
     if value is None:
-        return '未提供'
+        return tr('未提供', 'not provided')
     if isinstance(value, bool):
-        return '是' if value else '否'
+        return tr('是', 'yes') if value else tr('否', 'no')
     return str(value)
 
 
@@ -221,20 +276,27 @@ def _tool_block(entry, result, expanded):
         parts.append(_tool_value(arguments))
     command = item.get('command') or (entry.command if not item else '')
     if command:
-        parts.append('**命令**\n\n' + _fence(command, 'sh'))
+        parts.append(tr('**命令**\n\n', '**Command**\n\n') + _fence(command, 'sh'))
     output = _result_text(entry, result)
     long = len(output) > 1200 or sum(bool(line.strip()) for line in output.splitlines()) > 24
     if output:
         parts.append(output if expanded or not long else _preview(output))
     elif entry.streaming:
-        parts.append('等待工具返回。')
+        parts.append(tr('等待工具返回。', 'Awaiting tool return.'))
     else:
-        parts.append('本条记录没有返回正文。')
+        parts.append(tr('本条记录没有返回正文。', 'No body returned in this record.'))
     if long:
         paging = _paging(result)
         if paging and not expanded:
-            parts.append('**来源读取范围**\n\n' + '\n'.join(paging))
-        parts.append('按 Enter 收起输出。' if expanded else '按 Enter 展开全部已获取内容；来源分页或截断信息按原回执显示。')
+            parts.append(tr('**来源读取范围**\n\n', '**Source Read Range**\n\n') + '\n'.join(paging))
+        parts.append(
+            tr('按 Enter 收起输出。', 'Press Enter to collapse output.')
+            if expanded
+            else tr(
+                '按 Enter 展开全部已获取内容；来源分页或截断信息按原回执显示。',
+                'Press Enter to expand full captured output; source pagination/truncation shown verbatim.',
+            )
+        )
     block = _block(entry.key, 'tool', '\n\n'.join(parts), expandable=long, expanded=expanded and long)
     block['search_text'] = '\n\n'.join([*parts, output])
     block['raw_record'] = {key: getattr(entry, key) for key in (
@@ -243,14 +305,19 @@ def _tool_block(entry, result, expanded):
 
 
 def _tool_state(entry, result):
+    tstates = _tool_state_map()
     status = result.get('status') if isinstance(result, dict) else None
     status = status if isinstance(status, str) and status else None
-    fallback = _TOOL_STATES.get(entry.status, entry.status) if entry.status else ('执行中' if entry.streaming else '已返回')
-    state = _TOOL_STATES.get(status, status) if status else fallback
-    failure = _TOOL_STATES.get(entry.status) if entry.status in ('failed', 'blocked', 'cancelled') else None
-    failure = '失败' if any(code not in (None, 0) for code in [entry.exit_code, *_returned_codes(result)]) else failure
+    fallback = (
+        tstates.get(entry.status, entry.status)
+        if entry.status
+        else (tr('执行中', 'Running') if entry.streaming else tr('已返回', 'Returned'))
+    )
+    state = tstates.get(status, status) if status else fallback
+    failure = tstates.get(entry.status) if entry.status in ('failed', 'blocked', 'cancelled') else None
+    failure = tr('失败', 'Failed') if any(code not in (None, 0) for code in [entry.exit_code, *_returned_codes(result)]) else failure
     if failure and state != failure:
-        return f'{failure}（状态回执：{state}）' if status else failure
+        return tr(f'{failure}（状态回执：{state}）', f'{failure} (status receipt: {state})') if status else failure
     return state
 
 
@@ -263,11 +330,11 @@ def _result_text(entry, result):
         parts.append(_fence(entry.text))
     if entry.text and result is not None and not _contains_output(result, entry.text):
         if _decoded(entry.text) != result:
-            parts.append('**执行输出**\n\n' + _fence(entry.text))
+            parts.append(tr('**执行输出**\n\n', '**Execution Output**\n\n') + _fence(entry.text))
     codes = _returned_codes(result)
     if entry.exit_code is not None and (not codes or any(code != entry.exit_code for code in codes)):
-        label = '过程观测退出码' if codes else '退出码'
-        parts.append('**' + label + '：** ' + str(entry.exit_code))
+        label = tr('过程观测退出码', 'Observed Exit Code') if codes else tr('退出码', 'Exit Code')
+        parts.append('**' + label + tr('：** ', ':** ') + str(entry.exit_code))
     return '\n\n'.join(parts)
 
 
@@ -279,20 +346,21 @@ def _tool_value(value):
     if isinstance(value, str):
         return _fence(value)
     if isinstance(value, list):
-        return '\n\n'.join(_tool_value(row) for row in value) if value else '无'
+        return '\n\n'.join(_tool_value(row) for row in value) if value else tr('无', 'none')
     if isinstance(value, dict):
-        return _compact_fields(value) if value else '（空）'
+        return _compact_fields(value) if value else tr('（空）', '(empty)')
     return _value(value)
 
 
 def _compact_fields(body):
+    tstates = _tool_state_map()
     chunks, lines = [], []
     for key, value in body.items():
-        label = _LABELS.get(key, key)
+        label = _label(key)
         simple = not isinstance(value, (dict, list)) and '\n' not in _value(value) and key not in _TOOL_LITERAL_FIELDS
         if simple:
-            text = _TOOL_STATES.get(value, value) if key == 'status' and isinstance(value, str) else _value(value)
-            lines.append('**' + label + '：** ' + text)
+            text = tstates.get(value, value) if key == 'status' and isinstance(value, str) else _value(value)
+            lines.append('**' + label + tr('：** ', ':** ') + text)
             continue
         if lines:
             chunks.append('  \n'.join(lines))
@@ -324,9 +392,9 @@ def _paging(value, path=''):
         return []
     rows = []
     for key, item in value.items():
-        label = path + _LABELS.get(key, key)
+        label = path + _label(key)
         if key in ('offset', 'limit', 'next_offset', 'truncated', 'has_more'):
-            rows.append('- ' + label + '：' + _value(item))
+            rows.append('- ' + label + tr('：', ': ') + _value(item))
         elif isinstance(item, (dict, list)):
             rows.extend(_paging(item, label + ' / '))
     return rows
@@ -349,30 +417,39 @@ def _preview(text):
         return _fence(text[:900] + '\n…')
     if fence:
         lines.append(fence)
-    return '\n'.join(lines) + '\n\n…（部分展示）'
+    return '\n'.join(lines) + tr('\n\n…（部分展示）', '\n\n… (partial preview)')
 
 
 def _artifact_block(key, artifact, stage):
     reference = artifact['artifact_ref']
     name = artifact.get('relative_path') or reference
     action = {'reference': reference, 'name': name, 'media_type': artifact.get('media_type'), 'status': stage}
-    text = '### 文件 · ' + name + '\n\n' + _STAGES[stage] + '。\n\n按 Enter 阅读全文。'
+    text = (
+        tr('### 文件 · ', '### File · ') + name + '\n\n'
+        + _stage_desc(stage) + tr('。\n\n按 Enter 阅读全文。', '.\n\nPress Enter to read full file.')
+    )
     return _block(key, 'artifact', text, artifacts=[action])
 
 
 def _artifact_group(key, artifacts, stage):
     actions = [{'reference': row['artifact_ref'], 'name': row.get('relative_path') or row['artifact_ref'],
                 'media_type': row.get('media_type'), 'status': stage} for row in artifacts]
-    text = f'### 产物 · {len(actions)} 份\n\n' + _STAGES[stage] + '。\n\n'
+    text = (
+        tr(f'### 产物 · {len(actions)} 份\n\n', f'### Artifacts · {len(actions)}\n\n')
+        + _stage_desc(stage) + tr('。\n\n', '.\n\n')
+    )
     text += '\n'.join('- ' + row['name'] for row in actions)
-    text += '\n\nEnter 选择并阅读；a 查看本专家全部可读产物。'
+    text += tr('\n\nEnter 选择并阅读；a 查看本专家全部可读产物。', '\n\nEnter to read; a to view all readable artifacts.')
     return _block(key, 'artifact', text, artifacts=actions)
 
 
 def _evidence_block(agent_id, references):
-    text = '### 原始证据与已分配材料\n\n'
+    text = tr('### 原始证据与已分配材料\n\n', '### Raw Evidence & Assigned Materials\n\n')
     text += '\n'.join('- ' + row['reference'] + ' · ' + row['source'] for row in references)
-    text += '\n\nEnter 选择读取原文；可读不表示交付或目标已验收。'
+    text += tr(
+        '\n\nEnter 选择读取原文；可读不表示交付或目标已验收。',
+        '\n\nEnter to read source; readability does not imply delivery or Goal acceptance.',
+    )
     return _block('evidence:' + agent_id, 'evidence', text, artifacts=references)
 
 

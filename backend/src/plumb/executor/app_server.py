@@ -14,6 +14,7 @@ from pathlib import Path
 
 from plumb.contracts import SessionRequest, SessionResult
 from plumb.contracts.app_server import AppServerPolicy
+from plumb.contracts.callable_compat import supports_kwarg
 from plumb.context.accounting import provider_input_precheck
 from plumb.executor.base import Executor, ExecutorError
 from plumb.executor.host_calls import answer_tool
@@ -298,6 +299,7 @@ class AppServerExecutor(Executor):
         )
         runtime = _runtime_type(request)(transport, request, model, self.policy,
                            enable_native_subagents=(not self._capability_probe or native_probe))
+        runtime.capability_probe = bool(self._capability_probe)
         runtime.probe_setup = self._probe_setup
         runtime.output_schema_mode = output_schema_mode
         return runtime.run(prompt)
@@ -365,6 +367,7 @@ class _Runtime:
         self._last_steer_check = 0.0
         self._bypass_deadline_for_child_stop = False
         self.codex_home_breach = None
+        self.capability_probe = False
 
     def _call_tool(self, name, arguments, call_id):
         from plumb.contracts.subagent import SUBAGENT_TOOLS
@@ -438,7 +441,11 @@ class _Runtime:
         return self._await_turn()
 
     def _close(self, *, failure=None, stopped=None):
-        self.transport.close()
+        fast_abort = bool(stopped is not None or failure is not None or getattr(self, 'capability_probe', False))
+        if supports_kwarg(self.transport.close, 'fast_abort'):
+            self.transport.close(fast_abort=fast_abort)
+        else:
+            self.transport.close()
 
     def _start_transport(self):
         self.phase = 'startup_wait'
@@ -786,6 +793,11 @@ class _Runtime:
         interrupt_deadline = None
         interrupt_reason = None
         timely_drain_deadline = None
+        interrupt_wait_s = (
+            min(INTERRUPT_TIMEOUT_SECONDS, 0.20)
+            if getattr(self, 'capability_probe', False)
+            else INTERRUPT_TIMEOUT_SECONDS
+        )
         while self.state.completed is None:
             cancelled = self._cancelled()
             if interrupt_deadline is None and cancelled:
@@ -794,7 +806,7 @@ class _Runtime:
                 self.phase = 'turn/interrupt'
                 self.transport.send('turn/interrupt', {'threadId': self.state.thread_id,
                                                      'turnId': self.state.turn_id})
-                interrupt_deadline = time.monotonic() + INTERRUPT_TIMEOUT_SECONDS
+                interrupt_deadline = time.monotonic() + interrupt_wait_s
             elif interrupt_deadline is None:
                 if timely_drain_deadline is not None:
                     if time.monotonic() >= timely_drain_deadline:
@@ -804,7 +816,7 @@ class _Runtime:
                         self.phase = 'turn/interrupt'
                         self.transport.send('turn/interrupt', {'threadId': self.state.thread_id,
                                                              'turnId': self.state.turn_id})
-                        interrupt_deadline = time.monotonic() + INTERRUPT_TIMEOUT_SECONDS
+                        interrupt_deadline = time.monotonic() + interrupt_wait_s
                 elif self._has_timely_turn_completion():
                     # Bounded drain regardless of whether deadline is set (prevents idle_timeout hang
                     # if a timely completion is queued but never reaches state.completed).
@@ -815,7 +827,7 @@ class _Runtime:
                     self.phase = 'turn/interrupt'
                     self.transport.send('turn/interrupt', {'threadId': self.state.thread_id,
                                                          'turnId': self.state.turn_id})
-                    interrupt_deadline = time.monotonic() + INTERRUPT_TIMEOUT_SECONDS
+                    interrupt_deadline = time.monotonic() + interrupt_wait_s
             if interrupt_deadline is not None and time.monotonic() >= interrupt_deadline:
                 return interrupt_reason  # The owner still confirms process-group cleanup below.
             if interrupt_deadline is None and timely_drain_deadline is None:

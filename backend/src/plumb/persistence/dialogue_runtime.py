@@ -141,6 +141,32 @@ def bind_thread(store, runtime, event):
         transaction._repo.save(runtime['agent_collection'], runtime['agent_id'], {**agent, **fields}, revision)
 
 
+def retire_thread(store, runtime, *, reason: str, retired_thread_id: str | None = None):
+    """Archive an overflowed dialogue ``thread_id`` into ``prior_threads`` so retry opens a clean thread."""
+    with store.transaction() as transaction:
+        loaded = transaction._repo.load(runtime['agent_collection'], runtime['agent_id'])
+        if not loaded:
+            return
+        agent, revision = loaded
+        if agent.get('active_dialogue_turn_id') != runtime['turn_id']:
+            return
+        cur_tid = agent.get('thread_id') or retired_thread_id
+        if not cur_tid:
+            return
+        history = list(agent.get('prior_threads', ()))
+        history.append({
+            'thread_id': cur_tid,
+            'retired_by_turn_id': runtime['turn_id'],
+            'reason': reason,
+        })
+        transaction._repo.save(
+            runtime['agent_collection'],
+            runtime['agent_id'],
+            {**agent, 'thread_id': None, 'prior_threads': history},
+            revision,
+        )
+
+
 def settle_runtime(service, runtime, result):
     with service._store.transaction() as store:
         body, revision = store._repo.load(RUNTIMES, runtime['turn_id'])

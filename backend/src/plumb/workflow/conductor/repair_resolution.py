@@ -116,7 +116,16 @@ def repair_candidates(store, task_id, *, evidence=None):
     waiting = waiting_requests(store, task_id)
     if not waiting:
         return []
-    events = store.list_events(task_id)
+    from plumb.kernel.store import list_task_events
+
+    _REPAIR_EVENT_KINDS = (
+        'external_input_requested', 'runtime_prerequisite_gap_recorded',
+        'runtime_prerequisite_gap_assigned', 'expert_exit_review_requested',
+        'expert_exit_review_settled', 'expert_exit_review_protocol_degraded_accept',
+        'host_tool', 'artifact_staged', 'port_packet_published',
+        'delivery_accepted', 'work_order_completed',
+    )
+    events = list_task_events(store, task_id, kinds=_REPAIR_EVENT_KINDS)
     positions = {row['request_id']: index for index, row in enumerate(events)
                  if row.get('kind') in ('external_input_requested',
                                         'runtime_prerequisite_gap_recorded')}

@@ -38,17 +38,18 @@ def _executed_cache_put(key, value: bool):
 
 def _refusal_context(store, task_id, task, works, sessions_by_id, agents_by_id, now):
     from plumb.kernel.execution import execution_block_reason
-    from plumb.kernel.host_refusals import RECORDED, _list_events, authority_basis
+    from plumb.kernel.host_refusals import RECORDED, authority_basis
+    from plumb.kernel.store import list_task_events
 
     if not any(work.status == 'running' for work in works.values()):
         return None
     if execution_block_reason(store, task_id):
         return None
-    recorded = _list_events(store, task_id, (RECORDED,))
+    recorded = list_task_events(store, task_id, kinds=(RECORDED,))
     if not recorded:
         return None
     return {
-        'events': _list_events(store, task_id, (RECORDED, 'host_tool')),
+        'events': list_task_events(store, task_id, kinds=(RECORDED, 'host_tool')),
         'basis': authority_basis(store, task_id, task=task),
         'works': works,
         'sessions': sessions_by_id,
@@ -59,7 +60,11 @@ def _refusal_context(store, task_id, task, works, sessions_by_id, agents_by_id, 
 
 def research_members(store, task_id, evidence=None, *, execution=None):
     agents = [body for _, body, _ in store._repo.list_collection(AGENTS, task_id=task_id)]
-    sessions = [body for _, body, _ in store._repo.list_collection('sessions', task_id=task_id)]
+    sessions = (
+        store.list_sessions_for_task(task_id)
+        if hasattr(store, 'list_sessions_for_task')
+        else [body for _, body, _ in store._repo.list_collection('sessions', task_id=task_id)]
+    )
     sessions.sort(key=lambda row: _sequence(row['session_id']))
     owners = {row['session_id']: row.get('agent_id') for row in sessions}
     sessions_by_id = {row['session_id']: row for row in sessions}
@@ -69,7 +74,11 @@ def research_members(store, task_id, evidence=None, *, execution=None):
     for session in sessions:
         grouped[session.get('agent_id')].append(session)
     works = {item.record.work_order_id: item.record for item in store.list_work_orders(task_id)}
-    records = [row for _, row, _ in store._repo.list_collection('deliveries', work_order_task_id=task_id)]
+    records = (
+        [row for _, row in store.list_deliveries_for_task(task_id)]
+        if hasattr(store, 'list_deliveries_for_task')
+        else [row for _, row, _ in store._repo.list_collection('deliveries', work_order_task_id=task_id)]
+    )
     deliveries, delivered = _delivery_facts(records)
     deliveries = {key: current_delivery(work, deliveries.get(key)) for key, work in works.items()}
     successors = {work.replacement_of: key for key, work in works.items() if work.replacement_of}

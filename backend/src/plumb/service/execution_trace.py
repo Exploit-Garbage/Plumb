@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from plumb.kernel.store import list_task_events
 from plumb.service.trace_calls import call_view, sequence
 from plumb.service.trace_relations import trace_relations, work_view
 from plumb.service.research_timing import timing_projection
@@ -12,17 +13,16 @@ def task_trace(store, evidence, task_id):
     if stored is None:
         raise LookupError(f'Task {task_id} does not exist.')
     task = stored.record
-    sessions = sorted(_records(store, 'sessions', task_id).values(),
-                      key=lambda row: sequence(row['session_id']))
+    raw_sessions = (
+        store.list_sessions_for_task(task_id)
+        if hasattr(store, 'list_sessions_for_task')
+        else list(_records(store, 'sessions', task_id).values())
+    )
+    sessions = sorted(raw_sessions, key=lambda row: sequence(row['session_id']))
     works = {row.record.work_order_id: row.record for row in store.list_work_orders(task_id)}
     agents = _records(store, 'agents', task_id)
-    try:
-        plan_events = store.list_events(task_id, kinds=('plan',))
-        attempt_events = store.list_events(task_id, has_attempt=True)
-    except TypeError:
-        all_events = store.list_events(task_id)
-        plan_events = all_events
-        attempt_events = all_events
+    plan_events = list_task_events(store, task_id, kinds=('plan',))
+    attempt_events = list_task_events(store, task_id, has_attempt=True)
     facts = _facts(store, task_id, attempt_events)
     calls = [call_view(row, works.get(row['work_order_id']), agents.get(row.get('agent_id')),
                        facts, evidence) for row in sessions]
@@ -50,8 +50,12 @@ def _records(store, collection, task_id):
 
 def _facts(store, task_id, events):
     deliveries = defaultdict(list)
-    rows = store._repo.list_collection('deliveries', work_order_task_id=task_id)
-    for identifier, body, _revision in sorted(rows, key=lambda row: sequence(row[0])):
+    rows = (
+        store.list_deliveries_for_task(task_id)
+        if hasattr(store, 'list_deliveries_for_task')
+        else [(identifier, body) for identifier, body, _rev in store._repo.list_collection('deliveries', work_order_task_id=task_id)]
+    )
+    for identifier, body in sorted(rows, key=lambda row: sequence(row[0])):
         deliveries[body['session_id']].append({**body, 'delivery_id': identifier})
     return {
         'deliveries': deliveries, 'failures': _records(store, 'runtime_failures', task_id),

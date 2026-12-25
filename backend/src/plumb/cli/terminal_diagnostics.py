@@ -101,15 +101,24 @@ class _DiagnosticHandler(logging.Handler):
             super().close()
 
     def take_notices(self):
+        from plumb.cli.i18n import tr
+
         self.acquire()
         try:
             if self.failure and not self.failure_announced:
                 self.failure_announced = self.announced = True
-                return (f'SSH 诊断日志未完整保存：{self.path}（{self.failure}）。'
-                        '操作结果和清理状态仍以任务记录为准。',)
+                return (tr(
+                    f'SSH 诊断日志未完整保存：{self.path}（{self.failure}）。'
+                    '操作结果和清理状态仍以任务记录为准。',
+                    f'SSH diagnostics log incomplete: {self.path} ({self.failure}). '
+                    'Operation outcomes and cleanup state remain authoritative in task records.',
+                ),)
             if self.captured and not self.announced:
                 self.announced = True
-                return (f'SSH 诊断已写入：{self.path}。操作结果仍见任务记录。',)
+                return (tr(
+                    f'SSH 诊断已写入：{self.path}。操作结果仍见任务记录。',
+                    f'SSH diagnostics written to: {self.path}. Operation outcomes remain in task records.',
+                ),)
             return ()
         finally:
             self.release()

@@ -1,9 +1,9 @@
 """A recorded preparation dependency can suspend a role without accepting its research."""
 
 from plumb.kernel import gates
+from plumb.kernel.orchestration_ports import get_orchestration_ports
 from plumb.kernel.scheduling import waiting_work
 from plumb.kernel.store import Stored
-from plumb.workflow.environment import checkpoint_wait
 
 
 def judge_checkpoint_handoff(store, work, delivery, evidence):
@@ -17,7 +17,7 @@ def judge_checkpoint_handoff(store, work, delivery, evidence):
     problem = gates._check_evidence(delivery, evidence, work.task_id)
     if problem:
         return problem
-    reason = checkpoint_wait(store, work, delivery.as_dict())
+    reason = get_orchestration_ports().checkpoint_wait(store, work, delivery.as_dict())
     if not reason:
         return None
     if delivery.findings or delivery.evidence_produced or delivery.artifacts or delivery.artifact_refs:

@@ -641,13 +641,26 @@ def source_map(parameters, request):
             'source_path': str(path), 'tool_version': '1', 'semantic_equivalence_verified': False}
 
 
+def _resolve_trusted_jdk_binary(name: str) -> Path:
+    for candidate_str in (f'/usr/bin/{name}', f'/usr/local/bin/{name}'):
+        cand = Path(candidate_str)
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    jvm_root = Path('/usr/lib/jvm')
+    if jvm_root.is_dir():
+        for cand in sorted(jvm_root.glob(f'*/bin/{name}')):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+    raise FileNotFoundError(
+        f'capability_missing: {name} is not installed in /usr/bin, /usr/local/bin, or /usr/lib/jvm/*/bin.'
+    )
+
+
 def javap(parameters, request):
     path = source(parameters, request)
     if path.suffix != '.class':
         raise ValueError('javap accepts one actual .class file, not a shell classpath.')
-    tool = Path('/usr/bin/javap')
-    if not tool.is_file():
-        raise FileNotFoundError('capability_missing: javap is not installed at /usr/bin/javap.')
+    tool = _resolve_trusted_jdk_binary('javap')
     result = fixed_command([str(tool), '-p', '-c', '-s', str(path)])
     if result['exit_code']:
         raise ValueError('javap failed: ' + result['stderr'])
@@ -1102,8 +1115,9 @@ def cfr(parameters, request):
         if not member or not member.endswith('.class'):
             raise ValueError('Select one exact class member; whole-jar conversion is not supported.')
         path = Path(zip_members(path, [member], request)[0]['path'])
+    java_bin = _resolve_trusted_jdk_binary('java')
     # Stdout mode gives class/package names no output-path authority. The host writes one fixed name.
-    result = fixed_command(['/usr/bin/java', '-jar', str(jar), str(path), '--silent', 'true'])
+    result = fixed_command([str(java_bin), '-jar', str(jar), str(path), '--silent', 'true'])
     if result['exit_code']:
         raise ValueError('CFR failed: ' + result['stderr'])
     if not result['stdout'].strip():

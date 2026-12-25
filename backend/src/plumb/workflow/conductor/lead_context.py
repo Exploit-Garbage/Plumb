@@ -5,7 +5,9 @@ from collections import Counter
 
 from plumb.context import accepted_records, select_records
 from plumb.kernel.delivery_feedback import delivery_feedback
+from plumb.kernel.impact_basis import operator_notes
 from plumb.kernel.research_admission import research_admission_waits
+from plumb.kernel.store import list_task_events
 from plumb.workflow.conductor.coverage import open_criteria
 from plumb.contracts.environment import work_purpose
 from plumb.workflow.conductor.leader_inputs import pending_leader_inputs
@@ -30,16 +32,16 @@ def history_lines(store, task_id, *, notes=None, evidence=None):
     return (_HISTORY_RULE, overview, 'history_context: ' + json.dumps(packet, ensure_ascii=False))
 
 
-def operator_notes(store, task_id):
-    # Notes may add standing constraints. Keep every one intact, including older restrictions.
-    return [row['note'] for row in store.list_decisions(task_id, author='operator')
-            if row.get('by') == 'operator' and row.get('note') and row.get('audience') != 'lead']
-
-
 _MAX_GOAL_CHARS = 240
 _MAX_REASON_CHARS = 240
 _MAX_OPEN_ITEMS = 5
+_MAX_STRUCTURED_OPEN_ITEMS = 5
 _MAX_OPEN_ITEM_CHARS = 160
+_STRUCTURED_OPEN_ITEM_PREFIXES = (
+    'handoff_exposure',
+    'observed_surface_signals',
+    'prerequisite_handoff',
+)
 
 
 def _clip_text(value, limit: int) -> str:
@@ -49,15 +51,30 @@ def _clip_text(value, limit: int) -> str:
     return text[: max(1, limit - 1)] + '…'
 
 
+def _is_structured_open_item(item) -> bool:
+    if isinstance(item, dict):
+        return True
+    if isinstance(item, str):
+        return item.lstrip().startswith(_STRUCTURED_OPEN_ITEM_PREFIXES)
+    return False
+
+
 def _compact_open_items(items) -> list:
+    # Always preserve structured handoff items (dicts and handoff_exposure / observed_surface_signals /
+    # prerequisite_handoff prefixed strings) ahead of plain prose bullets while bounding total
+    # open_items to _MAX_OPEN_ITEMS (<= 5).
+    raw_list = list(items or ())
+    structured = [it for it in raw_list if _is_structured_open_item(it)][:_MAX_STRUCTURED_OPEN_ITEMS]
+    remaining_prose_slots = max(0, _MAX_OPEN_ITEMS - len(structured))
+    prose = [it for it in raw_list if not _is_structured_open_item(it)][:remaining_prose_slots]
     out = []
-    for item in list(items or ())[:_MAX_OPEN_ITEMS]:
+    for item in [*structured, *prose]:
         if isinstance(item, str):
             out.append(_clip_text(item, _MAX_OPEN_ITEM_CHARS))
         elif isinstance(item, dict):
             compact = {
                 k: (_clip_text(v, _MAX_OPEN_ITEM_CHARS) if isinstance(v, str) else v)
-                for k, v in list(item.items())[:4]
+                for k, v in list(item.items())[:6]
             }
             out.append(compact)
         else:
@@ -274,14 +291,19 @@ def _dependency_kinds(work):
 
 def has_unplanned_notes(store, task_id):
     # An expert's delivery ACK or a review_only deferral cannot stand in for a real Lead plan.
-    plans = [row for row in store.list_events(task_id)
+    plan_events = list_task_events(store, task_id, kinds=('plan',))
+    plans = [row for row in plan_events
              if row.get('kind') == 'plan' and not row.get('review_only')]
     seen = plans[-1].get('operator_note_count', 0) if plans else 0
     return len(operator_notes(store, task_id)) > seen or bool(pending_leader_inputs(store, task_id))
 
 
 def _history_records(store, task_id, *, evidence=None):
-    events = store.list_events(task_id)
+    _HISTORY_KINDS = (
+        'host_tool', 'product_research_registered', 'product_research_stage',
+        'goal_verification_result', 'goal_no_action', 'goal_blocked', 'recovery',
+    )
+    events = list_task_events(store, task_id, kinds=_HISTORY_KINDS)
     records = [*_artifact_records(events), *_progress_records(events), *_gap_records(store, task_id)]
     records.extend({**row, 'record_id': row['delivery_id'], 'kind': 'accepted_delivery_projection',
                     'carrier_claims': accepted_carrier_claims(row, evidence)}

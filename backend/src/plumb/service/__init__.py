@@ -7,5 +7,8 @@ control-plane behavior lives here once (DRY) rather than being re-derived per en
 """
 
 from plumb.service.facade import PlumbService, TaskNotFound
+from plumb.wiring import ensure_default_wiring
+
+ensure_default_wiring()
 
 __all__ = ['PlumbService', 'TaskNotFound']

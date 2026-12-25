@@ -130,8 +130,7 @@ def writer_turn(path, deadline, cancelled):
 def _acquire(waiter: _Waiter, deadline, cancelled):
     while True:
         if waiter.granted:
-            if cancelled is not None and cancelled():
-                raise InterruptedError('Repository write wait cancelled before transaction start.')
+            check_wait(deadline, cancelled)
             return
         check_wait(deadline, cancelled)
         remaining = max(0.0, deadline - time.monotonic())

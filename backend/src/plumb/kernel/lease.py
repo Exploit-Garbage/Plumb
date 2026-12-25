@@ -34,15 +34,23 @@ class LeaseManager:
         """Attach a lease owned by ``owner`` with a TTL from now; the first beat is now."""
         now = self._clock.now()
         leased = session.record.with_lease(owner, now + self._ttl_s, now)
-        return (store or self._store).save_session(Stored(leased, session.revision))
+        target_store = store or self._store
+        saved = target_store.save_session(Stored(leased, session.revision))
+        if hasattr(target_store, 'record_session_heartbeat'):
+            target_store.record_session_heartbeat(leased)
+        return saved
 
     def heartbeat(self, session: Stored[Session], *, store=None) -> Stored[Session]:
-        """Renew the lease: push the deadline out and stamp the beat (proof of life)."""
+        """Renew the lease into ``session_leases`` without bumping ``sessions`` CAS revision or UI dirty version."""
         now = self._clock.now()
         beaten = session.record.with_lease(
             session.record.lease_owner, now + self._ttl_s, now
         )
-        return (store or self._store).save_session(Stored(beaten, session.revision))
+        target_store = store or self._store
+        if hasattr(target_store, 'record_session_heartbeat'):
+            target_store.record_session_heartbeat(beaten)
+            return Stored(beaten, session.revision)
+        return target_store.save_session(Stored(beaten, session.revision))
 
     def release(self, session: Stored[Session]) -> Stored[Session]:
         """Drop the lease on a finished session so the reaper never considers it."""

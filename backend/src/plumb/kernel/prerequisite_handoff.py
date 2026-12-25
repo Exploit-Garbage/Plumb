@@ -4,9 +4,9 @@ from dataclasses import replace
 
 from plumb.contracts.prerequisite import PHASE
 from plumb.kernel import gates, statuses
+from plumb.kernel.prerequisites import handoff_basis
 from plumb.kernel.review_scope import assigned_evidence_review
 from plumb.kernel.store import Stored
-from plumb.workflow.prerequisites import handoff_basis
 
 
 def judge_prerequisite_handoff(store, work, delivery, evidence):

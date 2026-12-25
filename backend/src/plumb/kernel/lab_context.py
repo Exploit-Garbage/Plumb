@@ -28,7 +28,10 @@ def prepare_lab_context(work, store, evidence, root, *, events=None):
             return ''
         if not (stage.startswith('dag:') or stage == ''):
             return ''
-    events = store.list_events(work.task_id) if events is None else events
+    if events is None:
+        from plumb.kernel.store import list_task_events
+
+        events = list_task_events(store, work.task_id, kinds=('host_tool',))
     observations = [event for event in events
                     if event.get('kind') == 'host_tool'
                     and (event['tool'].startswith('plumb_lab_') or event['tool'] == 'plumb_docs_read')]

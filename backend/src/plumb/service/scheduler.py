@@ -74,8 +74,10 @@ class PersistentScheduler:
         return self.status(task_id)
 
     def run_once(self):
-        queued = sorted(self.store._repo.list_collection(REQUESTS),
-                        key=lambda row: int(row[0].removeprefix('dispatch-')))
+        queued = sorted(
+            self.store._repo.list_collection(REQUESTS, status='queued'),
+            key=lambda row: int(row[0].removeprefix('dispatch-')),
+        )
         for identifier, request, _revision in queued:
             if request['product_id'] != self.product_id or request['status'] != 'queued':
                 continue
@@ -148,7 +150,19 @@ class PersistentScheduler:
             waiting = task.status == statuses.RUNNING and error is None and active
             if waiting:
                 state = 'queued'
-            updated = {**current, 'status': state, 'result': result, 'error': error, 'waiting': waiting}
+            slim_result = result
+            if isinstance(result, dict) and (
+                len(result) > 12
+                or any(isinstance(v, (list, dict)) and len(v) > 16 for v in result.values())
+                or any(isinstance(v, str) and len(v) > 2048 for v in result.values())
+            ):
+                slim_result = {
+                    'task_id': body['task_id'],
+                    'status': result.get('status'),
+                    'converged': result.get('converged'),
+                    'summary_only': True,
+                }
+            updated = {**current, 'status': state, 'result': slim_result, 'error': error, 'waiting': waiting}
             store._repo.save(REQUESTS, identifier, updated, revision)
         return updated
 
@@ -169,7 +183,7 @@ class PersistentScheduler:
             stop.wait(poll_seconds)
 
     def _launch_queued(self):
-        queued = self.store._repo.list_collection(REQUESTS)
+        queued = self.store._repo.list_collection(REQUESTS, status='queued')
         for identifier, request, _revision in queued:
             if self._stop.is_set():
                 break
@@ -224,6 +238,6 @@ class PersistentScheduler:
     @staticmethod
     def _requests(store, task_id, states=None):
         rows = [(identifier, body, revision)
-                for identifier, body, revision in store._repo.list_collection(REQUESTS)
-                if body['task_id'] == task_id and (states is None or body['status'] in states)]
+                for identifier, body, revision in store._repo.list_collection(REQUESTS, task_id=task_id)
+                if body.get('task_id') == task_id and (states is None or body.get('status') in states)]
         return sorted(rows, key=lambda row: int(row[0].removeprefix('dispatch-')))

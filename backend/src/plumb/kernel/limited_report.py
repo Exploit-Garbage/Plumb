@@ -50,10 +50,10 @@ def settlement(store, request):
 
 def source_basis(store, task_id, *, version=2):
     from plumb.contracts.io_registry import PortType
+    from plumb.kernel.impact_basis import validity_basis
     from plumb.kernel.port_bus import list_packets
     from plumb.kernel.port_publication import current_dag_epoch
     from plumb.kernel.runtime_prerequisites import gap_routing_view
-    from plumb.workflow.conductor.impact import validity_basis
 
     task = store.load_task(task_id).record
     excluded = _reporting_ids(store, task_id) if version >= 2 else family_ids(store, task_id)
@@ -221,9 +221,9 @@ def family_current(store, work):
 
 def _research_available(store, task_id):
     from plumb.kernel.environment_dispatch import dispatch_ready
+    from plumb.kernel.impact_basis import static_baseline_gap
     from plumb.kernel.lab_admission import admission_blockers, needs_node
     from plumb.kernel.research_admission import research_wait_refusal
-    from plumb.workflow.conductor.material_index import static_baseline_gap
 
     excluded = family_ids(store, task_id)
     if any(row.record.task_id == task_id and row.record.work_order_id not in excluded
@@ -244,8 +244,8 @@ def _research_available(store, task_id):
 
 def ensure_request(store, ids, evidence, task_id, reason, *, purpose=PURPOSE_BLOCKED_SNAPSHOT):
     """Called at an existing idle/block or goal-closure boundary, in its transaction; never executes work."""
+    from plumb.kernel.impact_basis import hard_wait
     from plumb.kernel.research_contract import enabled
-    from plumb.workflow.conductor.impact import hard_wait
 
     if evidence is None or not enabled(store, task_id) or hard_wait(store, task_id):
         return None

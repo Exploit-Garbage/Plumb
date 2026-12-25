@@ -17,8 +17,11 @@ MAX_PROTOCOL_SUCCESSORS = 2
 
 def protocol_recovery_usage(store, review):
     """Queue reservations survive restarts and replacement names; operator action is separate."""
-    operator_reviews = {event['review_work_order_id'] for event in store.list_events(review.task_id)
-                        if event.get('kind') == 'expert_exit_review_correction_requested'}
+    operator_reviews = {
+        event['review_work_order_id']
+        for event in store.list_events(review.task_id, kinds=('expert_exit_review_correction_requested',))
+        if event.get('kind') == 'expert_exit_review_correction_requested'
+    }
     return sum(bool(work.replacement_of) and work.work_order_id not in operator_reviews
                for work in _same_submission_reviews(store, review))
 
@@ -36,9 +39,11 @@ def protocol_replacement_problem(store, review):
 def protocol_recovery_admission(store, evidence, work):
     if not work.exit_review_for:
         return ''
-    operator_review = any(event.get('kind') == 'expert_exit_review_correction_requested'
-                         and event['review_work_order_id'] == work.work_order_id
-                         for event in store.list_events(work.task_id))
+    operator_review = any(
+        event.get('kind') == 'expert_exit_review_correction_requested'
+        and event['review_work_order_id'] == work.work_order_id
+        for event in store.list_events(work.task_id, kinds=('expert_exit_review_correction_requested',))
+    )
     if not work.replacement_of and not operator_review:
         return ''
     from plumb.kernel.exit_review import _source_current
@@ -63,7 +68,7 @@ def recover_interim_reviews(store, ids, task_id, evidence):
     """Recheck deferred review recovery on normal rounds, without resuming a blocked task."""
     if evidence is None or execution_block_reason(store, task_id) or input_wait_reason(store, task_id):
         return
-    events = store.list_events(task_id)
+    events = store.list_events(task_id, kinds=('expert_exit_review_settled',))
     failed = {event['review_work_order_id'] for event in events
               if event.get('kind') == 'expert_exit_review_settled'
               and event.get('failure_kind') == 'review_protocol'}
@@ -191,7 +196,10 @@ def _original_current(store, source, review):
 
 
 def _block_recovery(store, ids, review, code, reason):
-    events = store.list_events(review.task_id)
+    events = store.list_events(
+        review.task_id,
+        kinds=('expert_exit_review_protocol_recovery_blocked',),
+    )
     if any(event.get('kind') == 'expert_exit_review_protocol_recovery_blocked'
            and event['review_work_order_id'] == review.work_order_id and event['code'] == code
            and event['reason'] == reason for event in events):

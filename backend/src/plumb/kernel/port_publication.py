@@ -189,6 +189,11 @@ def has_positive_findings(
         'hardcoded_credentials.csv',
         'credentials_secrets.csv',
         'harvested_materials.csv',
+        'module_resolution_index.csv',
+        'reclaim_index.csv',
+        'fake_object_index.csv',
+        'oracle_index.csv',
+        'binary_exploit_index.csv',
     ):
         if csv_name in raw_by_path:
             rows = _csv_rows(raw_by_path[csv_name])

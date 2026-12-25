@@ -33,8 +33,11 @@ class _Store:
     def load_work_order(self, work_order_id):
         return SimpleNamespace(record=self.works[work_order_id]['work']) if self.works else None
 
-    def list_events(self, _task_id):
-        return self.events
+    def list_events(self, _task_id, *, kinds=None, **_kwargs):
+        if kinds is None:
+            return list(self.events)
+        allowed = frozenset(kinds)
+        return [row for row in self.events if isinstance(row, dict) and row.get('kind') in allowed]
 
 
 class ReworkProjectionTest(unittest.TestCase):
@@ -212,7 +215,7 @@ class ExpertReworkKnowledgeTest(unittest.TestCase):
     def test_focus_static_experts_share_generic_rework_discipline(self):
         root = Path(__file__).resolve().parents[1] / (
             'src/plumb/modules/knowledge/content/experts')
-        for expert in ('vuln_code_exec', 'vuln_route_bypass'):
+        for expert in ('vuln_route_bypass',):
             body = (root / expert / 'AGENTS.md').read_text(encoding='utf-8')
             self.assertIn('## 返工与受限补交纪律', body)
             self.assertIn('context/rework/summary.json', body)

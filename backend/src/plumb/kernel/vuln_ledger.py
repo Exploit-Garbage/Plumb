@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import io
 import json
 from pathlib import PurePosixPath
+import re
 import time
 from typing import Iterable, Sequence
 
@@ -1048,10 +1049,130 @@ class VulnLedgerReducer:
         if expert_id == 'report_writer':
             updated_keys.extend(cls._ingest_report_delivery(store, evidence, task_id, by_path))
 
+        # 9. Binary exploit planning artifacts (link/promote matching binary candidate point_ids)
+        if expert_id in _BINARY_EXPLOIT_EXPERTS:
+            updated_keys.extend(
+                cls.link_binary_exploit_artifacts(
+                    store,
+                    evidence=evidence,
+                    task_id=task_id,
+                    producer_expert_id=expert_id,
+                    artifacts=artifacts,
+                    delivery_id=delivery_id,
+                    product_id=product_id,
+                )
+            )
+
         return {
             'updated_keys': list(dict.fromkeys(updated_keys)),
             'stale_packet_ids': sorted(stale_packets),
         }
+
+    @classmethod
+    def link_binary_exploit_artifacts(
+        cls,
+        store,
+        *,
+        task_id: str,
+        producer_expert_id: str,
+        artifacts: Sequence[dict] = (),
+        summary_meta: dict | None = None,
+        packet_id: str = '',
+        delivery_id: str = '',
+        product_id: str = '',
+        evidence=None,
+    ) -> list[str]:
+        """Link accepted ``BINARY_EXPLOIT_ARTIFACT_SET`` artifacts to matching binary candidates in ``vuln_ledger``.
+
+        Re-opens ``CONDITION_BLOCKED`` binary primitives to ``STATIC_CANDIDATE`` for dynamic verification
+        and attaches blueprint lineage/references without self-certifying dynamic reproduction.
+        """
+        if store is None or not task_id or not hasattr(store, '_repo'):
+            return []
+        meta = summary_meta or {}
+        explicit_tokens: list[str] = []
+        for k in ('point_ids', 'vuln_keys', 'referenced_points', 'target_points'):
+            explicit_tokens.extend(_parse_token_list(meta.get(k)))
+
+        artifact_refs: list[str] = []
+        for item in artifacts or ():
+            if not isinstance(item, dict):
+                continue
+            ref = str(item.get('artifact_ref') or '').strip()
+            if ref:
+                artifact_refs.append(ref)
+            rel = str(item.get('relative_path') or '').strip().lower()
+            if evidence is not None and (item.get('artifact_ref') or 'bytes_data' in item or 'content' in item):
+                if rel.endswith('.csv'):
+                    for row in _safe_read_csv(item, evidence, task_id):
+                        for col in ('point_id', 'point_ids', 'vuln_key', 'vuln_keys', 'primitive_id'):
+                            if row.get(col):
+                                explicit_tokens.extend(_parse_token_list(row[col]))
+                elif rel.endswith('.json') or not rel.endswith('.md'):
+                    doc = _safe_read_json(item, evidence, task_id)
+                    for col in ('point_id', 'point_ids', 'vuln_key', 'vuln_keys', 'primitive_id'):
+                        if doc.get(col):
+                            explicit_tokens.extend(_parse_token_list(doc[col]))
+
+        if packet_id:
+            artifact_refs.append(packet_id)
+        unique_tokens = list(dict.fromkeys(t for t in explicit_tokens if t))
+
+        all_entries = cls.list_entries(store, task_id)
+        by_vkey = {e.vuln_key: e for e in all_entries}
+        by_pid: dict[str, list[VulnLedgerEntry]] = {}
+        for entry in all_entries:
+            by_pid.setdefault(entry.point_id, []).append(entry)
+
+        matched_keys: list[str] = []
+        for tok in unique_tokens:
+            src, pid = _parse_qualified_point(tok)
+            if src and f'{src}:{pid}' in by_vkey:
+                matched_keys.append(f'{src}:{pid}')
+            elif pid and pid in by_pid:
+                for cand in by_pid[pid]:
+                    matched_keys.append(cand.vuln_key)
+            # Fail-closed lineage (Redline #1): never fabricate a brand-new static candidate
+            # under ``vuln_mem_primitive`` from an unmatched binary exploit blueprint token,
+            # and never blanket-reopen unrelated CONDITION_BLOCKED entries on empty tokens.
+
+        touched: list[str] = []
+        rel_tag = {
+            'relation': 'binary_exploit_artifact',
+            'producer': producer_expert_id,
+            **({'packet_id': packet_id} if packet_id else {}),
+        }
+        with store.transaction() as tx:
+            repo = tx._repo
+            for vkey in dict.fromkeys(matched_keys):
+                src, pid = vkey.split(':', 1)
+                rec_id = vuln_record_id(task_id, src, pid)
+                loaded = repo.load(VULN_LEDGER, rec_id)
+                if loaded is None:
+                    continue
+                existing, rev = loaded
+                cur_state = str(existing.get('state') or STATE_STATIC_CANDIDATE)
+                next_state = (
+                    STATE_STATIC_CANDIDATE
+                    if cur_state == STATE_CONDITION_BLOCKED
+                    else cur_state
+                )
+                entry = cls._build_updated_entry(
+                    existing=existing,
+                    task_id=task_id,
+                    product_id=product_id or str(existing.get('product_id', '')),
+                    source_expert_id=src,
+                    point_id=pid,
+                    new_state=next_state,
+                    actor=producer_expert_id,
+                    delivery_id=delivery_id,
+                    evidence_refs=tuple(dict.fromkeys(artifact_refs)),
+                    related_vulns=(dict(rel_tag, vuln_key=vkey),),
+                    reason=f'linked binary exploit artifact from {producer_expert_id}',
+                )
+                repo.save(VULN_LEDGER, rec_id, entry.as_dict(), rev)
+                touched.append(vkey)
+        return list(dict.fromkeys(touched))
 
     @classmethod
     def _ingest_merge_auditor(cls, store, evidence, task_id: str, by_path: dict) -> list[str]:
@@ -1698,6 +1819,156 @@ def _read_bytes(item: dict, evidence, task_id: str) -> bytes:
         val = item['content']
         return val if isinstance(val, bytes) else val.encode('utf-8')
     return evidence.read_bytes(task_id, str(item['artifact_ref']))
+
+
+_BINARY_EXPLOIT_EXPERTS = frozenset({
+    'binary_symbol_resolver',
+    'heap_layout_planner',
+    'runtime_object_forger',
+    'remote_oracle_planner',
+    'binary_exploit_architect',
+})
+_TIER0_RCE_EXPERTS = frozenset({
+    'vuln_code_exec',
+    'vuln_deserialization',
+    'vuln_route_bypass',
+    'vuln_mem_primitive',
+    'vuln_rop_chain',
+})
+_TIER1_PIVOT_EXPERTS = frozenset({
+    'vuln_file_access',
+    'vuln_server_injection',
+    'vuln_sqli',
+    'vuln_object_injection',
+    'vuln_protocol_auth',
+    'auth_rce_expert',
+    'vuln_sandbox_app',
+    'vuln_sandbox_runtime',
+})
+_TIER2_NET_EXPERTS = frozenset({
+    'vuln_ssrf',
+    'vuln_xxe_xml',
+    'vuln_http_protocol',
+    'vuln_crypto_misuse',
+})
+_EXPLICIT_UNAUTH_TOKENS = ('anon', 'unauth', 'pre_auth', 'pre-auth', 'no_auth', 'no-auth')
+_UNAUTH_TOKENS = (*_EXPLICIT_UNAUTH_TOKENS, 'public', 'none', 'bypass')
+_ADMIN_TOKENS = (
+    'admin', 'superuser', 'root_role', 'high_privilege',
+    'system_admin', 'internal_only', 'privileged',
+)
+_LOW_PRIV_TOKENS = ('low', 'guest', 'default', 'user', 'member', 'standard', 'authenticated', 'auth')
+_RCE_CLASS_TOKENS = (
+    'rce', 'code_exec', 'command', 'deserial', 'eval',
+    'ssti', 'template', 'jndi', 'mem_', 'overflow',
+)
+_ROP_CLASS_RE = re.compile(r'\b(?:rop|rop_chain)\b')
+_DISRUPTIVE_CANDIDATE_TOKENS = (
+    'supervisor',
+    'restart',
+    'reboot',
+    'vmoptions',
+    'jvm_arg',
+    'argv',
+    'lifecycle',
+    'daemon_reload',
+    'container_restart',
+)
+
+
+def _has_rce_class_token(combined_cls: str) -> bool:
+    return any(t in combined_cls for t in _RCE_CLASS_TOKENS) or bool(_ROP_CLASS_RE.search(combined_cls))
+
+
+def is_disruptive_candidate(entry: VulnLedgerEntry | dict | None) -> bool:
+    """Return True if a candidate ledger entry indicates lifecycle/service-restart mutation."""
+    if entry is None:
+        return False
+    if isinstance(entry, dict):
+        parts = [
+            str(entry.get('point_id') or ''),
+            str(entry.get('vuln_key') or ''),
+            str(entry.get('summary') or ''),
+        ]
+        conds = entry.get('exploitation_conditions') or ()
+        blocking = str(entry.get('blocking_condition') or '')
+    else:
+        parts = [
+            str(entry.point_id or ''),
+            str(entry.vuln_key or ''),
+            str(entry.summary or ''),
+        ]
+        conds = entry.exploitation_conditions or ()
+        blocking = str(entry.blocking_condition or '')
+    if isinstance(conds, (list, tuple)):
+        parts.extend(str(c) for c in conds)
+    if blocking:
+        parts.append(blocking)
+    haystack = ' '.join(parts).lower()
+    return any(tok in haystack for tok in _DISRUPTIVE_CANDIDATE_TOKENS)
+
+
+def candidate_verification_priority_key(
+    entry: VulnLedgerEntry | dict | None,
+    vuln_key: str = '',
+    *,
+    is_disruptive: bool = False,
+) -> tuple[int, int, int, int, str]:
+    """Deterministic RCE-first verification priority tuple for ``dynamic_prober`` & blackboard queue.
+
+    Tuple layout: ``(disruptive_rank, auth_tier, rce_sink_tier, has_blocking_ctrl, vuln_key)``
+    where lower values dispatch first. Guarantees anonymous/pre-auth RCE & auth-bypass candidates
+    always verify ahead of ``vuln_admin_surface`` or high-privilege findings.
+    """
+    if isinstance(entry, VulnLedgerEntry):
+        src_expert = entry.source_expert_id
+        auth_raw = entry.auth_mode
+        vclass = entry.vuln_class
+        summary = entry.summary
+        blocking = entry.blocking_condition
+        key = vuln_key or entry.vuln_key
+    elif isinstance(entry, dict):
+        src_expert = str(entry.get('source_expert_id') or '')
+        auth_raw = str(entry.get('auth_mode') or '')
+        vclass = str(entry.get('vuln_class') or '')
+        summary = str(entry.get('summary') or '')
+        blocking = str(entry.get('blocking_condition') or '')
+        key = vuln_key or str(entry.get('vuln_key') or '')
+    else:
+        src_expert = vuln_key.split(':', 1)[0] if ':' in vuln_key else ''
+        auth_raw = ''
+        vclass = ''
+        summary = ''
+        blocking = ''
+        key = vuln_key
+
+    auth_low = auth_raw.strip().lower()
+    if not auth_low or auth_low == 'unknown':
+        auth_tier = 2
+    elif any(tok in auth_low for tok in _EXPLICIT_UNAUTH_TOKENS):
+        auth_tier = 0
+    elif any(tok in auth_low for tok in _ADMIN_TOKENS):
+        auth_tier = 3
+    elif any(tok in auth_low for tok in _UNAUTH_TOKENS):
+        auth_tier = 0
+    elif any(tok in auth_low for tok in _LOW_PRIV_TOKENS):
+        auth_tier = 1
+    else:
+        auth_tier = 2
+
+    combined_cls = f'{vclass} {summary}'.lower().strip()
+    is_rce_cls = _has_rce_class_token(combined_cls)
+    if src_expert in _TIER0_RCE_EXPERTS or (src_expert == 'free_auditor' and (is_rce_cls or not combined_cls)):
+        sink_tier = 0
+    elif src_expert in _TIER1_PIVOT_EXPERTS or is_rce_cls:
+        sink_tier = 1
+    elif src_expert in _TIER2_NET_EXPERTS or src_expert == 'free_auditor':
+        sink_tier = 2
+    else:
+        sink_tier = 3
+
+    has_blocker = 1 if str(blocking or '').strip() else 0
+    return (1 if is_disruptive else 0, auth_tier, sink_tier, has_blocker, key)
 
 
 def reduce_delivery_into_ledger(

@@ -344,7 +344,7 @@ def static_audit_partial_usable(
 
     if not has_port_bus(store, task_id):
         return False
-    if validate_expert_outputs(work_order.expert_id, artifacts, evidence, task_id):
+    if validate_expert_outputs(work_order.expert_id, artifacts, evidence, task_id, store=store, work=work_order):
         return False
     return bool(has_positive_findings(work_order.expert_id, delivery, artifacts, evidence, task_id))
 

@@ -20,6 +20,7 @@ def record_cooldown(store, provider_id, now, delay, session_id):
             'failure_session_id': session_id, 'updated_at': now}
     if delay:
         body['last_limit_at'] = now
+        body['clean_success_streak'] = 0
         if 'adaptive_capacity' not in previous or now >= previous.get('cooldown_until', 0):
             body.update(_reduce_capacity(store, provider_id, previous, now))
     store._repo.save(COLLECTION, provider_id, body, prior[1] if prior else 0)
@@ -168,6 +169,10 @@ def record_admission(store, provider_id, now, *, capacity=None):
     state = {**state, 'admitted_peak': max(state.get('admitted_peak', 0),
                                           _inflight_count(store, provider_id))}
     if capacity is not None:
+        if state.get('configured_capacity') not in (None, capacity):
+            # Configured capacity changed: reset stale adaptive throttling ceiling cleanly
+            state.pop('adaptive_capacity', None)
+            state.pop('clean_success_streak', None)
         state['configured_capacity'] = capacity
     if state.get('pace_until', 0) > now:
         state['next_admission_at'] = now + RECOVERY_SPACING_S
@@ -223,13 +228,18 @@ def record_success(store, session, now):
         updated['quota_source_session_id'] = ''
         changed = True
     if 'adaptive_capacity' in updated:
+        streak = int(updated.get('clean_success_streak', 0) or 0) + 1
+        updated['clean_success_streak'] = streak
+        changed = True
         quiet_since = max(updated.get('last_limit_at', 0), updated.get('last_capacity_increase_at', 0))
-        if now >= max(updated.get('cooldown_until', 0), quiet_since + RECOVERY_WINDOW_S):
+        fast_window_s = RECOVERY_WINDOW_S / 3.0 if streak >= 3 else RECOVERY_WINDOW_S
+        if now >= max(updated.get('cooldown_until', 0), quiet_since + fast_window_s):
             capacity = updated['adaptive_capacity']
             ceiling = updated.get('configured_capacity', capacity)
             if capacity < ceiling:
-                updated['adaptive_capacity'] = capacity + 1
+                step = 2 if (streak >= 4 and ceiling - capacity >= 4) else 1
+                updated['adaptive_capacity'] = min(ceiling, capacity + step)
                 updated['last_capacity_increase_at'] = now
-                changed = True
+                updated['clean_success_streak'] = 0
     if changed:
         store._repo.save(COLLECTION, session.provider_id, updated, revision)

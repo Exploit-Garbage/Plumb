@@ -20,7 +20,8 @@ def attach(request, kernel, session_id):
     session = kernel._store.load_session(session_id).record
     if session.repair_of_session_id:
         return request
-    actions = {row['id']: row for row in kernel._store.list_events(request.task_id)
+    actions = {row['id']: row for row in kernel._store.list_events(
+        request.task_id, kinds=('research_action_candidate',))
                if row.get('kind') == 'research_action_candidate'}
     if not actions:
         return request
@@ -46,7 +47,7 @@ def attach(request, kernel, session_id):
 
 
 def _assessed_ids(store, task_id):
-    return {row['action_id'] for row in store.list_events(task_id)
+    return {row['action_id'] for row in store.list_events(task_id, kinds=('research_timing_assessment',))
             if row.get('kind') == 'research_timing_assessment'}
 
 

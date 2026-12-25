@@ -29,15 +29,11 @@ _PREPARATION_PURPOSES = {
 
 
 def _list_progress_events(store, task_id):
-    try:
-        return store.list_events(
-            task_id, kinds=_PROGRESS_EVENT_KINDS, tool='plumb_environment_record',
-        )
-    except TypeError:
-        try:
-            return store.list_events(task_id, kinds=_PROGRESS_EVENT_KINDS)
-        except TypeError:
-            return store.list_events(task_id)
+    from plumb.kernel.store import list_task_events
+
+    return list_task_events(
+        store, task_id, kinds=_PROGRESS_EVENT_KINDS, tool='plumb_environment_record',
+    )
 
 
 def task_progress(store, task_id, *, execution=None):

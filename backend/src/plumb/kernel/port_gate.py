@@ -40,6 +40,8 @@ _STATIC_SUMMARY_FENCE_RE = re.compile(
 _RUNTIME_CAPABILITY_KEYS = (
     'container_up',
     'http_reachable',
+    'tcp_service_reachable',
+    'local_harness_ready',
     'app_initialized',
     'auth_ready',
     'full_business_ready',
@@ -316,6 +318,7 @@ def validate_expert_outputs(
                     slot=slot,
                     raw_by_path=raw_by_path,
                     kb_root=Path(kb_root) if kb_root is not None else None,
+                    work=work,
                 )
             )
 
@@ -1596,12 +1599,44 @@ def _format_checker_problem(slot_name: str, item) -> str:
     return f'[{slot_name}] {item!r}'
 
 
+def _resolve_static_audit_coverage_policy(
+    script_path: Path,
+    work=None,
+) -> dict:
+    if work is not None:
+        ac = getattr(work, 'artifact_contract', None)
+        if isinstance(ac, dict):
+            static_cfg = ac.get('static_audit')
+            if isinstance(static_cfg, dict):
+                cp = static_cfg.get('coverage_policy')
+                if isinstance(cp, dict) and cp.get('unit'):
+                    return dict(cp)
+            port_cp = ac.get('port_static_coverage_policy')
+            if isinstance(port_cp, dict) and port_cp.get('unit'):
+                return dict(port_cp)
+        # Respect the frozen WorkOrder contract at runtime (never mutate unbound work behind its back).
+        return {}
+    agents_md = script_path.parent.parent / 'AGENTS.md'
+    if agents_md.is_file():
+        try:
+            text = agents_md.read_text(encoding='utf-8')
+            match = re.match(r'^---\s*\n(.*?)\n---', text, re.DOTALL)
+            if match:
+                from plumb.kernel.expert_policy import _static_audit_coverage
+
+                return _static_audit_coverage(match.group(1))
+        except Exception:
+            pass
+    return {'version': 1, 'unit': 'interface_identity', 'required_sub_item_ids': []}
+
+
 def _run_slot_checker_script(
     *,
     expert_id: str,
     slot: OutputSlot,
     raw_by_path: dict[str, bytes],
     kb_root: Path | None,
+    work=None,
 ) -> list[str]:
     script_path = _resolve_checker_path(expert_id, slot.checker_script, kb_root)
     if script_path is None:
@@ -1620,7 +1655,10 @@ def _run_slot_checker_script(
         return [_format_checker_problem(slot.name, item) for item in problems]
 
     if script_name == 'static_audit_check.py':
-        snapshot, prep_errors = _build_static_audit_snapshot(expert_id, slot.name, raw_by_path)
+        coverage_policy = _resolve_static_audit_coverage_policy(script_path, work=work)
+        snapshot, prep_errors = _build_static_audit_snapshot(
+            expert_id, slot.name, raw_by_path, coverage_policy=coverage_policy,
+        )
         if prep_errors:
             return prep_errors
         problems = module.check(snapshot) or ()
@@ -1646,6 +1684,8 @@ def _build_static_audit_snapshot(
     expert_id: str,
     slot_name: str,
     raw_by_path: dict[str, bytes],
+    *,
+    coverage_policy: dict | None = None,
 ) -> tuple[dict, list[str]]:
     errors: list[str] = []
     matrix_text = raw_by_path['coverage_matrix.csv'].decode('utf-8')
@@ -1727,6 +1767,7 @@ def _build_static_audit_snapshot(
 
     snapshot = {
         'expert_id': expert_id,
+        'coverage_policy': dict(coverage_policy) if isinstance(coverage_policy, dict) else {},
         'rows': matrix_rows,
         'groups': recon.get('groups', []) if isinstance(recon, dict) else [],
         'traces': recon.get('traces', []) if isinstance(recon, dict) else [],
@@ -2033,6 +2074,15 @@ def extract_packet_capabilities_and_meta(
                         )
                         if unresolved_pref is not None and unresolved_pref > 0:
                             meta['unresolved_prefix_count'] = unresolved_pref
+                    for int_key in ('unauthenticated_count', 'anonymous_count'):
+                        if _is_nonneg_int(loc_doc.get(int_key)):
+                            meta['unauthenticated_count'] = loc_doc[int_key]
+                            break
+                    for bool_key in ('has_file_upload', 'has_serialization', 'has_template_or_script'):
+                        if isinstance(loc_doc.get(bool_key), bool) and loc_doc[bool_key]:
+                            meta[bool_key] = True
+                    if meta.get('inventory_dir_abs'):
+                        _populate_local_shard_surface_signals(meta['inventory_dir_abs'], meta)
             elif 'network_interfaces.csv' in raw_by_path:
                 rows = _parse_csv_dicts(raw_by_path['network_interfaces.csv'])
                 meta['interface_count'] = len(rows)
@@ -2042,6 +2092,15 @@ def extract_packet_capabilities_and_meta(
                 )
                 if unknown_auth:
                     meta['unknown_auth_boundary_count'] = unknown_auth
+                _scan_route_rows_for_surface_signals(rows, meta)
+        elif slot.port_type == PortType.SUPPLY_CHAIN_INVENTORY:
+            sc_rows = _parse_csv_dicts(raw_by_path.get('supply_chain.csv', b''))
+            vuln_rows = _parse_csv_dicts(raw_by_path.get('component_vulnerabilities.csv', b''))
+            if sc_rows:
+                meta['component_count'] = len(sc_rows)
+            if vuln_rows:
+                meta['vulnerable_component_count'] = len(vuln_rows)
+            _scan_supply_chain_for_surface_signals([*sc_rows, *vuln_rows], meta)
         elif slot.port_type == PortType.CREDENTIAL_INVENTORY:
             for cred_csv in ('hardcoded_credentials.csv', 'credentials_secrets.csv'):
                 if cred_csv in raw_by_path:
@@ -2146,6 +2205,43 @@ def extract_packet_capabilities_and_meta(
                         meta['open_frontiers'] = open_frontiers[:6]
             if refs:
                 meta['referenced_points'] = sorted(refs)
+        elif slot.port_type == PortType.BINARY_EXPLOIT_ARTIFACT_SET:
+            refs: set[str] = set()
+            row_count = 0
+            for bin_csv in (
+                'module_resolution_index.csv',
+                'reclaim_index.csv',
+                'fake_object_index.csv',
+                'oracle_index.csv',
+                'binary_exploit_index.csv',
+            ):
+                if bin_csv in raw_by_path:
+                    rows = _parse_csv_dicts(raw_by_path[bin_csv])
+                    row_count += len(rows)
+                    refs.update(_extract_referenced_points_from_rows(rows))
+                    for row in rows:
+                        for col in ('point_id', 'point_ids', 'vuln_key', 'vuln_keys', 'primitive_id'):
+                            raw_val = str(row.get(col) or '').strip()
+                            if not raw_val:
+                                continue
+                            if raw_val.startswith('['):
+                                try:
+                                    parsed_list = json.loads(raw_val)
+                                    if isinstance(parsed_list, list):
+                                        for item in parsed_list:
+                                            tok = str(item or '').strip()
+                                            if tok:
+                                                refs.add(tok)
+                                        continue
+                                except json.JSONDecodeError:
+                                    pass
+                            for tok in re.split(r'[;,\s|]+', raw_val):
+                                if tok.strip():
+                                    refs.add(tok.strip())
+            meta['artifact_row_count'] = row_count
+            if refs:
+                meta['point_ids'] = sorted(refs)
+                meta['referenced_points'] = sorted(refs)
         elif slot.port_type == PortType.VERIFIED_EXPLOIT_SET:
             if 'poc_index.csv' in raw_by_path:
                 rows = _parse_csv_dicts(raw_by_path['poc_index.csv'])
@@ -2158,6 +2254,68 @@ def extract_packet_capabilities_and_meta(
                     meta['referenced_points'] = sorted(refs)
 
     return tuple(dict.fromkeys(caps)), meta
+
+
+_UNAUTH_BOUNDARY_VALUES = frozenset({
+    'unauthenticated', 'unauth', 'none', 'public', 'anonymous', 'open', 'no_auth', 'false',
+})
+_SERIALIZATION_SURFACE_TOKENS = (
+    'fastjson', 'jackson', 'xstream', 'hessian', 'kryo', 'pickle', 'marshal',
+    'objectinputstream', 'deserializ', 'snakeyaml', 'pyyaml', 'commons-collections', 'shiro',
+)
+_UPLOAD_SURFACE_TOKENS = ('upload', 'multipart', 'commons-fileupload', 'multer')
+_TEMPLATE_SURFACE_TOKENS = (
+    'freemarker', 'velocity', 'thymeleaf', 'jinja', 'mako', 'ognl', 'spel',
+    'mvel', 'groovy', 'rhino', 'nashorn', 'aviator', 'qlexpress', 'ssti',
+)
+
+
+def _scan_route_rows_for_surface_signals(rows: Sequence[dict], meta: dict) -> None:
+    unauth = 0
+    for row in rows:
+        ab = str(row.get('auth_boundary') or '').strip().lower()
+        if ab in _UNAUTH_BOUNDARY_VALUES:
+            unauth += 1
+        blob = ' '.join(str(v) for v in row.values() if v).lower()
+        if not meta.get('has_file_upload') and any(tok in blob for tok in _UPLOAD_SURFACE_TOKENS):
+            meta['has_file_upload'] = True
+        if not meta.get('has_serialization') and any(tok in blob for tok in _SERIALIZATION_SURFACE_TOKENS):
+            meta['has_serialization'] = True
+        if not meta.get('has_template_or_script') and any(tok in blob for tok in _TEMPLATE_SURFACE_TOKENS):
+            meta['has_template_or_script'] = True
+    if unauth and 'unauthenticated_count' not in meta:
+        meta['unauthenticated_count'] = unauth
+
+
+def _populate_local_shard_surface_signals(inventory_dir_abs: str, meta: dict) -> None:
+    try:
+        inv_dir = Path(inventory_dir_abs)
+        if not inv_dir.is_dir():
+            return
+        shard_files = sorted(
+            p for p in inv_dir.iterdir()
+            if p.is_file() and p.name.startswith('interfaces_') and p.name.endswith('.csv')
+        )
+        if not shard_files:
+            return
+        all_rows: list[dict] = []
+        for shard_path in shard_files[:64]:
+            all_rows.extend(_parse_csv_dicts(shard_path.read_bytes()))
+        if all_rows:
+            _scan_route_rows_for_surface_signals(all_rows, meta)
+    except Exception:
+        return
+
+
+def _scan_supply_chain_for_surface_signals(rows: Sequence[dict], meta: dict) -> None:
+    for row in rows:
+        blob = ' '.join(str(v) for v in row.values() if v).lower()
+        if not meta.get('has_serialization') and any(tok in blob for tok in _SERIALIZATION_SURFACE_TOKENS):
+            meta['has_serialization'] = True
+        if not meta.get('has_file_upload') and any(tok in blob for tok in _UPLOAD_SURFACE_TOKENS):
+            meta['has_file_upload'] = True
+        if not meta.get('has_template_or_script') and any(tok in blob for tok in _TEMPLATE_SURFACE_TOKENS):
+            meta['has_template_or_script'] = True
 
 
 def _count_local_unknown_auth_boundaries(inventory_dir_abs: str) -> int | None:
@@ -2598,8 +2756,17 @@ def _extract_runtime_capabilities(slot: OutputSlot, raw_by_path: dict[str, bytes
             ):
                 if caps_obj.get('container_up') is not False:
                     achieved.append('container_up')
-                if caps_obj.get('http_reachable') is not False:
-                    achieved.append('http_reachable')
+                addr_clean = server_addr.strip()
+                scheme = addr_clean.lower().split('://', 1)[0] if '://' in addr_clean else ''
+                if scheme in ('tcp', 'tls', 'ssl', 'udp', 'binary', 'socket'):
+                    if caps_obj.get('tcp_service_reachable') is not False:
+                        achieved.append('tcp_service_reachable')
+                elif scheme in ('local', 'file', 'pipe', 'stdin', 'harness') or addr_clean.startswith('/'):
+                    if caps_obj.get('local_harness_ready') is not False:
+                        achieved.append('local_harness_ready')
+                else:
+                    if caps_obj.get('http_reachable') is not False:
+                        achieved.append('http_reachable')
             if (
                 doc.get('installation_completed') is True
                 and doc.get('login_page_is_install_state') is False

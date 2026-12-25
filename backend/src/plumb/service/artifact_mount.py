@@ -7,7 +7,7 @@ from tempfile import NamedTemporaryFile
 
 
 def materialize_import(store, evidence, task_id):
-    manifest = next(event for event in store.list_events(task_id)
+    manifest = next(event for event in store.list_events(task_id, kinds=('artifact_import',))
                     if event.get('kind') == 'artifact_import')
     root = store.sessions_root / '.imports' / task_id
     for item in manifest['artifacts']:

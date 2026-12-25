@@ -306,7 +306,13 @@ def _dispatch_goal_work(conductor, task_id):
         candidate_filter = guard
     else:
         verification = _requested_verification(store, task_id) if changed else None
-        benign_changed = (
+        routine_env_delta = (
+            bool(changed)
+            and verification is None
+            and hasattr(conductor, '_is_routine_active_environment_delta')
+            and conductor._is_routine_active_environment_delta(task_id, changed, inputs)
+        )
+        benign_changed = routine_env_delta or (
             bool(changed) and verification is None
             and any(
                 dispatch_ready(store, row.record)
@@ -463,10 +469,9 @@ def _review_inputs(conductor, task_id):
 
 
 def _events(store, task_id, kind):
-    try:
-        return store.list_events(task_id, kinds=(kind,))
-    except TypeError:
-        return [row for row in store.list_events(task_id) if row.get('kind') == kind]
+    from plumb.kernel.store import list_task_events
+
+    return list_task_events(store, task_id, kinds=(kind,))
 
 
 def _epoch(store, task_id):
@@ -481,7 +486,7 @@ def _shared_messages(store, task_id):
     # Addressed expert messages retain their audience; shared user constraints apply to
     # fresh goal acceptance even after the planner has acknowledged their delivery.
     return [row for _, row, _ in store._repo.list_collection('conversation_messages', task_id=task_id)
-            if row['role'] == 'user' and row['agent_id'] is None and row.get('audience') != 'lead']
+            if row['role'] == 'user' and row.get('agent_id') is None and row.get('audience') != 'lead']
 
 
 def _operator_notes(store, task_id):
@@ -937,12 +942,11 @@ def active_wait_reasons(store, task_id):
 
 
 def distinct_proposals(store, task_id, verdicts, *, resolver_consumers=None):
+    from plumb.kernel.store import list_task_events
+
     epoch = _epoch(store, task_id)
     basis = _proposal_basis(store, task_id)
-    try:
-        admit_events = store.list_events(task_id, kinds=('work_admitted', 'goal_work_admitted'))
-    except TypeError:
-        admit_events = store.list_events(task_id)
+    admit_events = list_task_events(store, task_id, kinds=('work_admitted', 'goal_work_admitted'))
     admitted = [row['proposal'] for row in admit_events
                 if row.get('kind') in ('work_admitted', 'goal_work_admitted')
                 if row['epoch'] == epoch and _unchanged_admission(store, row, basis)]
@@ -957,11 +961,15 @@ def distinct_proposals(store, task_id, verdicts, *, resolver_consumers=None):
             resolver_consumers=(resolver_consumers or {}).get(proposal_index, frozenset()),
         )
         if proposal in admitted:
-            verdict = ProposalVerdict(verdict.proposal, REJECTED,
-                                      'This exact work was already admitted; address its feedback '
-                                      'with a distinct investigation instead of repeating it.')
+            verdict = ProposalVerdict(
+                verdict.proposal,
+                REJECTED,
+                'This exact work was already admitted; address its feedback '
+                'with a distinct investigation instead of repeating it.',
+                benign_redundant=True,
+            )
         elif conflict:
-            verdict = ProposalVerdict(verdict.proposal, REJECTED, conflict)
+            verdict = ProposalVerdict(verdict.proposal, REJECTED, conflict, benign_redundant=True)
         else:
             admitted.append(proposal)
             active.append(verdict.proposal)

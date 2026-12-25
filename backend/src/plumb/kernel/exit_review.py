@@ -172,7 +172,7 @@ def settle_exit_reviews(store, ids, task_id, *, max_attempts=3, evidence=None):
     with store.transaction() as transaction:
         if execution_block_reason(transaction, task_id):
             return
-        events = transaction.list_events(task_id)
+        events = transaction.list_events(task_id, kinds=('expert_exit_review_settled',))
         # Legacy settlements could reject a replacement audit as inactive when the
         # source was blocked by the prior reviewer's protocol failure. Those rows are
         # recoverable without a model call; let the new source-state rule re-evaluate
@@ -228,6 +228,7 @@ def _degrade_unrecoverable_review_protocol_failures(store, ids, task_id, *, evid
         reason = 'L0 checks passed; reviewer session hit unrecoverable protocol failure, preserving author delivery.'
         store.append_delivery(accepted_id, {
             **original,
+            'task_id': src.task_id,
             'delivery_id': accepted_id,
             'disposition': ACCEPTED,
             'reason': reason,
@@ -400,7 +401,7 @@ def _publish_verdict(store, ids, source, review, result, accepted):
     reason = ('Independent exit review passed.' if accepted
               else 'Independent exit review did not pass: ' + result['reason'])
     identifier = ids.mint('del')
-    store.append_delivery(identifier, {**original, 'delivery_id': identifier,
+    store.append_delivery(identifier, {**original, 'task_id': source.task_id, 'delivery_id': identifier,
         'disposition': disposition, 'reason': reason, 'source_delivery_id': original['delivery_id'],
         'review_delivery_id': result['delivery_id'], 'review_work_order_id': review.work_order_id,
         'review_coverage': (result.get('output') or {}).get('exit_gate_coverage', [])})

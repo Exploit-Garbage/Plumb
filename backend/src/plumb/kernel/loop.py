@@ -35,7 +35,7 @@ from plumb.persistence.task_owner import task_owner
 from plumb.kernel.expert_policy import expert_policy, bind_exit_gate, bounded_budget
 from plumb.kernel.environment_dispatch import dispatch_ready, dispatch_block_reason
 from plumb.kernel.scheduling import refresh_dependencies, blocked_delivery_work, waiting_work
-from plumb.kernel.admission import record_demand, record_claim
+from plumb.kernel.admission import clear_lead_demand, record_demand, record_claim
 from plumb.kernel.dialogue_admission import input_wait_reason
 from plumb.kernel.parallel import ParallelSessions
 from plumb.kernel.attempt_execution import (
@@ -81,6 +81,22 @@ _TRANSIENT_NO_ROLLBACK_ERROR_KINDS = frozenset({
     'provider_quota_exhausted',
     'repository_busy',
 })
+
+
+def build_delivery_contract_reminder(work, session=None) -> str:
+    """Concise 4-line deterministic JSON Delivery contract reminder for multi-model protocols."""
+    criterion_ids = [
+        str(item['id'])
+        for item in (getattr(session, 'acceptance_items', None) or ())
+        if isinstance(item, dict) and item.get('id')
+    ]
+    crit_hint = ', '.join(criterion_ids) if criterion_ids else 'exact TaskPack acceptance criteria'
+    return (
+        '\nDeterministic Delivery contract reminder (responses / chat_completions / anthropic_messages):\n'
+        '1. Stage all required OutputSlot files first via staging tools and collect their exact artifact_refs.\n'
+        f'2. Return exact work_order_id={work.work_order_id!r} and cover every criterion_id ({crit_hint}).\n'
+        '3. Output a single raw JSON object matching the Delivery schema with no Markdown fences or surrounding prose.\n'
+    )
 
 @dataclass(frozen=True, slots=True)
 class RoundResult:
@@ -187,14 +203,15 @@ class KernelLoop:
         if execution_block_reason(self._store, task_id):
             self.drain_active(task_id)
             with self._store.transaction() as store:
+                clear_lead_demand(store, task_id)
                 finish_stopped_task(store, task_id)
             return self._round_result(task_id)
         reaped = tuple(self._lease.reap(task_id=task_id))
         self._requeue_reaped(reaped)
-        from plumb.workflow.environment import ensure_preparation
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
 
         if prepare_environment:
-            ensure_preparation(self._store, self._ids, task_id)
+            get_orchestration_ports().ensure_preparation(self._store, self._ids, task_id)
         from plumb.kernel.port_publication import defer_port_disk_exports
 
         with defer_port_disk_exports(self._store, self._evidence, self._ids):
@@ -263,12 +280,12 @@ class KernelLoop:
     def advance_research(self, task_id):
         from plumb.kernel.environment_repair import advance_repairs
         from plumb.kernel.host_waits import pending_host_waits, reconcile_host_waits
-        from plumb.service.environment_changes import active_holds
-        from plumb.service.environment_hold_settlement import reconcile_holds
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
 
-        if active_holds(self._store) or pending_host_waits(self._store, task_id):
+        ports = get_orchestration_ports()
+        if ports.active_holds(self._store) or pending_host_waits(self._store, task_id):
             with self._store.transaction() as store:
-                reconcile_holds(store, self._ids, task_id)
+                ports.reconcile_holds(store, self._ids, task_id)
                 reconcile_host_waits(store, self._ids, task_id)
         return advance_repairs(self._store, self._ids, self._evidence, task_id)
 
@@ -333,8 +350,8 @@ class KernelLoop:
                                   waiting_for='', wait_reason='', wait_generation=None)
                 work_order = store.save_work_order(Stored(running, fresh.revision))
                 session = self._open_session(work_order.record, task_id, store=store)
+                from plumb.kernel.impact_basis import record_claim_basis
                 from plumb.kernel.session_material_inputs import freeze_session_material_inputs
-                from plumb.workflow.conductor.impact import record_claim_basis
 
                 freeze_session_material_inputs(store, self._ids, work_order.record, session.record)
                 record_claim_basis(store, self._ids, fresh.record, work_order.record, session.record)
@@ -444,6 +461,7 @@ class KernelLoop:
                 )
             context = prepare_context(input_work, self._store, self._evidence, directory)
             context += audit_prompt_context(input_work, self._evidence)
+            context += build_delivery_contract_reminder(input_work, session.record)
             audit = prepare_audit_context(input_work, self._store, directory, evidence=self._evidence)
             task = self._store.load_task(task_id).record
             taskpack = build_taskpack(
@@ -573,18 +591,18 @@ class KernelLoop:
         return outcome
 
     def _settle_research_reviews(self, store, task_id):
-        from plumb.kernel.host_waits import reconcile_host_waits
-        from plumb.service.environment_changes import release_finished_holds
         from plumb.kernel.environment_repair import settle_repair_routes
+        from plumb.kernel.host_waits import reconcile_host_waits
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
 
         settle_exit_reviews(store, self._ids, task_id, max_attempts=self._max_attempts, evidence=self._evidence)
         settle_repair_routes(store, self._ids, self._evidence, task_id)
-        release_finished_holds(store, self._ids, task_id)
+        get_orchestration_ports().release_finished_holds(store, self._ids, task_id)
         reconcile_host_waits(store, self._ids, task_id)
 
     def _judge(self, result, work_order, task_id, store, *, artifacts=(), static_checks=None,
                session_id=None) -> gates.GateOutcome:
-        from plumb.workflow.environment import delivery_problem
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
 
         if result.output_error:
             return gates.GateOutcome(gates.BLOCKED, result.output_error)
@@ -609,7 +627,7 @@ class KernelLoop:
                 return handoff
         if reason := check_assessments(result.output, work_order, self._evidence):
             return gates.GateOutcome(gates.BLOCKED, reason)
-        if reason := delivery_problem(store, work_order):
+        if reason := get_orchestration_ports().delivery_problem(store, work_order):
             return gates.GateOutcome(gates.BLOCKED, reason)
         return judge_final_delivery(store, self._evidence, work_order, session_id, delivery,
                                     artifacts=artifacts, static_checks=static_checks)
@@ -879,9 +897,9 @@ class KernelLoop:
         if execution_block_reason(self._store, task_id):
             return True
         session = self._store.load_session(session_id)
-        from plumb.service.environment_changes import repair_session_held
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
 
-        if repair_session_held(self._store, task_id, session_id, session=session):
+        if get_orchestration_ports().repair_session_held(self._store, task_id, session_id, session=session):
             return True
         if session is None or session.record.status != statuses.SESSION_RUNNING:
             return True
@@ -1076,12 +1094,12 @@ class KernelLoop:
 
     def drain_active(self, task_id):
         from plumb.kernel.host_waits import reconcile_host_waits
-        from plumb.service.environment_hold_settlement import reconcile_holds
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
 
         self._parallel.drain(task_id)
         completed = self._parallel.take_completed(task_id)
         with self._store.transaction() as store:
-            reconcile_holds(store, self._ids, task_id)
+            get_orchestration_ports().reconcile_holds(store, self._ids, task_id)
             reconcile_host_waits(store, self._ids, task_id)
         if error := next((item.error for item in completed if item.error), None):
             raise error
@@ -1092,8 +1110,10 @@ class KernelLoop:
     def interrupt_task(self, task_id, *, source='coordinator_interrupted', error_type=None,
                        reason=None, session_id=None, failure_id=None):
         """An interrupted coordinator must cancel its children before waiting for them."""
+        from plumb.kernel.orchestration_ports import get_orchestration_ports
         from plumb.kernel.pause import pause_request
-        from plumb.service.environment_hold_settlement import reconcile_holds
+
+        reconcile_holds = get_orchestration_ports().reconcile_holds
 
         self._invalidate_cancel_cache(task_id)
         now = self._clock.now()

@@ -7,7 +7,12 @@ import subprocess
 import sys
 import time
 
-from process_guard import _terminate_owned_group
+from process_guard import (
+    _enable_subreaper,
+    _normalize_guard_exit_code,
+    _poll_and_reap,
+    _terminate_owned_group,
+)
 
 
 def _bootstrap():
@@ -23,6 +28,7 @@ def _bootstrap():
 
 
 def main():
+    _enable_subreaper()
     message = _bootstrap()
     if message is None or os.getppid() != message['parent_pid']:
         return 125
@@ -35,11 +41,13 @@ def main():
         return 127
     while True:
         if stopping[0] or os.getppid() != message['parent_pid']:
-            _terminate_owned_group()
-        code = process.poll()
+            _terminate_owned_group(process)
+            code = _poll_and_reap(process)
+            return _normalize_guard_exit_code(code, terminated=True)
+        code = _poll_and_reap(process)
         if code is not None:
-            return code
-        time.sleep(0.05)
+            return _normalize_guard_exit_code(code, terminated=False)
+        time.sleep(0.02)
 
 
 if __name__ == '__main__':

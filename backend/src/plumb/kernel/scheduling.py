@@ -69,7 +69,7 @@ def refresh_dependencies(store, task_id):
     from plumb.kernel.external_input import pending_requests
     from plumb.kernel.runtime_prerequisites import pending_gap_requests
     from plumb.kernel.host_waits import pending_host_waits
-    from plumb.workflow.prerequisites import terminal_block_reason
+    from plumb.kernel.prerequisites import terminal_block_reason
     from plumb.kernel.material_admission import capability_problem
     from plumb.kernel.format_recovery import (
     format_block_reason, format_repair_review_pending, local_format_continuation_pending,

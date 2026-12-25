@@ -2,13 +2,18 @@
 
 from plumb.service.cleanup_progress import HELD_WORK, cleanup_projection, held_work_phase
 from plumb.kernel.clock import SystemClock
+from plumb.kernel.store import list_task_events
 
 
 def work_execution_context(store, task_id, *, now=None, failures=None):
     now = SystemClock().now() if now is None else now
     task = store.load_task(task_id)
     cleanup = cleanup_projection(store, task.record, failures, now=now)
-    sessions = [row for _, row, _ in store._repo.list_collection('sessions', task_id=task_id)]
+    sessions = (
+        store.list_sessions_for_task(task_id)
+        if hasattr(store, 'list_sessions_for_task')
+        else [row for _, row, _ in store._repo.list_collection('sessions', task_id=task_id)]
+    )
     latest = {}
     for row in sessions:
         key = row['work_order_id']
@@ -18,10 +23,7 @@ def work_execution_context(store, task_id, *, now=None, failures=None):
             latest[key] = row
     formats = {key: row for key, row, _ in store._repo.list_collection('delivery_formats', task_id=task_id)}
     if task.record.status == 'blocked':
-        try:
-            blocker_events = store.list_events(task_id, kinds=('executor_capability_blocked',))
-        except TypeError:
-            blocker_events = store.list_events(task_id)
+        blocker_events = list_task_events(store, task_id, kinds=('executor_capability_blocked',))
         blockers = [row for row in blocker_events if row.get('kind') == 'executor_capability_blocked'
                     and row.get('task_revision') == task.revision]
     else:

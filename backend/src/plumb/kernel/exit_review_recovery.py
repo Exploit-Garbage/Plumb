@@ -13,7 +13,10 @@ def request_review_correction(store, ids, task_id, review_id, reason):
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError('Review correction requires the concrete reason for reassessment.')
     with store.transaction() as transaction:
-        events = transaction.list_events(task_id)
+        events = transaction.list_events(
+            task_id,
+            kinds=('expert_exit_review_correction_requested', 'expert_exit_review_settled'),
+        )
         previous = next((row for row in events
                          if row.get('kind') == 'expert_exit_review_correction_requested'
                          and row['supersedes_review_work_order_id'] == review_id), None)

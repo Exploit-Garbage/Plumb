@@ -11,7 +11,10 @@ def accepted_records(store, task_id, *, events=None, work_orders=None, latest_de
     """
     records = []
     latest = store.latest_deliveries_for_task(task_id) if latest_deliveries is None else latest_deliveries
-    events = store.list_events(task_id) if events is None else events
+    if events is None:
+        from plumb.kernel.store import list_task_events
+
+        events = list_task_events(store, task_id, kinds=('host_tool',))
     host_refs = {event['evidence_id'] for event in events
                  if event.get('kind') == 'host_tool' and
                  (event['tool'].startswith('plumb_lab_') or event['tool'] == 'plumb_docs_read')}

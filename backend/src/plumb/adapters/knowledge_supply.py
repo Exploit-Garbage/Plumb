@@ -105,6 +105,15 @@ class KnowledgeSupply:
         directory = self.root / 'generations' / generation
         directory.mkdir(parents=True)
         report = self._mount(directory, product_id=product_id)
+        kb_content_root = Path(report['kb'])
+        from plumb.verifier import validate_knowledge_supply_contracts
+
+        contract_check = validate_knowledge_supply_contracts(kb_content_root)
+        if not contract_check['passed']:
+            raise KnowledgeError(
+                'Mounted knowledge supply failed L0 contract validation: '
+                + '; '.join(contract_check['problems'][:5])
+            )
         _copy_notes(previous, report)
         report = {**report, 'supply': {
             'generation_id': generation, 'source_kind': 'installed_bundle',

@@ -8,6 +8,7 @@ FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS sqlite-builder
 
 ARG TARGETARCH
 ARG SQLITE_URL=https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz
+ARG SQLITE_SHA256=""
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential \
@@ -19,6 +20,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /tmp/sqlite
 RUN curl -fsSL "${SQLITE_URL}" -o sqlite.tar.gz \
+    && if [ -n "${SQLITE_SHA256}" ]; then echo "${SQLITE_SHA256}  sqlite.tar.gz" | sha256sum -c -; fi \
     && tar -xzf sqlite.tar.gz --strip-components=1 \
     && if [ "$TARGETARCH" = "arm64" ]; then \
          CC=aarch64-linux-gnu-gcc CFLAGS="-O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_COLUMN_METADATA" \
@@ -91,9 +93,12 @@ COPY --from=sqlite-builder /out/bin/sqlite3 /usr/local/bin/sqlite3
 COPY --from=codex-fetcher /codex-out/codex /usr/local/bin/codex
 COPY --from=codex-fetcher /codex-out/rg /usr/local/bin/rg
 
+ENV LD_LIBRARY_PATH=/usr/local/lib
+
 RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/00-local-sqlite.conf \
     && ldconfig \
     && apt-get update && apt-get install -y --no-install-recommends \
+      bubblewrap \
       ca-certificates \
       curl \
       git \
@@ -102,7 +107,7 @@ RUN echo "/usr/local/lib" > /etc/ld.so.conf.d/00-local-sqlite.conf \
       tzdata \
       zstd \
     && rm -rf /var/lib/apt/lists/* \
-    && python3 -c "import sqlite3; print('Linked SQLite:', sqlite3.sqlite_version); assert sqlite3.sqlite_version_info >= (3, 51, 3), sqlite3.sqlite_version" \
+    && python3 -c "import sqlite3; print('Linked SQLite:', sqlite3.sqlite_version); assert sqlite3.sqlite_version_info >= (3, 55, 0), sqlite3.sqlite_version" \
     && codex --version
 
 # 2. Plumb backend (cli + lab + api), pre-built Web Console & turnkey bootstrap
@@ -119,8 +124,7 @@ RUN pip install --no-cache-dir -e "/app/backend[cli,lab,api]" \
     && python3 -c "import pathlib, plumb.modules.knowledge as k; p = pathlib.Path(k.__file__).parent / 'defaults.toml'; assert p.is_file(), f'missing {p}'; print('KB_DEFAULTS_OK:', p)" \
     && plumb --help >/dev/null
 
-ENV LD_LIBRARY_PATH=/usr/local/lib \
-    PLUMB_CODEX_TRANSPORT=app-server \
+ENV PLUMB_CODEX_TRANSPORT=app-server \
     PLUMB_CODEX_EXECUTABLE=/usr/local/bin/codex \
     PLUMB_CONTAINER_BRIDGE=1 \
     PLUMB_IMAGE_COMMIT="${PLUMB_COMMIT_SHA}" \

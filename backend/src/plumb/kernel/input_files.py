@@ -18,7 +18,7 @@ def write_inputs(work, evidence, directory, *, store=None) -> tuple[InputDescrip
         row = write_snapshot(root, evidence, work.task_id, reference, manifests=manifests,
                              media_type=declared.get(reference))
         if store and reference in work.inputs and row['content_role'] == 'evidence_reference':
-            from plumb.service.research_timing import record_input_publication
+            from plumb.kernel.research_timing import record_input_publication
 
             record_input_publication(store, work, reference, time.time())
         path = 'inputs/' + row['path']
@@ -79,7 +79,7 @@ def _input_type(media):
 
 
 def _prepared_sources(store, work):
-    from plumb.workflow.prerequisites import current, requests_for_work
+    from plumb.kernel.prerequisites import current, requests_for_work
 
     sources = {}
     for request in requests_for_work(store, work):

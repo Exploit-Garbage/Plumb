@@ -22,7 +22,7 @@ def cleanup_dependency_blockers(store, task_id):
     # Active unknown/exclusive operations still exclude conflicting work. Fixed/private
     # read-side work may overlap, while every non-running or lost owner still blocks until
     # its original cleanup is confirmed.
-    from plumb.service.lab_effects import PARALLEL_READ_SIDE_CLASSIFICATIONS
+    from plumb.contracts.lab_effects import PARALLEL_READ_SIDE_CLASSIFICATIONS
 
     def compatible_shared_read_side(row):
         effect = row.get('operation_effect')

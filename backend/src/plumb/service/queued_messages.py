@@ -1,5 +1,6 @@
 """Replace only unclaimed input, retaining its original text and Task ownership."""
 
+from plumb.contracts.i18n import tr
 from plumb.persistence.conversation_messages import MESSAGES
 from plumb.persistence.dialogue_state import load_message, queued_input
 from plumb.persistence.message_submissions import record_submission, submitted_message, validate_submission_id
@@ -8,7 +9,7 @@ from plumb.persistence.provider_cooldown import clear_quota_circuit
 
 def edit_message(service, conversation_id, message_id, text, *, submission_id):
     if not isinstance(text, str) or not text.strip():
-        raise ValueError('编辑后的消息不能为空。')
+        raise ValueError(tr('编辑后的消息不能为空。', 'Edited message cannot be empty.'))
     validate_submission_id(submission_id)
     with service._store.transaction() as store:
         conversation, revision = service._conversation(conversation_id, store=store)
@@ -16,7 +17,10 @@ def edit_message(service, conversation_id, message_id, text, *, submission_id):
         prior = submitted_message(store, conversation['conversation_id'], submission_id, text, original['agent_id'])
         if prior is not None:
             if prior.get('replaces_message_id') != message_id:
-                raise ValueError('此提交标识已用于另一条消息，不能重复编辑不同输入。')
+                raise ValueError(tr(
+                    '此提交标识已用于另一条消息，不能重复编辑不同输入。',
+                    'This submission ID was already used for another message.',
+                ))
             return prior
         _require_queued(original)
         now = service._kernel._clock.now()
@@ -54,7 +58,10 @@ def _require_queued(message):
     # claim_turn changes this same row in its transaction. Once it wins, an editor
     # cannot rewrite the exact text already assigned to a dialogue or researcher.
     if not queued_input(message):
-        raise ValueError('这条消息已被认领或处理，不能编辑或撤回；请发送新的补充说明。')
+        raise ValueError(tr(
+            '这条消息已被认领或处理，不能编辑或撤回；请发送新的补充说明。',
+            'This message has already been claimed or processed and cannot be edited or withdrawn; send a new follow-up instead.',
+        ))
 
 
 def _replacement(service, original, text, now, submission_id):

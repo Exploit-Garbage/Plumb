@@ -15,10 +15,14 @@ def materialize(store, ids, task_id, report):
     state = blocking_state(store, task_id)
     payload = _payload(store, task, report, state)
     previous = None
-    for ev in store.list_events(task_id, kinds=('constrained_report_published', 'recovery')):
-        if ev.get('kind') == 'recovery' and ev.get('resumed') is True:
+    for ev in store.list_events(
+        task_id,
+        kinds=('constrained_report_published', 'recovery', 'task.resumed', 'task_resumed'),
+    ):
+        kind = ev.get('kind')
+        if kind in ('task.resumed', 'task_resumed') or (kind == 'recovery' and ev.get('resumed') is True):
             previous = None
-        elif ev.get('kind') == 'constrained_report_published':
+        elif kind == 'constrained_report_published':
             previous = ev
     if previous and previous.get('publication_basis') == payload:
         return _summary(previous)

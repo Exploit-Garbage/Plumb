@@ -36,6 +36,7 @@ class ProposalVerdict:
     disposition: str
     reason: str
     field: str = ''
+    benign_redundant: bool = False
 
 
 def gate_plan(
@@ -92,8 +93,14 @@ def _gate_one(
     return ProposalVerdict(proposal, ACCEPTED, 'Proposal admitted within authorized scope.')
 
 
-def _reject(proposal: ProposedWorkOrder, reason: str, *, field='') -> ProposalVerdict:
-    return ProposalVerdict(proposal, REJECTED, reason, field)
+def _reject(
+    proposal: ProposedWorkOrder,
+    reason: str,
+    *,
+    field='',
+    benign_redundant: bool = False,
+) -> ProposalVerdict:
+    return ProposalVerdict(proposal, REJECTED, reason, field, benign_redundant=benign_redundant)
 
 
 def _new_contract_problem(proposal):
@@ -175,8 +182,16 @@ def _has_failed_env_verification(store, task_id) -> bool:
         if state.get('status') in ('blocked', 'failed', 'degraded'):
             return True
 
+    from plumb.kernel.store import list_task_events
+
+    _ENV_VERIFY_KINDS = (
+        'environment_verification_failed', 'deployment_verification_failed', 'environment_failed',
+        'environment_verification_succeeded', 'deployment_verification_succeeded',
+        'environment_progress', 'host_tool',
+    )
+    verify_events = list_task_events(store, task_id, kinds=_ENV_VERIFY_KINDS)
     failed = False
-    for event in store.list_events(task_id):
+    for event in verify_events:
         kind = event.get('kind', '')
         if kind in ('environment_verification_failed', 'deployment_verification_failed', 'environment_failed'):
             failed = True
@@ -780,30 +795,35 @@ def gate_dependencies(store, task_id, verdicts, *, immutable_inputs=False):
         if verdict.proposal.replacement_of in replaced:
             reason = 'A plan may create only one replacement for the same blocked contract.'
             field = 'replacement_of'
+        benign_redundant = False
         if not reason and has_repo:
             domain_problems = []
-            for check_fn, check_field in (
-                (_stack_mismatch_problem, 'profile_id'),
-                (_controller_config_env_doctor_problem, 'profile_id'),
-                (_redundant_deployment_problem, 'profile_id'),
-                (_host_gate_waiting_clone_problem, 'profile_id'),
-                (_review_dependency_port_problem, 'depends_on'),
-                (_port_binding_problem, 'port_bindings'),
-                (_zero_confirmed_chain_problem, 'profile_id'),
-                (_duplicate_completed_audit_problem, 'independent_reason'),
-                (_zero_candidate_repeat_audit_problem, 'profile_id'),
-                (_excessive_replacement_problem, 'replacement_of'),
+            for check_fn, check_field, is_benign in (
+                (_stack_mismatch_problem, 'profile_id', False),
+                (_controller_config_env_doctor_problem, 'profile_id', False),
+                (_redundant_deployment_problem, 'profile_id', True),
+                (_host_gate_waiting_clone_problem, 'profile_id', True),
+                (_review_dependency_port_problem, 'depends_on', False),
+                (_port_binding_problem, 'port_bindings', False),
+                (_zero_confirmed_chain_problem, 'profile_id', False),
+                (_duplicate_completed_audit_problem, 'independent_reason', True),
+                (_zero_candidate_repeat_audit_problem, 'profile_id', True),
+                (_excessive_replacement_problem, 'replacement_of', False),
             ):
                 if problem_text := check_fn(store, task_id, verdict.proposal):
-                    domain_problems.append((problem_text, check_field))
+                    domain_problems.append((problem_text, check_field, is_benign))
             if singleton_problem := _active_singleton_spine_problem(
                 store, task_id, verdict.proposal, admitted_profiles=admitted_singletons,
             ):
-                domain_problems.append((singleton_problem, 'profile_id'))
+                domain_problems.append((singleton_problem, 'profile_id', True))
             if domain_problems:
                 reason = '; '.join(item[0] for item in domain_problems)
                 field = domain_problems[0][1]
-        outcomes.append(_reject(verdict.proposal, reason, field=field) if reason else verdict)
+                benign_redundant = all(item[2] for item in domain_problems)
+        outcomes.append(
+            _reject(verdict.proposal, reason, field=field, benign_redundant=benign_redundant)
+            if reason else verdict
+        )
         if not reason:
             if verdict.proposal.replacement_of:
                 replaced.add(verdict.proposal.replacement_of)

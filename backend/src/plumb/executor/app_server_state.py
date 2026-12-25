@@ -7,7 +7,9 @@ from plumb.executor.codex import CodexError, CodexOutputError, _event_lines, _pa
 from plumb.executor.events import EventPublisher
 from plumb.executor.usage_diagnostics import usage_diagnostics
 from plumb.contracts.provider_error import (
+    ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
     ERROR_KIND_QUOTA_EXHAUSTED,
+    is_context_window_exceeded,
     is_quota_exhausted,
     rate_limit_error,
 )
@@ -171,12 +173,33 @@ class TurnState:
             status = self.completed['status']
             if status != 'completed':
                 error = self.completed.get('error')
-                raise CodexError(f'Codex app-server turn {status}: {error}', diagnostics={
+                inc_details = (
+                    self.completed.get('incompleteDetails')
+                    or self.completed.get('incomplete_details')
+                )
+                inc_reason = (
+                    (inc_details.get('reason') if isinstance(inc_details, dict) else None)
+                    or self.completed.get('incompleteReason')
+                    or self.completed.get('incomplete_reason')
+                )
+                detail_display = error if error is not None else (inc_reason if inc_reason else error)
+                msg = f'Codex app-server turn {status}: {detail_display}'
+                ctx_probe = {
                     'provider_error': error,
-                    'error_kind': (
-                        ERROR_KIND_QUOTA_EXHAUSTED if is_quota_exhausted('', error)
-                        else ('provider_rate_limit' if rate_limit_error(error) else 'executor_error')
-                    )})
+                    'turn': self.completed,
+                    **({'incomplete_reason': inc_reason} if inc_reason else {}),
+                }
+                err_kind = (
+                    ERROR_KIND_QUOTA_EXHAUSTED if is_quota_exhausted('', error)
+                    else 'provider_rate_limit' if rate_limit_error(error)
+                    else ERROR_KIND_CONTEXT_WINDOW_EXCEEDED if is_context_window_exceeded(msg, ctx_probe)
+                    else 'executor_error'
+                )
+                raise CodexError(msg, diagnostics={
+                    'provider_error': error,
+                    'error_kind': err_kind,
+                    **({'incomplete_reason': inc_reason} if inc_reason else {}),
+                })
             if text is None:
                 finalization = self.finalization_diagnostics()
                 if finalization is not None:

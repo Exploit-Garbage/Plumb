@@ -162,8 +162,10 @@ def finish_agent(store, session_id):
 def attempt_failures(store, work):
     # Interruptions and validated prerequisite waits retain attempt ids without spending rework,
     # unless a work order hits MAX_CONSECUTIVE_CANCELLATIONS in a row (circuit breaker).
+    from plumb.kernel.store import list_task_events
+
     deliveries = store.list_deliveries_for_work_order(work.work_order_id)
-    events = store.list_events(work.task_id)
+    events = list_task_events(store, work.task_id, has_attempt=True)
     paused = {row['attempt'] for row in deliveries
               if row.get('paused') or row.get('interrupted') or row.get('stop_reason') == 'cancelled'}
     paused.update(row['attempt'] for row in events

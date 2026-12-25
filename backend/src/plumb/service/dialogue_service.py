@@ -1,5 +1,6 @@
 """Answer durable conversation input without entering the research execution loop."""
 
+from plumb.contracts.i18n import tr
 from plumb.persistence.conversation_messages import MESSAGES
 from plumb.persistence.dialogue_state import (
     TURNS, active_turn, applying_action, change_turn, claim_turn, load_message,
@@ -109,7 +110,10 @@ class DialogueOperations:
             conversation, _ = self._conversation(conversation_id, store=store)
             message, revision = load_message(store, conversation['conversation_id'], message_id)
             if message.get('queue_action'):
-                raise ValueError('已编辑或撤回的原消息仅保留为历史；请重试当前消息或发送新输入。')
+                raise ValueError(tr(
+                    '已编辑或撤回的原消息仅保留为历史；请重试当前消息或发送新输入。',
+                    'Edited or withdrawn message is kept as history; retry the current message or send new input.',
+                ))
             if message.get('action_status') == 'uncertain':
                 raise ValueError('The action outcome is uncertain; inspect it, then dismiss or send a new instruction.')
             if message.get('routing_state') not in ('reply_failed', 'needs_clarification', 'dismissed'):

@@ -426,8 +426,11 @@ def goal_summary(store, task_id):
 
 
 def _current_feedback(store, task_id, delivery):
+    from plumb.kernel.store import list_task_events
+
+    events = list_task_events(store, task_id, kinds=('recovery', RESULT))
     feedback = None
-    for event in store.list_events(task_id):
+    for event in events:
         if event.get('kind') == 'recovery' and event.get('resumed'):
             feedback = None
         elif event.get('kind') == RESULT:

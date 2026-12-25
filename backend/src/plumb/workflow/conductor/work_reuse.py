@@ -10,6 +10,10 @@ from plumb.contracts.plan import ProposedWorkOrder
 from plumb.kernel import statuses
 from plumb.kernel.runtime_prerequisites import RUNTIME_PREREQUISITE_WAIT
 from plumb.workflow.conductor.gate import ACCEPTED, REJECTED, ProposalVerdict
+from plumb.workflow.conductor.lead_context import (
+    _MAX_GOAL_CHARS,
+    _clip_text,
+)
 
 ACTIVE = frozenset({statuses.PENDING, statuses.RUNNING, statuses.WAITING, statuses.PAUSED})
 REUSABLE = frozenset({statuses.PENDING, statuses.RUNNING, statuses.WAITING})
@@ -84,18 +88,51 @@ def _has_active_unblocking_producer(store, task_id, work) -> bool:
     return False
 
 
+_CLIPPED_ACCEPTANCE_LIMIT = 200
+
+
+def _matches_projected_text(actual: str, canonical: str, clip_limit: int) -> bool:
+    if actual == canonical:
+        return True
+    if not isinstance(actual, str) or not isinstance(canonical, str):
+        return False
+    if len(canonical) > clip_limit and actual == _clip_text(canonical, clip_limit):
+        return True
+    return False
+
+
+def _matches_projected_acceptance(actual, canonical) -> bool:
+    act_tuple = tuple(actual or ())
+    can_tuple = tuple(canonical or ())
+    if act_tuple == can_tuple:
+        return True
+    if len(act_tuple) != len(can_tuple):
+        return False
+    return all(
+        _matches_projected_text(a, c, _CLIPPED_ACCEPTANCE_LIMIT)
+        for a, c in zip(act_tuple, can_tuple)
+    )
+
+
 def inherit_reuse(store, task_id, proposal):
     if not proposal.work_order_id:
-        return proposal
-    reference = ProposedWorkOrder('', '', 0, work_order_id=proposal.work_order_id)
-    if proposal != reference:
         return proposal
     stored = store.load_work_order(proposal.work_order_id)
     if stored is None or stored.record.task_id != task_id:
         return proposal
-    # Only the explicit empty reference carries no requested edits. A full proposal
-    # must still pass exact comparison, and inherited scope still passes authorization.
-    return replace(proposal, **_contract(stored.record))
+    reference = ProposedWorkOrder('', '', 0, work_order_id=proposal.work_order_id)
+    if proposal == reference:
+        # Explicit empty reference carries no requested edits.
+        return replace(proposal, **_contract(stored.record))
+    # If Lead echoed back the clipped '…' goal/acceptance projected by lead_context.py without
+    # altering any semantic field, restore the unclipped stored goal/acceptance seamlessly.
+    work = stored.record
+    restored = {}
+    if proposal.goal != work.goal and _matches_projected_text(proposal.goal, work.goal, _MAX_GOAL_CHARS):
+        restored['goal'] = work.goal
+    if proposal.acceptance != work.acceptance and _matches_projected_acceptance(proposal.acceptance, work.acceptance):
+        restored['acceptance'] = work.acceptance
+    return replace(proposal, **restored) if restored else proposal
 
 
 def _contract(work):
@@ -132,9 +169,13 @@ def gate_reuse(store, task_id, verdicts, *, immutable_inputs=False, resolving_wo
             resolving_work_ids=resolving_work_ids,
             has_other_executable_work=has_other_executable_work,
         )
-        if proposal.work_order_id in seen:
+        dup_in_plan = not reason and proposal.work_order_id in seen
+        if dup_in_plan:
             reason = 'This plan already refers to that work_order_id.'
-        outcomes.append(ProposalVerdict(proposal, REJECTED, reason) if reason else verdict)
+        outcomes.append(
+            ProposalVerdict(proposal, REJECTED, reason, benign_redundant=dup_in_plan)
+            if reason else verdict
+        )
         seen.add(proposal.work_order_id)
     return outcomes
 
@@ -163,6 +204,10 @@ def reuse_problem(
         actual = getattr(proposal, name)
         if name == 'purpose' and not actual:
             actual = _effective_purpose(store, task_id, proposal)
+        if name == 'goal' and _matches_projected_text(actual, value, _MAX_GOAL_CHARS):
+            continue
+        if name == 'acceptance' and _matches_projected_acceptance(actual, value):
+            continue
         if actual != value:
             changed.append(name)
     if changed:

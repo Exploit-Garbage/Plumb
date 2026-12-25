@@ -36,6 +36,28 @@ class ProcessGuardTest(unittest.TestCase):
         self.assertNotEqual(returncode, 0)
         self.assertEqual(stdout, b'')
 
+    def test_external_group_stop_marks_clean_child_exit_as_terminated(self):
+        child = (
+            'import signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
+            'print("ready", flush=True)\n'
+            'time.sleep(3)\n'
+        )
+        with tempfile.TemporaryFile() as ownership:
+            command = [sys.executable, os.path.abspath(GUARD), str(ownership.fileno()),
+                       sys.executable, '-c', child]
+            with subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True, pass_fds=(ownership.fileno(),),
+            ) as guard:
+                guard.stdin.write(json.dumps(dict(prompt='', parent_pid=os.getpid(), timeout_s=5)).encode())
+                guard.stdin.close()
+                self.assertEqual(guard.stdout.readline(), b'ready\n')
+                self.assertEqual(os.getpgid(guard.pid), guard.pid)
+                os.killpg(guard.pid, signal.SIGTERM)
+                self.assertEqual(guard.wait(timeout=6), 128 + signal.SIGTERM)
+                self.assertEqual(guard.stderr.read(), b'')
+
     def test_bounded_io_partial_ascii_write_and_output(self):
         payload = b'x' * (2 * 1024 * 1024)
         child = (
@@ -88,6 +110,30 @@ class ProcessGuardTest(unittest.TestCase):
             stdout, stderr = process.communicate(handshake.encode(), timeout=parent_timeout)
             self.assertEqual(stderr, b'', stderr)
             return stdout, process.returncode
+
+    def test_report03_a1_nonzero_exit_preserved_across_poll_reap_window_and_signals(self):
+        # 1) Non-zero child exit code (7) alongside orphan grandchild exit must never become 0
+        child_exit7 = (
+            'import subprocess, sys\n'
+            'subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])\n'
+            'sys.exit(7)\n'
+        )
+        _out, rc7 = self._run_guard(b'', child_exit7, timeout_s=10)
+        self.assertEqual(rc7, 7)
+
+        # 2) Signal death (SIGKILL = 9) normalizes to 128 + 9 = 137 (never 256 - 9 = 247)
+        child_sigkill = 'import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n'
+        _out, rc_kill = self._run_guard(b'', child_sigkill, timeout_s=10)
+        self.assertEqual(rc_kill, 128 + signal.SIGKILL)
+
+        # 3) Forced deadline termination where child traps SIGTERM and calls sys.exit(0) still returns 143
+        child_trap_zero = (
+            'import signal, sys, time\n'
+            'signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n'
+            'time.sleep(30)\n'
+        )
+        _out, rc_term = self._run_guard(b'', child_trap_zero, timeout_s=0.15, parent_timeout=5)
+        self.assertEqual(rc_term, 128 + signal.SIGTERM)
 
 
 if __name__ == '__main__':

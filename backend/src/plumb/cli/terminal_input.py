@@ -140,9 +140,13 @@ def negotiate_keyboard_protocols(output) -> bool:
 
 
 def restore_keyboard_protocols(output, *, csi_u: bool = False) -> None:
+    _ = csi_u
+    for seq in (DISABLE_MODIFY_OTHER_KEYS, DISABLE_SGR_MOUSE):
+        try:
+            output.write_raw(seq)
+        except Exception:
+            pass
     try:
-        output.write_raw(DISABLE_MODIFY_OTHER_KEYS)
-        output.write_raw(DISABLE_SGR_MOUSE)
         output.flush()
     except Exception:
         pass

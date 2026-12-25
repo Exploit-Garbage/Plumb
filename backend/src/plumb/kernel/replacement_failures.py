@@ -101,7 +101,7 @@ def materialize_runtime_replacements(store, ids, task_id):
     from plumb.kernel.work_replacement import (
         inherit_replacement, replacement_inputs, replacement_problem, replacement_work, replacements,
     )
-    from plumb.workflow.prerequisites import bind_requirements
+    from plumb.kernel.prerequisites import bind_requirements
 
     existing = replacements(store, task_id)
     created = []
@@ -197,7 +197,7 @@ def materialize_operator_research_replacements(store, ids, task_id, *, research_
     from plumb.kernel.work_replacement import (
         inherit_replacement, replacement_inputs, replacement_problem, replacement_work, replacements,
     )
-    from plumb.workflow.prerequisites import bind_requirements
+    from plumb.kernel.prerequisites import bind_requirements
 
     existing = replacements(store, task_id)
     created = []

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 
+from plumb.cli.i18n import is_en, tr
 from plumb.cli.terminal_render import expert_title, public_excerpt, short_expert_title, tool_action
 from plumb.cli.cleanup_display import cleanup_text
 
@@ -17,22 +18,45 @@ PHASES.update(reviewing='正在验收交付', rework='等待补充交付', start
               external_input='等待用户补充外部条件',
               cleanup_pending='清理待确认',
               stage_recorded='前置事实已取得，专家报告仍须验收')
+PHASES_EN = {
+    'observed': 'Observation recorded', 'unobserved': 'Not observed', 'succeeded': 'Operation succeeded',
+    'planned': 'Planned', 'running': 'Running', 'accepted': 'Delivery accepted', 'waiting': 'Waiting on prerequisite',
+    'blocked': 'Blocked', 'completed': 'WorkOrder completed', 'rejected': 'Delivery rejected',
+    'paused': 'Paused', 'cancelled': 'Stopped', 'skipped': 'Skipped', 'failed': 'Failed',
+    'reviewing': 'Verifying delivery', 'rework': 'Awaiting rework', 'startup_retry': 'Awaiting startup retry',
+    'provider_retry': 'Awaiting provider rate-limit cooldown', 'plan_decided': 'Plan assessed',
+    'checkpoint_recovered': 'Checkpoint recovered', 'format_repair': 'Awaiting format repair',
+    'format_repair_running': 'Repairing format', 'format_blocked': 'Format repair blocked',
+    'replaced': 'Superseded by replacement order', 'external_input': 'Awaiting operator external input',
+    'cleanup_pending': 'Cleanup unconfirmed', 'stage_recorded': 'Stage recorded; report still awaits verification',
+}
 STAGES = {'environment_observations': '环境观察', 'execution': '实验节点操作',
           'material_identification': '材料识别', 'install_docs': '安装资料查询',
           'material_preparation': '解包与材料准备', 'deployment': 'ECS 部署',
           'readiness': '就绪检查', 'research': '研究', 'compatibility': '运行兼容性检查',
           'environment_repair': '环境与依赖修复', 'prerequisite': '前置诊断与材料准备', 'cleanup': '执行清理'}
+STAGES_EN = {'environment_observations': 'Environment observation', 'execution': 'Lab operation',
+             'material_identification': 'Material identification', 'install_docs': 'Install docs lookup',
+             'material_preparation': 'Extraction & prep', 'deployment': 'Lab deployment',
+             'readiness': 'Readiness check', 'research': 'Research', 'compatibility': 'Runtime compatibility',
+             'environment_repair': 'Environment repair', 'prerequisite': 'Prerequisite prep', 'cleanup': 'Cleanup'}
+
+
+def stage_name(key: str | None) -> str:
+    if is_en():
+        return STAGES_EN.get(key or '', 'Research')
+    return STAGES.get(key or '', '研究')
 
 
 def _phase_label(event):
     stage, phase = event.get('stage'), event['phase']
     if stage and phase == 'completed':
-        return '部署操作完成' if stage == 'deployment' else '阶段已完成'
+        return tr('部署操作完成', 'Deployment completed') if stage == 'deployment' else tr('阶段已完成', 'Stage completed')
     if phase == 'ready':
-        return '实际就绪验证通过' if stage == 'readiness' else '阶段结果已记录'
+        return tr('实际就绪验证通过', 'Live readiness verified') if stage == 'readiness' else tr('阶段结果已记录', 'Stage result recorded')
     if phase == 'static_only':
-        return '仅静态研究（动态未完成）'
-    return PHASES.get(phase, phase)
+        return tr('仅静态研究（动态未完成）', 'Static-only research (dynamic pending)')
+    return (PHASES_EN if is_en() else PHASES).get(phase, phase)
 
 
 def _details(event):
@@ -43,16 +67,19 @@ def _details(event):
         text = ''
     lines = [text] if text else []
     if event['phase'] != 'accepted' and event.get('delivery_reason') and event['delivery_reason'] != text:
-        lines.append('原交付诊断：' + public_excerpt(event['delivery_reason']))
+        lines.append(tr('原交付诊断：', 'Prior delivery diagnostic: ') + public_excerpt(event['delivery_reason']))
     operation = event.get('operation', {})
     if operation.get('command'):
-        lines.append('命令：' + public_excerpt(operation['command']))
+        lines.append(tr('命令：', 'Command: ') + public_excerpt(operation['command']))
     if operation.get('exit_code') is not None:
-        lines.append('退出码：' + str(operation['exit_code']))
+        lines.append(tr('退出码：', 'Exit code: ') + str(operation['exit_code']))
     if operation.get('error'):
-        lines.append('原因：' + public_excerpt(operation['error']))
-    for label, field in (('观察', 'observations'), ('阻塞', 'blockers')):
-        lines.extend(f'{label}：{public_excerpt(item)}' for item in event.get(field, [])[:2] if item != text)
+        lines.append(tr('原因：', 'Reason: ') + public_excerpt(operation['error']))
+    for zh_lbl, en_lbl, field in (('观察', 'Observation', 'observations'), ('阻塞', 'Blocker', 'blockers')):
+        lines.extend(
+            tr(f'{zh_lbl}：{public_excerpt(item)}', f'{en_lbl}: {public_excerpt(item)}')
+            for item in event.get(field, [])[:2] if item != text
+        )
     return '\n'.join(lines)
 
 
@@ -71,7 +98,6 @@ class ProgressTranscript:
         return ''.join(blocks)
 
     def activity(self, entries, now, *, working):
-        # Activity lives in the member area; elapsed time alone is not research progress.
         return ''
 
 
@@ -89,15 +115,14 @@ def progress_records(state, *, details=False):
             continue
         owner = _event_owner(event, agents, by_work=by_work, member_names=member_names)
         records.append({'key': ('progress', _progress_key(event)),
-                        'title': owner if event['phase'] == 'accepted' else '研究进展',
+                        'title': owner if event['phase'] == 'accepted' else tr('研究进展', 'Research Progress'),
                         'text': _progress_text(event, owner)})
     for handoff in state.get('research_handoffs', ()) if details else ():
-        records.append({'key': ('handoff', handoff['key']), 'title': '研究交接', 'text': handoff['text']})
+        records.append({'key': ('handoff', handoff['key']), 'title': tr('研究交接', 'Research Handoff'), 'text': handoff['text']})
     return records
 
 
 def _important(event, state=None):
-    """Main history follows evidence and decisions; scheduling stays in the reader."""
     phase = event['phase']
     if event.get('cleanup_pending') or phase in ('cleanup_pending', 'external_input'):
         return True
@@ -108,7 +133,7 @@ def _important(event, state=None):
     if phase in ('ready', 'static_only'):
         return bool(event.get('evidence_ids'))
     if phase == 'replaced':
-        return True  # An explicit change of route matters; another dispatch does not.
+        return True
     return False
 
 
@@ -149,10 +174,14 @@ def activity_text(entries):
     count = sum(not entry.streaming for entry in tools)
     own_count = sum(not entry.streaming and (entry.agent_id or entry.label) ==
                     (current.agent_id or current.label) for entry in tools)
-    action = '正在' if active else '最近返回'
+    action = tr('正在', 'running') if active else tr('最近返回', 'last returned')
     command = tool_action(current)
-    return (f'{expert_title(current.label)} {action}：{command[:80]} · '
-            f'本专家累计 {own_count} 次，本轮全部专家累计 {count} 次工具调用')
+    return tr(
+        f'{expert_title(current.label)} {action}：{command[:80]} · '
+        f'本专家累计 {own_count} 次，本轮全部专家累计 {count} 次工具调用',
+        f'{expert_title(current.label)} {action}: {command[:80]} · '
+        f'{own_count} call(s) by specialist, {count} total tool calls',
+    )
 
 
 def _progress_key(event):
@@ -168,48 +197,65 @@ def _progress_text(event, expert):
         return cleanup_text(event)
     if event['phase'] == 'plan_decided':
         return event['text']
-    stage = STAGES.get(event.get('stage'), '研究')
+    stage = stage_name(event.get('stage'))
     phase = event['phase']
     if phase == 'running':
-        started = '曾启动' if event.get('historical') else '已启动'
-        title = f'宿主{started} **{expert}** 的{stage}工单。'
+        started = tr('曾启动', 'previously started') if event.get('historical') else tr('已启动', 'started')
+        title = tr(f'宿主{started} **{expert}** 的{stage}工单。', f'Host {started} {stage} WorkOrder for **{expert}**.')
         if event.get('source') == 'environment_progress':
-            started = '曾开始' if event.get('historical') else '已开始'
-            title = f'{stage}：操作{started}。负责人：**{expert}**。'
+            started_op = tr('曾开始', 'previously started') if event.get('historical') else tr('已开始', 'started')
+            title = tr(f'{stage}：操作{started_op}。负责人：**{expert}**。', f'{stage}: operation {started_op}. Owner: **{expert}**.')
     elif phase == 'planned':
-        title = f'接下来进行{stage}，由 **{expert}** 负责。'
+        title = tr(f'接下来进行{stage}，由 **{expert}** 负责。', f'Next stage {stage}, assigned to **{expert}**.')
     elif phase == 'waiting':
-        title = f'**{expert}** 的{stage}正在等待前置条件。'
+        title = tr(f'**{expert}** 的{stage}正在等待前置条件。', f'**{expert}** ({stage}) is waiting on prerequisites.')
     elif phase == 'external_input':
-        title = f'**{expert}** 需要你补充外部条件，相关工单已停止自动重试。'
+        title = tr(
+            f'**{expert}** 需要你补充外部条件，相关工单已停止自动重试。',
+            f'**{expert}** requires external input; automatic retries paused.',
+        )
     elif phase == 'reviewing':
-        title = f'**{expert}** 已结束本轮执行，正在核验产物与准出条件。'
+        title = tr(f'**{expert}** 已结束本轮执行，正在核验产物与准出条件。', f'**{expert}** finished execution; verifying artifacts & exit gate.')
     elif phase == 'rework':
-        title = f'**{expert}** 的交付需要补充，已安排返工。'
+        title = tr(f'**{expert}** 的交付需要补充，已安排返工。', f'**{expert}** delivery needs rework; scheduled follow-up.')
     elif phase == 'startup_retry':
-        title = f'**{expert}** 启动未成功，正在等待重试；其他独立工作继续。'
+        title = tr(f'**{expert}** 启动未成功，正在等待重试；其他独立工作继续。', f'**{expert}** startup failed; awaiting retry while independent work continues.')
     elif phase == 'provider_retry':
-        title = f'**{expert}** 遇到服务商限流，正在等待冷却后恢复本次工作。'
+        title = tr(f'**{expert}** 遇到服务商限流，正在等待冷却后恢复本次工作。', f'**{expert}** hit provider rate limit; waiting for cooldown.')
     elif phase == 'accepted':
         title = _accepted_text(event, expert, stage)
     else:
-        phase_label = '本次操作失败' if stage == '实验节点操作' and phase == 'failed' else _phase_label(event)
-        title = f'{stage}：{phase_label}。负责人：**{expert}**。'
+        phase_label = (
+            tr('本次操作失败', 'Operation failed')
+            if event.get('stage') == 'execution' and phase == 'failed'
+            else _phase_label(event)
+        )
+        title = tr(f'{stage}：{phase_label}。负责人：**{expert}**。', f'{stage}: {phase_label}. Owner: **{expert}**.')
     details = _details(event)
     if event.get('evidence_ids'):
-        details += ('\n' if details else '') + '证据：' + '、'.join(event['evidence_ids'][:3])
+        sep = tr('、', ', ')
+        details += ('\n' if details else '') + tr('证据：', 'Evidence: ') + sep.join(event['evidence_ids'][:3])
     return title + ('\n\n' + details if details else '')
 
 
 def _accepted_text(event, expert, stage):
     outcome = event.get('environment_outcome')
-    endings = {'blocked': '阻塞报告已接纳，服务未就绪。',
-               'repair_recorded': '依赖检查或修复记录已接纳，尚待部署与就绪验证。',
-               'awaiting_readiness': '部署记录已接纳，服务尚未通过实际就绪验证。',
-               'ready': '实际就绪验证通过。',
-               'recorded': '阶段记录已接纳，服务就绪仍以实际验证为准。'}
+    endings_zh = {'blocked': '阻塞报告已接纳，服务未就绪。',
+                  'repair_recorded': '依赖检查或修复记录已接纳，尚待部署与就绪验证。',
+                  'awaiting_readiness': '部署记录已接纳，服务尚未通过实际就绪验证。',
+                  'ready': '实际就绪验证通过。',
+                  'recorded': '阶段记录已接纳，服务就绪仍以实际验证为准。'}
+    endings_en = {'blocked': 'Blocked report accepted; service not ready.',
+                  'repair_recorded': 'Repair record accepted; deployment & readiness verification pending.',
+                  'awaiting_readiness': 'Deployment recorded; live readiness verification still pending.',
+                  'ready': 'Live readiness verification passed.',
+                  'recorded': 'Stage record accepted; readiness requires live verification.'}
+    endings = endings_en if is_en() else endings_zh
     if outcome in endings:
-        return f'**{expert}** 的{stage}：' + endings[outcome]
+        return tr(f'**{expert}** 的{stage}：', f'**{expert}** ({stage}): ') + endings[outcome]
     if event.get('stage') == 'research':
-        return '研究观察 · 交付已接纳。'
-    return f'**{expert}** 已提交{stage}结果，工单交付已接纳。'
+        return tr('研究观察 · 交付已接纳。', 'Research observation · delivery accepted.')
+    return tr(
+        f'**{expert}** 已提交{stage}结果，工单交付已接纳。',
+        f'**{expert}** submitted {stage} results; delivery accepted.',
+    )

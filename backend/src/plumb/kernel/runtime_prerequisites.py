@@ -288,7 +288,10 @@ def pending_runtime_gaps(store, task_id):
     """Keep each consumer/request/gap distinct while projecting its recorded resolver."""
     requests = pending_gap_requests(store, task_id)
     rows = _gap_rows(requests)
-    events = store.list_events(task_id)
+    events = store.list_events(
+        task_id,
+        kinds=(RECORDED, 'external_input_requested', ASSIGNED),
+    )
     positions = {(event.get('work_order_id'), event.get('request_id')): index
                  for index, event in enumerate(events)
                  if event.get('kind') in (RECORDED, 'external_input_requested')}

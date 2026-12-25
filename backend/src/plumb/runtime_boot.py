@@ -3,9 +3,11 @@
 import os
 
 from plumb.runtime_config import apply_model_config, load_runtime_config
+from plumb.wiring import ensure_default_wiring
 
 
 def configure_runtime(workspace, default_transport='exec'):
+    ensure_default_wiring()
     config = load_runtime_config(workspace)
     apply_model_config(config)
     node = config.compute_node_public()
@@ -17,13 +19,9 @@ def configure_runtime(workspace, default_transport='exec'):
 
 
 def terminal_defaults(workspace):
-    from plumb.cli.terminal_settings import TerminalSettings
-
     config = load_runtime_config(workspace)
     if config.source != 'plumb.json':
         return None
-    roots = config.research.get('read_roots', [])
     # An existing unified config is authoritative, including an empty local read scope.
     # Falling back here silently redirected remote tasks into stale terminal.json directories.
-    scope = config.research.get('scope', 'Research within configured local paths and dedicated laboratory.')
-    return TerminalSettings(scope, tuple(roots), lab_observation=config.research.get('lab_observation'))
+    return config.terminal_settings()

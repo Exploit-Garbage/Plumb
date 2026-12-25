@@ -242,9 +242,14 @@ def _observed_error(error, task_id, raw, diagnostics=None):
             events.append(event)
     partial = SessionResult(task_id, None, _usage_from_events(events),
                             raw_events=_event_lines(raw), stop_reason='executor_error')
+    merged_diag = (
+        {**diagnostics, **(error.diagnostics or {})}
+        if diagnostics is not None
+        else dict(error.diagnostics or {})
+    )
     observed = CodexError(str(error), cleanup_confirmed=error.cleanup_confirmed,
                          partial_result=partial, raw_stdout=raw,
-                         diagnostics=error.diagnostics if diagnostics is None else diagnostics)
+                         diagnostics=merged_diag)
     # The existing error wrapper owns completeness; diagnostics observe its final result.
     observed.partial_result = replace(observed.partial_result, usage_diagnostics=exec_usage_diagnostics(
         events, observed.partial_result.usage, executor_error=True))
@@ -682,7 +687,14 @@ def _final_output(events: list[dict], *, output_format='json') -> dict | None:
     for event in events:
         kind = event.get('type')
         if kind == 'turn.failed':
-            raise CodexError(_event_failure('Codex turn failed', event))
+            from plumb.contracts.provider_error import (
+                ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
+                is_context_window_exceeded,
+            )
+
+            msg = _event_failure('Codex turn failed', event)
+            diag = {'error_kind': ERROR_KIND_CONTEXT_WINDOW_EXCEEDED} if is_context_window_exceeded(msg, event) else {}
+            raise CodexError(msg, diagnostics=diag)
         if kind == 'error':
             pending_error = event
         elif kind == 'turn.completed':
@@ -699,7 +711,14 @@ def _final_output(events: list[dict], *, output_format='json') -> dict | None:
         if isinstance(text, str):
             completed = False
     if pending_error is not None:
-        raise CodexError(_event_failure('Codex did not complete after error', pending_error))
+        from plumb.contracts.provider_error import (
+            ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
+            is_context_window_exceeded,
+        )
+
+        msg = _event_failure('Codex did not complete after error', pending_error)
+        diag = {'error_kind': ERROR_KIND_CONTEXT_WINDOW_EXCEEDED} if is_context_window_exceeded(msg, pending_error) else {}
+        raise CodexError(msg, diagnostics=diag)
     final_text = _final_text(events)
     if final_text is None and output_format == 'json':
         return None

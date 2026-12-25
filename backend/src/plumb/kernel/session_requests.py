@@ -290,17 +290,15 @@ def _session_subagents_enabled(kernel, session, request) -> bool:
 
 def _attach_tools(kernel, session, request):
     from dataclasses import replace as dc_replace
-    from plumb.workflow.conductor.impact_tools import attach as attach_impact
-    from plumb.workflow.conductor.wait_classification import attach as attach_wait_classification
-    from plumb.service.research_timing_tools import attach as attach_timing
+    from plumb.kernel.orchestration_ports import get_orchestration_ports
 
     cfg = getattr(kernel._host_tools, 'config', None)
     request = kernel._attach_tools(request)
-    request = attach_impact(request, kernel, session.session_id)
-    request = attach_wait_classification(request, kernel, session.session_id)
-    if _lead_timing_qualification_enabled(config=cfg):
-        request = attach_timing(request, kernel, session.session_id)
-    elif request.role == 'lead' and request.max_tool_calls is None:
+    timing_on = _lead_timing_qualification_enabled(config=cfg)
+    request = get_orchestration_ports().attach_lead_tools(
+        request, kernel, session.session_id, attach_timing=timing_on,
+    )
+    if not timing_on and request.role == 'lead' and request.max_tool_calls is None:
         wait_candidates = _pending_wait_candidate_count(kernel._store, request.task_id)
         request = dc_replace(
             request,
@@ -584,8 +582,8 @@ def _pending_wait_candidate_count(store, task_id: str | None) -> int:
     if not task_id or not hasattr(store, '_repo'):
         return 0
     try:
-        from plumb.workflow.conductor.wait_classification import unclassified_requests
+        from plumb.kernel.external_input import pending_requests
 
-        return len(unclassified_requests(store, task_id))
+        return len(pending_requests(store, task_id))
     except Exception:
         return 0

@@ -9,6 +9,7 @@ from plumb.kernel.store import Stored
 from plumb.service.artifact_import import import_artifacts
 from plumb.service.scheduler import task_dispatch_lock
 from plumb.workflow.dag_engine import (
+    normalize_workflow_profile,
     publish_dag_final_outputs,
     read_dag_research,
     register_dag_research,
@@ -29,6 +30,7 @@ class ProductOperations:
         deployment=None,
         authorize_execution=False,
         bootstrap=True,
+        workflow_profile: str | None = None,
         **authorization,
     ):
         if authorization.get('lab_observation') is not None and (deployment is not None or authorize_execution):
@@ -36,19 +38,33 @@ class ProductOperations:
         contract = deployment_contract(deployment, authorize_execution=authorize_execution)
         if type(max_cycles) is not int or max_cycles < 1 or regime not in ('A', 'B', 'C', 'DAG'):
             raise ValueError('Research supports regime A/B/C/DAG and requires a positive integer max_cycles.')
+        import os
+
+        effective_wp = (
+            workflow_profile
+            if workflow_profile is not None
+            else ((os.environ.get('PLUMB_WORKFLOW_PROFILE') or '').strip() or None)
+        )
+        resolved_profile = normalize_workflow_profile(effective_wp)
         selections = self._sources.selections([] if source_receipts is None else source_receipts)
         authorization['read_roots'] = tuple(dict.fromkeys((
             *authorization.get('read_roots', ()), *(item['path'] for item in selections),
         )))
         artifacts = [*artifacts, *selections]
         authorization = {**authorization, 'goal': append_goal_constraint(authorization.get('goal'))}
-        task_id = self.start(**authorization, _research_reform=True,
-                             _material_max_epochs=max_cycles)['task_id']
+        task_id = self.start(
+            **authorization,
+            _research_reform=True,
+            _material_max_epochs=max_cycles,
+            _initialize_materials=False,
+            workflow_profile=resolved_profile,
+        )['task_id']
         try:
             if artifacts or not authorization.get('read_roots'):
                 manifest = import_artifacts(self, task_id, artifacts)
             else:
                 manifest = {'artifacts': [], 'inputs': [], 'simulation': True}
+            manifest = {**manifest, 'workflow_profile': resolved_profile}
             if contract is not None:
                 self._deployment.register(task_id, contract)
             with self._store.transaction() as store:
@@ -69,6 +85,7 @@ class ProductOperations:
                     max_cycles=max_cycles,
                     has_deployment=(contract is not None) or has_live_lab,
                     bootstrap=bootstrap,
+                    workflow_profile=resolved_profile,
                 )
         except (OSError, ValueError) as error:
             with self._store.transaction() as store:

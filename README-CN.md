@@ -113,7 +113,7 @@ docker compose pull && docker compose up -d
 
 ### 方式 B：本地源码安装
 
-需要 **Python 3.13+**（且该解释器实际链接 **SQLite 3.51.3+**）以及已安装配置好的 **Codex CLI**；如需使用 Web 控制台，另需 Node.js 和 npm。
+需要 **Python 3.13+**（链接 **SQLite 3.35.0+**，**推荐 3.51.3 及以上**；官方 Docker 镜像内置 **SQLite 3.55+**）以及已安装配置好的 **Codex CLI**；如需使用 Web 控制台，另需 Node.js 和 npm。
 
 > **系统平台说明**：原生支持 **Linux / macOS**；**Windows** 用户请通过 **WSL（Ubuntu 24.04）** 运行 Plumb，完整实测步骤见 [Windows（WSL）安装教程](https://docs.superhuman.com/@plumb/plumb-official-documentation-chinese)。
 
@@ -124,7 +124,7 @@ python3.13 -m venv .venv
 .venv/bin/python -m pip install -e './backend[cli,lab,api]'
 ```
 
-核对 Python 实际链接的 SQLite 版本（低于 3.51.3 时 Plumb 会在打开数据库前拒绝启动，用于规避 [SQLite WAL-reset 损坏风险](https://www.sqlite.org/wal.html#walresetbug)）：
+核对 Python 实际链接的 SQLite 版本（生产长任务推荐使用 **SQLite >= 3.51.3** 以规避 [SQLite WAL-reset 损坏风险](https://www.sqlite.org/wal.html#walresetbug)；`3.35.0` 至 `3.51.2` 之间可正常启动，启动横幅与 `doctor` 会给出诚实风险提示）：
 
 ```sh
 .venv/bin/python -c 'import sqlite3; print(sqlite3.sqlite_version)'
@@ -150,7 +150,7 @@ cp plumb.example.json "$WS/plumb.json"
 
 编辑 `$WS/plumb.json`，核对以下 4 项核心配置（密码、密钥与真实 IP 仅保留在本地工作区，不要提交到 Git）：
 
-1. **自定义大模型服务（`models`）**：Plumb 当前要求模型端点支持 **OpenAI Responses HTTP/SSE 协议**，并且执行器自检必须绑定显式 provider（仅靠 `official` 登录态不足以通过自检）。在 `models.providers` 下定义自定义服务商名称（如 `custom` 或任意自定义名），并将 `models.default` 指向该名称：
+1. **自定义大模型服务（`models`）**：Plumb 原生支持 **OpenAI Responses HTTP/SSE**（`"responses"`）、**OpenAI / DeepSeek / Ollama / vLLM Chat Completions**（`"chat_completions"`）以及 **Anthropic Claude Messages**（`"anthropic_messages"`）。在 `models.providers` 下定义自定义服务商名称（如 `custom`、`deepseek`、`ollama` 等），并将 `models.default` 指向该名称：
 
 ```json
 {
@@ -176,7 +176,7 @@ cp plumb.example.json "$WS/plumb.json"
 }
 ```
 
-   - `protocol`：固定为 `"responses"`（仅支持 Responses HTTP/SSE，不支持纯 Chat Completions 接口）。
+   - `protocol`：支持 `"responses"`（Responses HTTP/SSE）、`"chat_completions"`（DeepSeek / OpenAI Chat / Ollama / vLLM / Azure）或 `"anthropic_messages"`（Claude `/v1/messages`，由内置本地 Loopback 流式侧车无损转换）。
    - `base_url` / `model`：填写服务商的 Responses 接口基地址与模型 ID。
    - `api_key` 支持三种写法（优先推荐前两种）：
      - 环境变量引用：`{"env": "PLUMB_MODEL_API_KEY"}`（在启动 `./plumb` 的同一终端 `export` 该变量）；
@@ -236,6 +236,7 @@ export PLUMB_CODEX_TRANSPORT=app-server
 ./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server \
   start \
     --workflow adaptive \
+    --profile full_closed_source_deploy \
     --scope "192.0.2.10:/product/example-product" \
     --goal "针对 192.0.2.10 实验机 /product/example-product 目录下的 example-product 产品开展安全研究，优先完成真实部署与运行环境验证，然后推进代码提取、代码还原、接口提取、代码审计、动态验证与 PoC 编写，最终确认是否存在可验证的未授权 RCE。该目标属于授权私有测试环境。"
 ```
@@ -266,25 +267,33 @@ export PLUMB_CODEX_TRANSPORT=app-server
 
 ## 交互终端与常用操作
 
-除上面的非交互 `start + run` 流程外，也可以进入交互式终端开展对话与研究：
+除上面的非交互 `start + run` 流程外，也可以进入交互式终端开展对话与研究（支持 `--lang zh|en` 或 `$PLUMB_LANG`，TTY 终端自动识别 `$LC_ALL` / `$LANG`）：
 
 ```sh
-./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server
+./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server --lang zh
 ```
 
 常用终端命令：
 
 | 命令 / 按键 | 作用 |
 | --- | --- |
-| `/agents`、`Ctrl-G` | 查看全部在途专家、阶段分布、实时动作与等待原因 |
-| `/agent <ID>` | 查看指定专家的完整公开过程、工具调用、产物与证据 |
-| `/trace [TASK_ID]` | 查看当前或指定任务的逐次专家调用链路与耗时 |
-| `/status`、`/report` | 查看任务状态、未完成清单或研究报告 |
-| `/pause`、`F7` | 暂停研究并等待执行清理确认 |
-| `/resume [TASK_ID]`、`/continue` | 打开历史任务并在清理确认后恢复执行 |
-| `/stop` | 停止任务并撤销本次研究授权 |
+| `Ctrl-O`、`/inspect [ID\|report\|trace]` | 打开四栏全屏检视台（全部专家、0-Day 与产物证据、结算与报告、耗时与调用链；兼容别名 `/agents`、`/agent <ID>`） |
+| `Ctrl-G` | 调用外部编辑器（`$VISUAL` / `$EDITOR`）编写多行长草稿 |
+| `Ctrl-T` | 展开/折叠 4 槽位实时专家推理与活动动态 HUD |
+| `Shift-Tab` | 聚焦并操作上方待确认卡片（方案审批、目录授权、补充外部信息，绝不抢占打字焦点） |
+| `z`（检视台内） | 切换全宽纯净复制模式（隐藏左栏与行首游标，SSH 下多行拖拽框选零杂质） |
+| `/onboard`、`/config [PATH]` | 打开三步首启配置向导（`[1/3]` 模型端点与协议 → `[2/3]` 端点连通性自检 → `[3/3]` 本地目录 / `docker://` / `ssh://` 目标范围）或授权读取目录配置 |
+| `/lang [zh\|en]`、`--lang zh\|en` | 运行时或启动时在中英文全屏界面间无缝切换 |
+| `//...` | 转义发送以 `/` 开头的普通消息（如 `//api/v1/login`）；单 `/` 命令拼写错误均在本地拦截，绝不泄露给模型 |
+| `/goal [OBJECTIVE]` | 设定持续推进直至独立 Goal 验收的研究目标 |
+| `/report`、`/trace [TASK_ID]`、`/status` | 查看四维结算与研究报告、专家调用链耗时或当前状态摘要 |
+| `/pause`、`Ctrl-C` | 暂停研究并核对远端执行清理持久化回执 |
+| `/resume [CONV_ID]`、`/continue` | 从列表选择并打开历史会话，或在清理复验后继续执行 |
+| `/stop`、`/exit` | 彻底停止任务并撤销研究授权，或校验清理回执后安全退出（`?` / `/help` 查看帮助） |
 
 其他常用 CLI 入口：
+- **按场景选择工作流画像启动**：`./plumb --workspace "$WS" --product "$PRODUCT" start --profile whitebox_source_audit --scope "..." --goal "..."`（支持 `full_closed_source_deploy` | `whitebox_source_audit` | `live_target_fast_verify` | `verifier_only_blind_triage` | `native_binary_firmware`）
+- **离线校验专家交付目录（零 SQLite 依赖）**：`./plumb verify-delivery --expert dynamic_prober --dir /path/to/output_dir [--delivery-json delivery.json]`
 - **单独调试一名专家**：`./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server --expert deployment_engineer --prompt "..."`
 - **查看/刷新专家知识供给**：`./plumb --workspace "$WS" --product "$PRODUCT" knowledge-supply status|refresh`
 - **对误判复核发起纠正复核**：`./plumb --workspace "$WS" --product "$PRODUCT" re-review TASK_ID REVIEW_WORK_ORDER_ID --reason "..."`
@@ -295,9 +304,9 @@ export PLUMB_CODEX_TRANSPORT=app-server
 
 | 字段 | 用途 |
 | --- | --- |
-| `models.default`、`models.providers` | 选择模型服务商和具体模型（需支持 Responses HTTP/SSE） |
+| `models.default`、`models.providers` | 选择模型服务商和具体模型（支持 `responses`、`chat_completions`、`anthropic_messages`） |
 | `models.executable` | 可选，指定 Codex 可执行文件绝对路径 |
-| `compute.default`、`compute.nodes` | 配置专用 SSH 实验节点（独立读取此处认证，不读 `~/.ssh/config`） |
+| `compute.default`、`compute.nodes` | 配置专用 SSH 实验节点或本机 Docker 容器沙箱（`"transport": "docker"`） |
 | `compute.nodes.<name>.proxy_node` | 可选，显式配置 SSH ProxyJump 跳板节点 |
 | `research.read_roots` | 获准读取的本地产品材料绝对路径白名单 |
 | `research.deployment.allowed_modes` | 允许的部署方式，默认 `["container", "emulation"]` |

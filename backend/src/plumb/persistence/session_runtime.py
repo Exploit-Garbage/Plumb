@@ -70,28 +70,46 @@ def _cache_put(cache: OrderedDict, key, value, limit: int) -> None:
         cache.popitem(last=False)
 
 
-def _validate_stream_path(root: Path, parent: Path, path: Path) -> None:
-    if parent.is_symlink() or path.is_symlink():
-        raise ValueError('Stream path must not be a symlink')
-    if not path.resolve().is_relative_to(root):
+def _validate_stream_path(root: Path, parent: Path, path: Path, *, create_parents: bool = False) -> None:
+    root_p = Path(root)
+    resolved_root = root_p.resolve()
+    path_p = Path(path)
+    try:
+        rel = path_p.relative_to(root_p)
+    except ValueError:
+        try:
+            rel = path_p.relative_to(resolved_root)
+        except ValueError:
+            raise ValueError('Stream path escapes the evidence store root') from None
+    if not rel.parts or '..' in rel.parts:
         raise ValueError('Stream path escapes the evidence store root')
+    # Walk unresolved components strictly below ``resolved_root`` so OS top-level aliases
+    # above ``root`` (e.g. macOS /var -> /private/var) are allowed while ANY symlink inside
+    # ``root`` (whether pointing inside or outside) is rejected BEFORE mkdir or open.
+    cursor = resolved_root
+    for idx, part in enumerate(rel.parts):
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError('Stream path must not be a symlink')
+        if create_parents and idx < len(rel.parts) - 1 and not cursor.exists():
+            cursor.mkdir(mode=0o700, exist_ok=True)
+    resolved_path = path_p.resolve()
+    if not resolved_path.is_relative_to(resolved_root):
+        raise ValueError('Stream path escapes the evidence store root')
+    if path_p.is_symlink() or (parent != root_p and Path(parent).is_symlink()):
+        raise ValueError('Stream path must not be a symlink')
 
 
 def append_jsonl_frame(root: Path, path: Path, body: dict, *, dir_ready: bool = False) -> None:
     """Append one single-line JSON frame using buffered O_APPEND without per-frame fsync."""
     parent = path.parent
     if not dir_ready:
-        grandparent = parent.parent
-        if grandparent.is_symlink() or parent.is_symlink():
-            raise ValueError('Stream directory must not be a symlink')
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _validate_stream_path(root, parent, path)
+        _validate_stream_path(root, parent, path, create_parents=True)
     payload = (json.dumps(body, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     except FileNotFoundError:
-        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _validate_stream_path(root, parent, path)
+        _validate_stream_path(root, parent, path, create_parents=True)
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
         view = memoryview(payload)

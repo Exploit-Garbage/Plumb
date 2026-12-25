@@ -19,11 +19,8 @@ def task_work_history(store, task_id, works, sessions, records, *, owners=None):
     result = defaultdict(lambda: {'delivery_history': [], 'history_events': []})
     for row in sorted(deliveries.values(), key=lambda item: (item.get('attempt', 0), sequence(item['delivery_id']))):
         result[row['work_order_id']]['delivery_history'].append(row)
-    try:
-        events = store._repo.list_collection('events', task_id=task_id, kinds=_REVIEW_EVENTS)
-    except TypeError:
-        events = store._repo.list_collection('events', task_id=task_id)
-    for identifier, event, _ in sorted(events, key=lambda item: sequence(item[0])):
+    events = store._repo.list_collection('events', task_id=task_id, kinds=_REVIEW_EVENTS)
+    for identifier, event, _ in events:
         if event.get('kind') not in _REVIEW_EVENTS:
             continue
         review = works.get(event.get('review_work_order_id'))

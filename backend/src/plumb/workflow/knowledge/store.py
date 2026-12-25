@@ -29,7 +29,11 @@ class KnowledgeStore:
             yield KnowledgeStore(repository)
 
     def audit(self, action, fact):
-        sequence = len(self._repo.list_collection('knowledge_audit')) + 1
+        sequence = (
+            self._repo.count_collection('knowledge_audit')
+            if hasattr(self._repo, 'count_collection')
+            else len(self._repo.list_collection('knowledge_audit'))
+        ) + 1
         self._repo.save('knowledge_audit', f'knowledge-{sequence}',
                         {'action': action, 'fact': fact.as_dict(), 'simulation': True}, 0)
 

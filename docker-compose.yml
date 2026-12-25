@@ -1,39 +1,44 @@
 services:
   plumb:
-    image: ghcr.io/exploit-garbage/plumb:latest
+    image: ghcr.io/exploit-garbage/plumb-dev:latest
     container_name: plumb-control
-    init: true
-    shm_size: "1gb"
-    ulimits:
-      nofile:
-        soft: 65536
-        hard: 65536
-    logging:
-      driver: json-file
-      options:
-        max-size: "50m"
-        max-file: "3"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       PLUMB_WORKSPACE: /workspace
       PLUMB_PRODUCT: ${PLUMB_PRODUCT:-example-product}
       PLUMB_CODEX_TRANSPORT: app-server
-      # 1. Model endpoint & API key (OpenAI Responses HTTP/SSE)
-      PLUMB_MODEL_BASE_URL: ${PLUMB_MODEL_BASE_URL:?Set PLUMB_MODEL_BASE_URL (e.g. https://api.deepseek.com or https://api.openai.com/v1)}
+      PLUMB_WORKFLOW_PROFILE: ${PLUMB_WORKFLOW_PROFILE:-}
+      # 1. Model endpoint & API key (responses | chat_completions | anthropic_messages)
+      PLUMB_MODEL_PROTOCOL: ${PLUMB_MODEL_PROTOCOL:-}
+      PLUMB_MODEL_BASE_URL: ${PLUMB_MODEL_BASE_URL:?Set PLUMB_MODEL_BASE_URL (e.g. https://api.deepseek.com/v1, https://api.anthropic.com/v1, or http://host.docker.internal:11434/v1)}
       PLUMB_MODEL_NAME: ${PLUMB_MODEL_NAME:-deepseek-chat}
-      PLUMB_MODEL_API_KEY: ${PLUMB_MODEL_API_KEY:?Set PLUMB_MODEL_API_KEY}
-      # 2. Authorized external SSH lab host & credentials
-      PLUMB_LAB_HOST: ${PLUMB_LAB_HOST:?Set PLUMB_LAB_HOST}
+      PLUMB_MODEL_API_KEY: ${PLUMB_MODEL_API_KEY:-}
+      PLUMB_MODEL_ALLOW_INSECURE_HTTP: ${PLUMB_MODEL_ALLOW_INSECURE_HTTP:-}
+      # 2. Optional authorized lab node (ssh or docker; omit for local-only source audits)
+      PLUMB_LAB_TRANSPORT: ${PLUMB_LAB_TRANSPORT:-}
+      PLUMB_LAB_HOST: ${PLUMB_LAB_HOST:-}
+      PLUMB_LAB_CONTAINER: ${PLUMB_LAB_CONTAINER:-}
       PLUMB_LAB_PORT: ${PLUMB_LAB_PORT:-22}
       PLUMB_LAB_USER: ${PLUMB_LAB_USER:-root}
       PLUMB_LAB_PASSWORD: ${PLUMB_LAB_PASSWORD:-}
       PLUMB_LAB_PRODUCT_DIR: ${PLUMB_LAB_PRODUCT_DIR:-/product}
     volumes:
-      # Persists plumb.json, plumb.db, .ssh/known_hosts, evidence/, and final reports on host storage (recommended >= 20 GB free)
+      # Persists plumb.json, plumb.db, evidence/, and final reports
       - ./workspace:/workspace
-      # Optional: mount an SSH private key read-only instead of PLUMB_LAB_PASSWORD
+      # Optional: mount an SSH private key instead of PLUMB_LAB_PASSWORD
       # - ~/.ssh/id_ed25519:/root/.ssh/id_ed25519:ro
     ports:
       - "127.0.0.1:8000:8000"
     stdin_open: true
     tty: true
     command: ["api"]
+
+  lab-sandbox:
+    image: python:3.13-slim-bookworm
+    container_name: plumb-local-lab
+    profiles: ["local-lab"]
+    working_dir: /opt/plumb-lab
+    command: ["sleep", "infinity"]
+    volumes:
+      - ./lab-volume:/opt/plumb-lab

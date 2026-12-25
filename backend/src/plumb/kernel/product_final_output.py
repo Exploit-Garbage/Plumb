@@ -75,7 +75,7 @@ def publish_final_product_outputs(*, store, task_id, output_root=None):
 def _product_version_directory(store, task_id):
     """Derive the version directory from immutable task source-binding events."""
     versions = []
-    for event in store.list_events(task_id):
+    for event in store.list_events(task_id, kinds=('artifact_import', 'source_bound')):
         if event.get('kind') == 'artifact_import':
             versions.extend(
                 row.get('version', '') for row in event.get('artifacts', ())

@@ -22,7 +22,7 @@ def import_artifacts(service, task_id, artifacts):
         raise ValueError('Supply at least one local artifact with an explicit version.')
     if store.list_work_orders(task_id):
         raise ValueError('Artifacts must be bound before work is dispatched.')
-    if any(e.get('kind') == 'artifact_import' for e in store.list_events(task_id)):
+    if store.list_events(task_id, kinds=('artifact_import',)):
         raise ValueError('This task already binds immutable artifacts; create a new version task.')
     snapshots = _capture(artifacts, task.read_roots)
     entries = []
@@ -40,8 +40,8 @@ def import_artifacts(service, task_id, artifacts):
     with store.transaction() as transaction:
         if reason := execution_block_reason(transaction, task_id):
             raise ValueError(reason)
-        if transaction.list_work_orders(task_id) or any(
-                e.get('kind') == 'artifact_import' for e in transaction.list_events(task_id)):
+        if transaction.list_work_orders(task_id) or transaction.list_events(
+                task_id, kinds=('artifact_import',)):
             raise ValueError('A concurrent operation already bound or started this task.')
         transaction.append_event(ids.mint('evt'), {
             'task_id': task_id, 'kind': 'artifact_import', **manifest,

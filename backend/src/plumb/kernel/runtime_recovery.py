@@ -1,6 +1,7 @@
 """Explicit recovery can rearm a proven execution fault, never a rejected Delivery."""
 
 from dataclasses import replace
+import os
 
 from plumb.executor.base import ExecutorError
 from plumb.kernel import statuses
@@ -132,6 +133,10 @@ def _deduplicate_auto_verify_work_orders(store, task_id):
             store.save_work_order(Stored(cancelled, dup.revision))
 
 
+def _runtime_provider_id() -> str:
+    return (os.environ.get('PLUMB_CODEX_PROVIDER') or '').strip() or 'default'
+
+
 def _failure_provider_id(store, failure) -> str:
     pid = failure.get('provider_id')
     if pid:
@@ -145,14 +150,33 @@ def _failure_provider_id(store, failure) -> str:
         demand = store._repo.load('scheduling_demands', failure['task_id'])
         if demand and isinstance(demand[0], dict) and demand[0].get('provider_id'):
             return str(demand[0]['provider_id'])
-    return 'default'
+    return _runtime_provider_id()
+
+
+def _active_task_provider_id(store, task_id: str | None) -> str | None:
+    if task_id and hasattr(store, '_repo'):
+        demand = store._repo.load('scheduling_demands', task_id)
+        if demand and isinstance(demand[0], dict) and demand[0].get('provider_id'):
+            return str(demand[0]['provider_id'])
+    env_pid = (os.environ.get('PLUMB_CODEX_PROVIDER') or '').strip()
+    return env_pid or None
 
 
 def _quota_blocked(store, failure, now, *, explicit_resume: bool = False) -> bool:
     if explicit_resume or now is None or not hasattr(store, '_repo'):
         return False
-    provider_id = _failure_provider_id(store, failure)
-    return quota_circuit_status(store, provider_id, now) is not None
+    active_pid = _active_task_provider_id(store, failure.get('task_id'))
+    failure_pid = _failure_provider_id(store, failure)
+    # If operator switched the task's active provider (via scheduling_demands or PLUMB_CODEX_PROVIDER), unblock immediately!
+    if active_pid:
+        effective_pid = active_pid if active_pid != failure_pid else failure_pid
+        return quota_circuit_status(store, effective_pid, now) is not None
+    runtime_pid = _runtime_provider_id()
+    if quota_circuit_status(store, failure_pid, now) is not None:
+        return True
+    if runtime_pid != failure_pid and quota_circuit_status(store, runtime_pid, now) is not None:
+        return True
+    return False
 
 
 def _retry_slot_available(state):

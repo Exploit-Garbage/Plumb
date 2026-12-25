@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 def read_targets(targets: tuple[str, ...], allowed_read_roots: tuple[str, ...]) -> tuple[str, ...]:
-    roots = tuple(Path(root) for root in allowed_read_roots)
+    roots = tuple(Path(root).resolve() for root in allowed_read_roots)
     resolved = []
     for target in targets:
         if not isinstance(target, str):

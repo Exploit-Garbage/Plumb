@@ -13,9 +13,17 @@ def add_knowledge_supply_parser(sub):
     status = actions.add_parser('status', help='Read supply sources without mounting or starting a task.')
     status.add_argument('--task', dest='supply_task_id', help='Show a task binding or legacy fallback.')
     actions.add_parser('refresh', help='Activate a fresh supply generation for future tasks only.')
+    actions.add_parser('check', help='Validate installed knowledge-supply checker scripts and L0 isomorphism.')
 
 
 def run_knowledge_supply(args, out):
+    if args.supply_action == 'check':
+        from plumb.verifier import validate_knowledge_supply_contracts
+
+        report = validate_knowledge_supply_contracts()
+        json.dump({'ok': report['passed'], 'data': report}, out, indent=2, sort_keys=True)
+        out.write('\n')
+        return 0 if report['passed'] else 1
     product_id = args.product or os.environ.get('PLUMB_PRODUCT')
     if not product_id:
         raise ValueError('Set --product or $PLUMB_PRODUCT.')

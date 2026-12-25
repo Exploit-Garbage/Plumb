@@ -12,16 +12,23 @@ import time
 import threading
 
 from plumb.adapters.lab_bootstrap import bootstrap_command
+from plumb.adapters.lab_common import (
+    MAX_RUNNER_RECEIPT_BYTES,
+    RUNNER_PROTOCOL,
+    _read_result,
+    _runner_envelope,
+    _text_page_bytes,
+    format_material_result,
+    run_observe,
+)
 
 _RUNNER = Path(__file__).with_name('lab_runner.py')
-RUNNER_PROTOCOL = 'lab-runner/v2'
 LEGACY_OPTIONAL_LAB_DEPENDENCY_ERROR = 'Remote labs require the optional plumb[lab] dependency.'
 CHANNEL_REQUEST_TIMEOUT = 15
 RECEIPT_STALL_SECONDS = 30.0
 RECEIPT_DRAIN_AFTER_EXIT_SECONDS = 2.0
 RECEIPT_PROBE_INTERVAL_SECONDS = 30.0
 REMOTE_CANCELLATION_GRACE_SECONDS = 25.0
-MAX_RUNNER_RECEIPT_BYTES = 64 * 1024
 MAX_CAPTURED_HEAD_CHARS = 64 * 1024
 MAX_CAPTURED_TAIL_CHARS = 192 * 1024
 SSH_POOL_IDLE_TTL_SECONDS = 300.0
@@ -167,25 +174,10 @@ class SSHLab:
 
     def observe(self, descriptor, offset=0, limit=65536, *, receipt_path=None, runtime=None,
                 cancelled=None, on_output=None):
-        script = Path(__file__).with_name('lab_observation.py').read_text(encoding='utf-8')
-        request = {'descriptor': descriptor, 'offset': offset, 'limit': limit}
-        command = shlex.join([self.node.python, '-c', script, json.dumps(request)])
-        result = self.run(command, '/', receipt_path=receipt_path, runtime=runtime,
-                          cancelled=cancelled, on_output=on_output)
-        if result['status'] != 'succeeded' or not result.get('output_complete'):
-            return result
-        try:
-            body = json.loads(result['stdout'])
-            if body['status'] == 'succeeded' and isinstance(body['observation'], dict):
-                return {**result, 'observation': body['observation']}
-            if (body['status'] == 'blocked' and isinstance(body['blocker_code'], str)
-                    and isinstance(body['error'], str)):
-                return {**result, 'status': 'blocked', 'blocker_code': body['blocker_code'],
-                        'error': body['error']}
-        except (ValueError, KeyError, TypeError):
-            pass
-        return {**result, 'status': 'blocked', 'blocker_code': 'observation_result_invalid',
-                'error': 'The fixed reader did not return a complete observation.'}
+        return run_observe(
+            self, self.node.python, descriptor, offset=offset, limit=limit,
+            receipt_path=receipt_path, runtime=runtime, cancelled=cancelled, on_output=on_output,
+        )
 
     def _read_final_receipt(self, envelope):
         """Read a matching final receipt when the stream cannot prove completion."""
@@ -242,7 +234,7 @@ class SSHLab:
             result = _read_bootstrap(channel, cancelled, on_output)
             if result['status'] != 'cancelled':
                 receipt = self.read_receipt(receipt_path)
-                result['cleanup_confirmed'] = bool(receipt and receipt.get('cleanup_confirmed'))
+                result['cleanup_confirmed'] = bool(isinstance(receipt, dict) and receipt.get('cleanup_confirmed') is True)
                 if not result['cleanup_confirmed']:
                     result['status'] = 'failed'
         except Exception as error:
@@ -376,12 +368,7 @@ class SSHLab:
         with self._sftp() as sftp:
             body = inspect_material(sftp, path, member=member, offset=offset, query=query,
                                     cancelled=cancelled, on_output=on_output)
-        error = body.get('selection_error')
-        return {'status': 'failed' if error else 'succeeded', 'exit_code': None if error else 0,
-                'cleanup_confirmed': True, 'stdout': json.dumps(body, ensure_ascii=False),
-                'stderr': '', 'material': body,
-                **({'error': error['message'], 'code': error['code'], 'deterministic': True,
-                    'validation': error} if error else {})}
+        return format_material_result(body)
 
     def _sftp(self):
         import paramiko
@@ -394,30 +381,6 @@ class SSHLab:
         except Exception:
             _close_channel(channel)
             raise
-
-
-def _text_page_bytes(source, data, offset, size, cancelled):
-    if not data and offset < size:
-        raise OSError('Remote text page ended before its reported size.')
-    decoder = codecs.getincrementaldecoder('utf-8')('replace')
-    decoder.decode(data, final=offset + len(data) >= size)
-    consumed = len(data) - len(decoder.getstate()[0])
-    if consumed or not data:
-        return data[:consumed]
-    # Keep ordinary pages within their byte limit. Only an incomplete first
-    # character needs extra bytes to avoid returning the same continuation forever.
-    for _ in range(3):
-        if cancelled and cancelled():
-            raise InterruptedError('Remote file reading cancelled.')
-        extra = source.read(1)
-        if not extra:
-            raise OSError('Remote text page ended before its reported size.')
-        data += extra
-        decoder.decode(extra, final=offset + len(data) >= size)
-        consumed = len(data) - len(decoder.getstate()[0])
-        if consumed:
-            break
-    return data[:consumed]
 
 
 def _submission_failure(error, stage):
@@ -653,20 +616,10 @@ def _result(state):
                 'elapsed_s': receipt.get('elapsed_s')} if timed_out else {})}
 
 
-def _runner_envelope(path, runtime=None):
-    return {'runner_protocol': RUNNER_PROTOCOL, 'operation_id': PurePosixPath(path).stem,
-            'receipt_path': path, 'runtime': runtime}
-
-
 def _runner_command(python, envelope):
     source = _RUNNER.read_text()
     argv = [python, '-u', '-c', source]
     return shlex.join([*argv, json.dumps(envelope)] if envelope else argv)
-
-
-def _read_result(body):
-    return {'status': 'succeeded', 'exit_code': 0, 'cleanup_confirmed': True,
-            'stdout': json.dumps(body, ensure_ascii=False), 'stderr': '', 'document': body}
 
 
 def _exec_command(channel, command):
@@ -775,9 +728,9 @@ def _upload(sftp, source, destination, root, cancelled, files):
     _mkdirs(sftp, destination.parent)
     if source.is_symlink():
         target = source.resolve(strict=True)
-        if not target.is_relative_to(root):
+        if not target.is_relative_to(Path(root).resolve()):
             raise ValueError('An upload symlink points outside the authorized input directory.')
-        sftp.symlink(os.path.relpath(target, source.parent), str(destination))
+        sftp.symlink(os.path.relpath(target, source.parent.resolve()), str(destination))
         return
     if source.is_dir():
         _mkdirs(sftp, destination)

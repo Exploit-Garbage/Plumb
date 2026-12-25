@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 import unicodedata
 
-from plumb.cli.terminal_render import public_message, status_label, tool_action
+from plumb.cli.i18n import is_en, tr
+from plumb.cli.terminal_render import public_message, status_label
 from plumb.cli.usage_display import usage_text
 
 
@@ -89,6 +90,17 @@ _PHASES = {
     'stage_recorded': '前置已取得，报告待验收', 'replaced': '已有替代工单',
     'cleanup_pending': '清理待确认',
 }
+_PHASES_EN = {
+    'accepted': 'Accepted', 'completed': 'Completed', 'reviewing': 'Awaiting Review',
+    'review_running': 'Reviewing',
+    'planned': 'Planned', 'rework': 'Needs Rework', 'startup_retry': 'Startup Retry',
+    'provider_retry': 'Rate-Limit Retry', 'format_repair': 'Format Repair',
+    'format_repair_running': 'Repairing Format',
+    'format_blocked': 'Format Blocked', 'running': 'Running', 'idle': 'Idle',
+    'stage_recorded': 'Stage Recorded', 'replaced': 'Superseded',
+    'cleanup_pending': 'Awaiting Cleanup',
+    '规划中': 'Planning', '等待评估建议': 'Awaiting Assessment',
+}
 
 
 def member_name(agent, agents=()):
@@ -105,6 +117,17 @@ def _base_name(agent):
     if agent.get('role') == 'lead':
         return 'Leader'
     expert_id = agent.get('expert_id')
+    if is_en():
+        from plumb.cli.expert_projection import _EN_EXPERT_NAMES
+
+        if expert_id in _EN_EXPERT_NAMES:
+            return _EN_EXPERT_NAMES[expert_id]
+        label = str(agent.get('label') or '').strip()
+        if label and all(ord(ch) < 0x4E00 or ord(ch) > 0x9FFF for ch in label):
+            return label
+        if expert_id:
+            return str(expert_id).replace('_', ' ').title()
+        return 'Specialist'
     if expert_id in _NAMES:
         return _NAMES[expert_id]
     roster = _roster_names()
@@ -113,46 +136,10 @@ def _base_name(agent):
     return agent.get('label') or expert_id or '研究员'
 
 
-def member_lines(agents, state, entries, *, width=80, limit=5):
-    ordered = sorted(agents, key=lambda row: _member_rank(row, state))
-    rows = [_clip(_member_line(agent, agents, state, entries, width), width)
-            for agent in ordered[:max(0, limit)]]
-    hidden = len(ordered) - len(rows)
-    if hidden:
-        rows.append(_clip(f'+{hidden} 位成员 · 按 Ctrl+O 查看全部', width))
-    return rows
-
-
-def _member_rank(agent, state):
-    if agent.get('current_session_id') and state.get('status') == 'running':
-        return 0
-    if agent.get('role') == 'lead' and any(row.get('status') == 'queued'
-                                          for row in state.get('leader_inputs', [])):
-        return 1
-    phase = member_phase(agent, state)
-    if phase in ('blocked', 'failed', 'format_blocked', 'rework', 'waiting', 'reviewing',
-                 'startup_retry', 'provider_retry', 'format_repair', 'stage_recorded'):
-        return 1
-    return 3 if phase in ('accepted', 'completed', 'idle', 'replaced', 'cancelled') else 2
-
-
-def _member_line(agent, agents, state, entries, width):
-    work = _current_work(agent)
-    goal = work.get('goal') or agent.get('task_goal') or state.get('goal', '')
-    phase = member_phase(agent, state)
-    owns = work.get('latest_session_agent_id', agent.get('agent_id')) == agent.get('agent_id')
-    waiting = owns and phase != 'review_running' and member_category(phase) in (
-        'waiting', 'blocked', 'reviewing', 'paused')
-    detail = (_wait_reason(work, state) if waiting else '') or _live_action(agent, state, entries)
-    header = f'{member_name(agent, agents)} · {member_status(agent, state)}'
-    available = max(0, width - _display_width(header) - 3)
-    body = _compact_task(goal or '尚无关联工单', detail, available)
-    return f'{header} · {body}'
-
-
 def member_status(agent, state=None):
     phase = member_phase(agent, state)
-    return _PHASES.get(phase, status_label(phase))
+    phases = _PHASES_EN if is_en() else _PHASES
+    return phases.get(phase, status_label(phase))
 
 
 def member_phase(agent, state=None):
@@ -215,15 +202,6 @@ def member_category(phase):
     return 'other'
 
 
-def _compact_task(goal, detail, width):
-    if not detail:
-        return _clip(goal, width)
-    if width < 12:
-        return _clip(detail, width)
-    detail_width = (width - 3) // 2
-    return _clip(detail, detail_width) + ' · ' + _clip(goal, width - detail_width - 3)
-
-
 def _lead_state(state, phase):
     if state.get('status') in ('paused', 'pausing', 'blocked', 'cancelled', 'cancelling', 'completed', 'failed'):
         return state['status']
@@ -242,7 +220,7 @@ def _wait_reason(work, state):
     if work.get('wait_reason'):
         return work['wait_reason']
     if work.get('blockers'):
-        return '；'.join(work['blockers'])
+        return tr('；', '; ').join(work['blockers'])
     if work.get('phase') in ('blocked', 'failed', 'format_blocked') and work.get('text'):
         return work['text']
     waiting = state.get('scheduling', {}).get('waiting', [])
@@ -250,30 +228,32 @@ def _wait_reason(work, state):
                  if row.get('work_order_id') == work.get('work_order_id')), '')
 
 
-def _live_action(agent, state, entries):
-    session_id = agent.get('current_session_id')
-    if not session_id or agent.get('status') != 'running' or state.get('status') != 'running':
-        return ''
-    live = [entry for entry in entries if entry.agent_id == agent.get('agent_id')
-            and entry.kind == 'tool' and entry.streaming and entry.key.startswith(session_id + ':')]
-    return tool_action(live[-1]) if live else ''
-
-
 def member_detail(agent, entries=()):
     current = _current_work(agent)
-    goal = current.get('goal') or agent.get('task_goal') or '尚无关联工单'
-    rows = ['当前任务：' + _clip(goal, 160),
-            f'职责：{member_name(agent)} · {member_status(agent)}']
+    goal = current.get('goal') or agent.get('task_goal') or tr('尚无关联工单', 'No linked work order')
+    rows = [
+        tr('当前任务：', 'Current focus: ') + _clip(goal, 160),
+        tr(f'职责：{member_name(agent)} · {member_status(agent)}', f'Role: {member_name(agent)} · {member_status(agent)}'),
+    ]
     if agent.get('task_status'):
-        rows.append('任务状态：' + status_label(agent['task_status']) + '；以下工单状态来自持久记录。')
+        rows.append(
+            tr('任务状态：', 'Task status: ')
+            + status_label(agent['task_status'])
+            + tr('；以下工单状态来自持久记录。', '; work order states below are from durable records.')
+        )
     rows.append(usage_text(agent.get('usage')))
     rows.extend(_public_entries(agent, entries))
     if current:
-        # The current goal/status already head the overview; its facts come before audit identities.
         rows.extend(_work_detail(current)[2:])
-    rows.extend(['\n身份与工单记录', f'成员：{agent.get("agent_id", "")} · {agent.get("expert_id", "conductor")}'])
+    rows.extend([
+        tr('\n身份与工单记录', '\nIdentity & Work Orders'),
+        tr(
+            f'成员：{agent.get("agent_id", "")} · {agent.get("expert_id", "conductor")}',
+            f'Member: {agent.get("agent_id", "")} · {agent.get("expert_id", "conductor")}',
+        ),
+    ])
     if agent.get('current_session_id'):
-        rows.append('执行会话：' + agent['current_session_id'])
+        rows.append(tr('执行会话：', 'Active session: ') + agent['current_session_id'])
     for work in reversed(agent.get('work_orders', [])):
         rows.extend(_work_detail(work))
     return '\n'.join(rows)
@@ -281,21 +261,30 @@ def member_detail(agent, entries=()):
 
 def _work_detail(work):
     phase = work.get('phase') or work.get('status', '')
-    rows = [f'\n工单 {work["work_order_id"]} · {_PHASES.get(phase, status_label(phase))}',
-            '研究目标：' + work.get('goal', '')]
+    phases = _PHASES_EN if is_en() else _PHASES
+    rows = [
+        tr(
+            f'\n工单 {work["work_order_id"]} · {phases.get(phase, status_label(phase))}',
+            f'\nWorkOrder {work["work_order_id"]} · {phases.get(phase, status_label(phase))}',
+        ),
+        tr('研究目标：', 'Objective: ') + work.get('goal', ''),
+    ]
     if work.get('wait_reason'):
-        rows.append('等待原因：' + work['wait_reason'])
+        rows.append(tr('等待原因：', 'Wait reason: ') + work['wait_reason'])
     if work.get('depends_on'):
-        rows.append('依赖工单：' + '、'.join(work['depends_on']))
+        rows.append(tr('依赖工单：', 'Depends on: ') + tr('、', ', ').join(work['depends_on']))
     if work.get('blockers'):
-        rows.append('已接纳报告中的未决问题：' + '；'.join(work['blockers']))
+        rows.append(tr('已接纳报告中的未决问题：', 'Open items in accepted report: ') + tr('；', '; ').join(work['blockers']))
     if work.get('observations'):
-        rows.append('已接纳研究记录（结论范围以引用证据为准）：')
+        rows.append(tr('已接纳研究记录（结论范围以引用证据为准）：', 'Accepted findings (bounded by cited evidence):'))
         rows.extend('  ' + value for value in work['observations'])
     if work.get('evidence_ids'):
-        rows.append('证据：' + '、'.join(work['evidence_ids']))
+        rows.append(tr('证据：', 'Evidence: ') + tr('、', ', ').join(work['evidence_ids']))
     for artifact in work.get('artifacts', []):
-        rows.append(f'已接纳产物：{artifact["relative_path"]} · {artifact.get("artifact_ref", "")}')
+        rows.append(tr(
+            f'已接纳产物：{artifact["relative_path"]} · {artifact.get("artifact_ref", "")}',
+            f'Accepted artifact: {artifact["relative_path"]} · {artifact.get("artifact_ref", "")}',
+        ))
     return rows
 
 
@@ -303,14 +292,17 @@ def _public_entries(agent, entries):
     replies = [entry for entry in entries if entry.agent_id == agent.get('agent_id')
                and entry.role == 'assistant' and entry.kind == 'message']
     if not replies:
-        return ['最新公开进展：暂无公开回复；工具记录可在工具页查看。']
+        return [tr('最新公开进展：暂无公开回复；工具记录可在工具页查看。', 'Latest update: no public reply yet; see tool log.')]
     latest = max(replies, key=lambda entry: entry.created_at)
     excerpt = _clip(public_message(latest.text, streaming=latest.streaming), 240)
-    return ['最新公开进展（过程回复不代表验收；全文见公开回复页）：', excerpt]
+    return [tr('最新公开进展（过程回复不代表验收；全文见公开回复页）：', 'Latest public update (does not imply acceptance):'), excerpt]
 
 
 def research_questions(agents, state):
-    rows = ['待验证问题（来自工单目标和公开阻塞，不代表已发现问题）：']
+    rows = [tr(
+        '待验证问题（来自工单目标和公开阻塞，不代表已发现问题）：',
+        'Open research questions (from work order goals & blockers, not confirmed findings):',
+    )]
     works = _question_work(agents, state)
     for identifier, work, owner in works:
         phase = work.get('phase') or work.get('status', '')
@@ -319,23 +311,26 @@ def research_questions(agents, state):
         completed = phase in ('accepted', 'completed')
         if completed and not work.get('blockers'):
             continue
-        name = member_name(owner, agents) if owner else '尚未关联成员'
+        name = member_name(owner, agents) if owner else tr('尚未关联成员', 'Unassigned')
         question = _question_text(work, completed)
-        rows.append(f'- {question}（来源：{identifier}；负责：{name}）')
+        rows.append(tr(
+            f'- {question}（来源：{identifier}；负责：{name}）',
+            f'- {question} (source: {identifier}; owner: {name})',
+        ))
         wait = _wait_reason(work, state)
         if wait and not completed:
-            rows.append('  未决条件：' + wait)
+            rows.append(tr('  未决条件：', '  Pending condition: ') + wait)
         if work.get('evidence_ids'):
-            rows.append('  已接纳证据：' + '、'.join(work['evidence_ids']))
-    return '\n'.join(rows if len(rows) > 1 else [*rows, '暂无可列出的未完成工单或公开阻塞。'])
+            rows.append(tr('  已接纳证据：', '  Accepted evidence: ') + tr('、', ', ').join(work['evidence_ids']))
+    return '\n'.join(rows if len(rows) > 1 else [*rows, tr('暂无可列出的未完成工单或公开阻塞。', 'No open work orders or public blockers.')])
 
 
 def _question_text(work, completed):
     if completed:
-        return '；'.join(work['blockers'])
+        return tr('；', '; ').join(work['blockers'])
     if work.get('phase') == 'stage_recorded':
-        return '前置事实已取得，专家报告仍待原准出验收'
-    return work.get('goal') or '等待处理公开阻塞'
+        return tr('前置事实已取得，专家报告仍待原准出验收', 'Stage facts recorded; specialist report still awaits exit verification')
+    return work.get('goal') or tr('等待处理公开阻塞', 'Awaiting blocker resolution')
 
 
 def _question_work(agents, state):
@@ -385,8 +380,12 @@ def _work_handoffs(agent, work, agents, owners):
         consumer = member_name(agent, agents)
         goal = _clip(work.get('goal', ''), 120)
         rows.append({'key': f'handoff:{identifier}:{work["work_order_id"]}:{agent["agent_id"]}',
-                     'text': f'{producer} → {consumer}：上游工单 {identifier} 已完成；'
-                             f'依赖它的工单 {work["work_order_id"]} 已开始执行，目标：{goal}。'})
+                     'text': tr(
+                         f'{producer} → {consumer}：上游工单 {identifier} 已完成；'
+                         f'依赖它的工单 {work["work_order_id"]} 已开始执行，目标：{goal}。',
+                         f'{producer} → {consumer}: upstream {identifier} completed; '
+                         f'dependent {work["work_order_id"]} started, goal: {goal}.',
+                     )})
     return rows
 
 

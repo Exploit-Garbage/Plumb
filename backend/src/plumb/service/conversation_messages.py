@@ -7,13 +7,9 @@ from plumb.persistence.dialogue_state import frozen_task, task_accepts_advice
 
 
 def messages_for_conversation(store, conversation_id):
-    try:
-        rows = [body for _identifier, body, _revision in store._repo.list_collection(
-            MESSAGES, conversation_id=conversation_id)
-            if body.get('conversation_id') == conversation_id]
-    except TypeError:
-        rows = [body for _identifier, body, _revision in store._repo.list_collection(MESSAGES)
-                if body['conversation_id'] == conversation_id]
+    rows = [body for _identifier, body, _revision in store._repo.list_collection(
+        MESSAGES, conversation_id=conversation_id)
+        if body.get('conversation_id') == conversation_id]
     tasks = {row['task_id'] for row in rows if row.get('audience') == 'lead' and row['task_id']}
     inputs = {item['input_id']: item for task_id in tasks for item in list_leader_inputs(store, task_id)}
     rows = [{**row, **inputs.get(row['message_id'], {})} for row in rows]
@@ -53,10 +49,7 @@ def append_note(service, store, message):
 
 def bind_messages(service, store, conversation_id, task_id):
     """Only migrate an old initial goal; new dialogue keeps its original owner forever."""
-    try:
-        raw = store._repo.list_collection(MESSAGES, conversation_id=conversation_id)
-    except TypeError:
-        raw = store._repo.list_collection(MESSAGES)
+    raw = store._repo.list_collection(MESSAGES, conversation_id=conversation_id)
     rows = sorted(raw, key=lambda row: int(row[0].rsplit('-', 1)[1]))
     goal = store.load_task(task_id).record.goal
     for identifier, body, revision in rows:

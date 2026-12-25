@@ -16,11 +16,13 @@ def archived_raw_events(session_id, raw_events):
 
 def append_delivery(store, evidence, delivery_id, work, session, outcome, result, *,
                     artifacts, raw_output, paused, interrupted):
+    elide_duplicate_raw = raw_output is not None and raw_output == result.output
+    raw_fields = {'raw_output_elided': True} if elide_duplicate_raw else {'raw_output': raw_output}
     store.append_delivery(delivery_id, {
-        'delivery_id': delivery_id, 'session_id': session.session_id,
+        'delivery_id': delivery_id, 'task_id': work.task_id, 'session_id': session.session_id,
         'work_order_id': work.work_order_id, 'attempt': work.attempts,
         'disposition': outcome.disposition, 'reason': outcome.reason, 'output': result.output,
-        'raw_output': raw_output, 'delivery_contract_version': session.delivery_contract_version,
+        **raw_fields, 'delivery_contract_version': session.delivery_contract_version,
         'acceptance_items': list(session.acceptance_items),
         'logical_delivery_id': session.logical_delivery_id,
         'delivery_round': session.delivery_round, 'format_revision': session.format_revision,

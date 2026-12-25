@@ -18,10 +18,13 @@ def demand_write_needed(store, task_id, provider_id, now, *, waiting=True, role=
     if not row or not isinstance(row[0], dict):
         return True
     existing = row[0]
+    lead_waiting = True if (role == 'lead' and waiting) else bool(existing.get('lead_waiting'))
+    effective_waiting = bool(waiting or lead_waiting)
     if (
         existing.get('provider_id') != provider_id
-        or existing.get('waiting') != waiting
+        or existing.get('waiting') != effective_waiting
         or existing.get('role') != role
+        or bool(existing.get('lead_waiting')) != lead_waiting
     ):
         return True
     prev = existing.get('updated_at')
@@ -33,20 +36,45 @@ def demand_write_needed(store, task_id, provider_id, now, *, waiting=True, role=
 
 def record_demand(store, task_id, provider_id, now, *, waiting=True, role='expert'):
     row = store._repo.load(DEMANDS, task_id)
-    if row and isinstance(row[0], dict):
-        existing = row[0]
+    existing = row[0] if (row and isinstance(row[0], dict)) else {}
+    lead_waiting = True if (role == 'lead' and waiting) else bool(existing.get('lead_waiting'))
+    effective_waiting = bool(waiting or lead_waiting)
+    if existing:
         prev = existing.get('updated_at')
         if (
             existing.get('provider_id') == provider_id
-            and existing.get('waiting') == waiting
+            and existing.get('waiting') == effective_waiting
             and existing.get('role') == role
+            and bool(existing.get('lead_waiting')) == lead_waiting
             and isinstance(prev, (int, float)) and not isinstance(prev, bool)
             and 0.0 <= (float(now) - float(prev)) < DEMAND_REFRESH_MIN_INTERVAL_S
         ):
             return
-    body = {**(row[0] if row else {}), 'task_id': task_id, 'provider_id': provider_id, 'updated_at': now,
-            'waiting': waiting, 'role': role}
+    body = {
+        **existing,
+        'task_id': task_id,
+        'provider_id': provider_id,
+        'updated_at': now,
+        'waiting': effective_waiting,
+        'role': role,
+        'lead_waiting': lead_waiting,
+    }
     store._repo.save(DEMANDS, task_id, body, row[1] if row else 0)
+
+
+def clear_lead_demand(store, task_id):
+    if store is None or not task_id or not hasattr(store, '_repo'):
+        return
+    row = store._repo.load(DEMANDS, task_id)
+    if not row or not isinstance(row[0], dict):
+        return
+    existing, rev = row
+    if not existing.get('lead_waiting') and existing.get('role') != 'lead':
+        return
+    updated = {**existing, 'lead_waiting': False}
+    if updated.get('role') == 'lead':
+        updated['role'] = 'expert'
+    store._repo.save(DEMANDS, task_id, updated, rev)
 
 
 def record_claim(store, task_id, provider_id, now, *, policy=None):
@@ -127,7 +155,7 @@ def _another_task_turn(store, task_id, policy, sessions, now):
         task = store.load_task(other).record
         if task.status != statuses.RUNNING:
             continue
-        if demand.get('role') == 'lead' and not any(
+        if (demand.get('role') == 'lead' or demand.get('lead_waiting')) and not any(
                 row.task_id == other and row.role == 'lead' for row in sessions):
             lead = retry_state(store, other)
             if (not lead or lead.get('resolved')

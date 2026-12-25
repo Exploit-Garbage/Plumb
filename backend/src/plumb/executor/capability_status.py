@@ -1,16 +1,17 @@
 """Read one receipt snapshot against identities that remain stable across the report."""
 
+from dataclasses import replace
 import json
 
 from plumb.contracts.executor import SessionRequest, CapabilityRequest, FeatureSet
 from plumb.contracts.subagent import SUBAGENT_FEATURE
 from plumb.executor.base import ExecutorError
-from plumb.executor.capability_config import receipt_config_identity
+from plumb.executor.capability_config import config_identity_matches, receipt_config_identity
 from plumb.executor.capability_receipts import read_snapshot
 from plumb.executor.capability_selection import selected_tools, transport_problem
 from plumb.executor.observation_policy import validate_request
 from plumb.executor.tool_profiles import (
-    capability_error, capability_identity, capability_path, require_ordinary_receipt,
+    capability_error, capability_identity, capability_path, require_capability, require_ordinary_receipt,
 )
 
 
@@ -63,20 +64,97 @@ def _effective_sample(sample):
                                                                    identity['transport'])}
 
 
+def _normalized_provider_id(provider) -> str:
+    return provider.provider_id if provider is not None else 'default'
+
+
+_OBSERVED_PROBE_SOURCES = frozenset({'observed_provider_request', 'observed_runtime_handshake'})
+
+
+def _observed_only_snapshot(snapshot):
+    if snapshot.state is not None or not isinstance(snapshot.body, dict):
+        return snapshot
+    rows = snapshot.body.get('profiles', [])
+    observed = [row for row in rows if isinstance(row, dict) and row.get('probe_source') in _OBSERVED_PROBE_SOURCES]
+    if not observed:
+        return replace(snapshot, body=None, state='missing')
+    if len(observed) == len(rows):
+        return snapshot
+    return replace(snapshot, body={**snapshot.body, 'profiles': observed})
+
+
+def _latest_failed_sibling_handshake(snapshot, expected: dict) -> dict | None:
+    """Detect whether the latest observed handshake for this exact runtime identity failed."""
+    if snapshot.state is not None or not isinstance(snapshot.body, dict):
+        return None
+    rows = snapshot.body.get('profiles')
+    if not isinstance(rows, list):
+        return None
+    for row in reversed(rows):
+        if not isinstance(row, dict) or row.get('probe_source') not in _OBSERVED_PROBE_SOURCES:
+            continue
+        same_target = (
+            row.get('provider_id') == expected.get('provider_id')
+            and row.get('model') == expected.get('model')
+            and row.get('transport') == expected.get('transport')
+            and row.get('binary') == expected.get('binary')
+            and config_identity_matches(row.get('config_identity'), expected.get('config_identity'), expected.get('transport'))
+        )
+        if not same_target:
+            continue
+        if row.get('status') == 'verified' and row.get('cleanup_confirmed') is True:
+            return None
+        return row
+    return None
+
+
 def _profile_status(options, request, sample, snapshot):
     status = {key: options[key] for key in ('profile', 'transport', 'model', 'documentation_search')}
-    status.update(native_subagents=bool(options.get('native_subagents')),
+    status.update(provider_id=_normalized_provider_id(options.get('provider')),
+                  native_subagents=bool(options.get('native_subagents')),
                   workflow=options.get('workflow', 'adaptive'),
                   network_access=options.get('network_access', False), runtime_receipt=str(snapshot.path))
     if options.get('lab_observation_mode'):
         status['lab_observation_mode'] = True
     if 'error' in sample:
         return {**status, **sample['error']}
+    # Runtime launch admission uses deterministic_contract (require_capability). Check saved observed receipt
+    # first if present so recorded_at/diagnostics remain visible; otherwise evaluate deterministic contract.
+    effective_snapshot = _observed_only_snapshot(snapshot)
+    if effective_snapshot.state != 'missing':
+        try:
+            receipt = require_ordinary_receipt(request, sample['identity'], snapshot=effective_snapshot)
+            return {**status, 'state': 'verified', 'probe_source': receipt.get('probe_source', 'observed_provider_request'),
+                    'recorded_at': receipt.get('recorded_at')}
+        except ExecutorError as error:
+            if error.diagnostics.get('capability_state') not in ('missing', 'missing_profile'):
+                return {**status, **_error_status(error)}
+        failed_sibling = _latest_failed_sibling_handshake(effective_snapshot, sample['identity'])
+        if failed_sibling is not None:
+            reason = failed_sibling.get('reason') or 'Latest executor handshake for this target failed.'
+            failed_err = capability_error(
+                f'Sibling handshake ({failed_sibling.get("profile")}) failed: {reason}',
+                state='unverified',
+                failure_code=failed_sibling.get('failure_code'),
+                receipt=failed_sibling,
+            )
+            return {**status, **_error_status(failed_err)}
     try:
-        receipt = require_ordinary_receipt(request, sample['identity'], snapshot=snapshot)
+        contract = require_capability(
+            request,
+            options['executable'],
+            options['model'],
+            options['provider'],
+            options['transport'],
+        )
     except ExecutorError as error:
         return {**status, **_error_status(error)}
-    return {**status, 'state': 'verified', 'recorded_at': receipt.get('recorded_at')}
+    return {
+        **status,
+        'state': 'verified',
+        'probe_source': contract.get('probe_source', 'deterministic_contract'),
+        'recorded_at': None,
+    }
 
 
 def plan_status(plan):

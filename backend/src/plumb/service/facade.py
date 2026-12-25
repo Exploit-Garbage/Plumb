@@ -128,7 +128,8 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
     def start(self, *, scope: str, goal: str, rounds=None, tokens=None,
               wall_clock_s=None, cost_usd=None, read_roots: tuple[str, ...] = (),
               lab_observation=None, _task_id=None, _resolved_goal=None, _research_reform=True,
-              workflow='adaptive', _material_max_epochs=1) -> dict:
+              workflow='adaptive', _material_max_epochs=1, workflow_profile: str | None = None,
+              _initialize_materials: bool = True) -> dict:
         """Mint an authorized task; legacy budget arguments no longer limit research.
 
         This is the production birth of a task — the control plane could previously only steer a task
@@ -149,11 +150,14 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             lab_observation=lab_observation,
         )
         self._start_authorized(authorization, goal, resolved_goal=_resolved_goal,
-                               research_reform=_research_reform, material_max_epochs=_material_max_epochs)
+                               research_reform=_research_reform, material_max_epochs=_material_max_epochs,
+                               workflow_profile=workflow_profile,
+                               initialize_materials=_initialize_materials)
         return self.status(task_id)
 
     def start_goal(self, *, scope, goal, read_roots=(), acceptance=(), lab_observation=None,
-                   _task_id=None, _resolved_goal=None, _material_max_epochs=1) -> dict:
+                   _task_id=None, _resolved_goal=None, _material_max_epochs=1,
+                   workflow_profile: str | None = None) -> dict:
         """Goal mode binds immutable operator criteria to the task's acceptance."""
         if not isinstance(goal, str) or not goal.strip():
             raise ValueError('Goal must not be empty.')
@@ -166,7 +170,7 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             lab_observation=lab_observation,
         )
         self._start_authorized(authorization, goal, resolved_goal=_resolved_goal, research_reform=True,
-                               material_max_epochs=_material_max_epochs)
+                               material_max_epochs=_material_max_epochs, workflow_profile=workflow_profile)
         return self.status(task_id)
 
     def start_debug_expert(self, *, expert_id, prompt, scope, read_roots=(),
@@ -200,7 +204,8 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         return receipt
 
     def _start_authorized(self, authorization, goal, *, resolved_goal=None, research_reform=False,
-                          material_max_epochs=1):
+                          material_max_epochs=1, workflow_profile: str | None = None,
+                          initialize_materials: bool = True):
         target = resolved_goal or goal
         if authorization.lab_observation is not None:
             if self._host_tools is None:
@@ -214,7 +219,13 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
             raise ValueError('远程研究需要在 plumb.json 配置并授权 ECS；不会改查本地副本。')
         self._kernel.start_task(authorization, goal, research_reform=research_reform)
         if self._host_tools is None:
-            self._initialize_research_materials(authorization.task_id, research_reform, material_max_epochs)
+            if initialize_materials:
+                self._initialize_research_materials(
+                    authorization.task_id,
+                    research_reform,
+                    material_max_epochs,
+                    workflow_profile=workflow_profile,
+                )
             return
         try:
             if target != goal:
@@ -228,14 +239,27 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
                 store.append_event(self._ids.mint('evt'), {
                     'task_id': authorization.task_id, 'kind': 'configuration_blocked', 'reason': str(error)})
             raise
-        self._initialize_research_materials(authorization.task_id, research_reform, material_max_epochs)
+        if initialize_materials:
+            self._initialize_research_materials(
+                authorization.task_id,
+                research_reform,
+                material_max_epochs,
+                workflow_profile=workflow_profile,
+            )
 
-    def _initialize_research_materials(self, task_id, research_reform, max_epochs):
+    def _initialize_research_materials(self, task_id, research_reform, max_epochs, *, workflow_profile=None):
         if not research_reform:
             return  # Debug/fixed-input work retains its explicitly supplied contract.
         from plumb.workflow.dag_engine import ensure_task_port_bus
 
-        ensure_task_port_bus(self._store, self._evidence, self._ids, task_id, max_epochs=max_epochs)
+        ensure_task_port_bus(
+            self._store,
+            self._evidence,
+            self._ids,
+            task_id,
+            max_epochs=max_epochs,
+            workflow_profile=workflow_profile,
+        )
 
     def resume_goal(self, task_id, *, note='') -> dict:
         """Resume a blocked goal through the existing cleanup and ownership checks."""
@@ -290,8 +314,29 @@ class PlumbService(AgentOperations, ConversationOperations, DialogueOperations, 
         return self.report(task_id)
 
     # ---- reads -------------------------------------------------------------
+    def status_digest(self, task_id: str, *, since_version: int | None = None) -> dict:
+        """Fast $O(1)$ conditional status poll: skips JSON decoding when ``task_version`` is unchanged.
+
+        Strictly bypasses the ``unchanged=True`` fast path while inside an active uncommitted
+        transaction so intra-transaction mutations are never masked.
+        """
+        self._require_task(task_id)
+        repo = self._store._repo
+        cur_ver = repo.task_version(task_id)
+        active_tx = getattr(repo, '_active_transaction', None)
+        in_tx = callable(active_tx) and active_tx() is not None
+        if not in_tx and since_version is not None and cur_ver == since_version:
+            return {'task_id': task_id, 'task_version': cur_ver, 'unchanged': True}
+        return {**self.status(task_id), 'task_version': cur_ver}
+
     def status(self, task_id: str) -> dict:
         """Poll task standing and file metadata without the report's coverage or artifact reads."""
+        from plumb.kernel.store import store_read_scope
+
+        with store_read_scope(self._store, task_id):
+            return self._status_uncached(task_id)
+
+    def _status_uncached(self, task_id: str) -> dict:
         from plumb.service.research_start import research_start_summary
         from plumb.service.stage_deliveries import stage_deliveries
         from plumb.kernel.publication_status import PUBLICATION_EVENTS, publication_status
@@ -822,7 +867,11 @@ def build_service(*, db_path, evidence_root, executor, product_id,
 
 
 def _seed_ids(repo: Repository) -> IdSequencer:
-    ids = IdSequencer(path=repo.path.with_suffix('.ids.sqlite'))
+    ids = IdSequencer(
+        path=repo.path.with_suffix('.ids.sqlite'),
+        batch_size=1,
+        prefix_batch_sizes={'evt': 64, 'dec': 64, 'decision': 64},
+    )
     max_by_prefix: dict[str, int] = {}
     for record_id in repo.all_record_ids():
         prefix, _, suffix = record_id.rpartition('-')

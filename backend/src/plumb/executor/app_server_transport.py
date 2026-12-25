@@ -321,14 +321,14 @@ class AppServerTransport:
             result['codex_home_isolation_breached'] = dict(self.isolation_breach)
         return result
 
-    def close(self):
+    def close(self, *, fast_abort: bool = False):
         if self.process is None:
             self._flush_publishers()
             return
         cleanup = False
         failure = {}
         try:
-            self._close_group()
+            self._close_group(fast_abort=fast_abort)
             cleanup = True
         except CodexError as error:
             failure = {**error.diagnostics, 'cleanup_error': str(error)}
@@ -375,18 +375,20 @@ class AppServerTransport:
             except OSError:
                 pass
 
-    def _close_group(self):
+    def _close_group(self, *, fast_abort: bool = False):
         self.before_cleanup_exit_code = self.process.poll()
         try:
             self.process.stdin.close()
         except BrokenPipeError:
             pass  # The server may already have closed its read end after a protocol error.
-        if _wait_for_group(self.process, 1.5):
+        eof_grace_s = 0.05 if fast_abort else 1.5
+        term_grace_s = 0.35 if fast_abort else 1.5
+        if _wait_for_group(self.process, eof_grace_s):
             return
         self.forced_shutdown = True
         self.cleanup_signals.append('SIGTERM')
         _signal_group(self.process, signal.SIGTERM)
-        if _wait_for_group(self.process, 1.5):
+        if _wait_for_group(self.process, term_grace_s):
             return
         self.cleanup_signals.append('SIGKILL')
         _signal_group(self.process, signal.SIGKILL)

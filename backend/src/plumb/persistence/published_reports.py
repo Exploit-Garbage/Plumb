@@ -8,14 +8,13 @@ import json
 def latest_source_report(store, evidence, task_id, *, kind='source_research_report') -> dict | None:
     if evidence is None:
         return None
-    try:
-        raw_events = store.list_events(task_id, kinds=(kind,))
-    except TypeError:
-        raw_events = store.list_events(task_id)
+    raw_events = store.list_events(task_id, kinds=(kind,))
     reports = [event for event in raw_events if event.get('kind') == kind]
     if not reports:
         return None
-    latest = max(reports, key=lambda event: int(event['evidence_id'].split('-')[1]))
+    # ``store.list_events`` preserves causal commit order (``created_seq ASC``),
+    # which remains authoritative even across concurrent ``IdSequencer`` batch ranges.
+    latest = reports[-1]
     return json.loads(evidence.read_bytes(task_id, latest['evidence_id']))
 
 

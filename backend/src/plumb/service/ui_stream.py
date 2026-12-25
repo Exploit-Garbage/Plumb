@@ -3,6 +3,14 @@
 import asyncio
 import threading
 
+from plumb.contracts.card_copy import (
+    build_authorization_card,
+    build_external_input_card,
+    build_proposal_card,
+    build_reply_issue_card,
+    build_reply_resume_card,
+)
+from plumb.contracts.i18n import tr
 from plumb.contracts.ui_stream import (
     CardAction,
     PendingInteractionCard,
@@ -211,20 +219,11 @@ class UiStreamOperations:
             msg_id = row['message_id']
             seen_msg_ids.add(msg_id)
             proposal = row.get('action_proposal') or {}
-            goal_text = proposal.get('goal') or row.get('text') or '开始新的安全研究'
-            cards.append(PendingInteractionCard(
+            goal_text = proposal.get('goal') or row.get('text') or tr('开始新的安全研究', 'Start new security research')
+            cards.append(build_authorization_card(
                 card_id=f'auth:{msg_id}',
-                kind='authorization',
-                title='需要你授权读取目录',
-                summary=f'Plumb 请求开始研究：{goal_text}',
-                detail_lines=(
-                    '在你同意前不会读取本地代码，也不会启动测试环境；下方仍可先聊天问清楚。',
-                ),
-                actions=(
-                    CardAction('enter', '同意并开始研究', 'authorize_confirm', primary=True),
-                    CardAction('e', '修改授权目录', 'authorize_edit'),
-                    CardAction('d', '暂不执行', 'dismiss_message', destructive=True),
-                ),
+                goal_text=goal_text,
+                cancel_action_id='dismiss_message',
                 metadata={
                     'action': proposal.get('action', 'start'),
                     'text': goal_text,
@@ -232,26 +231,15 @@ class UiStreamOperations:
                     'message_id': msg_id,
                     'proposal_turn_id': row.get('dialogue_turn_id'),
                 },
-                priority=10,
             ))
         if authorization_action and not auth_messages:
             msg_id = authorization_action.get('message_id') or 'manual'
-            goal_text = authorization_action.get('text') or '开始新的安全研究'
-            cards.append(PendingInteractionCard(
+            goal_text = authorization_action.get('text') or tr('开始新的安全研究', 'Start new security research')
+            cards.append(build_authorization_card(
                 card_id=f'auth:{msg_id}',
-                kind='authorization',
-                title='需要你授权读取目录',
-                summary=f'Plumb 请求开始研究：{goal_text}',
-                detail_lines=(
-                    '在你同意前不会读取本地代码，也不会启动测试环境；下方仍可先聊天问清楚。',
-                ),
-                actions=(
-                    CardAction('enter', '同意并开始研究', 'authorize_confirm', primary=True),
-                    CardAction('e', '修改授权目录', 'authorize_edit'),
-                    CardAction('d', '暂不执行', 'authorize_cancel', destructive=True),
-                ),
+                goal_text=goal_text,
+                cancel_action_id='authorize_cancel',
                 metadata=dict(authorization_action),
-                priority=10,
             ))
 
         # 2. Expert external_input waits (only for live tasks & actively waiting work orders)
@@ -274,7 +262,10 @@ class UiStreamOperations:
                     continue
                 request_id = req_bundle.get('request_id') or work_order_id
                 existing_input_ids = set(req_bundle.get('existing_input_ids') or ())
-                tag_prefix = f'[补充外部条件 · {work_order_id}/{request_id}]'
+                tag_prefixes = (
+                    f'[补充外部条件 · {work_order_id}/{request_id}]',
+                    f'[External Prerequisite · {work_order_id}/{request_id}]',
+                )
                 already_submitted = False
                 for msg in messages:
                     if msg.get('role') != 'user' or msg['message_id'] in existing_input_ids:
@@ -283,37 +274,27 @@ class UiStreamOperations:
                         continue
                     if msg.get('routing_state') == 'dismissed' or msg.get('reply_status') in ('dismissed', 'failed'):
                         continue
-                    if str(msg.get('text') or '').startswith(tag_prefix):
+                    if str(msg.get('text') or '').startswith(tag_prefixes):
                         li = leader_inputs_by_id.get(msg['message_id'])
                         if li is None or li.get('status') == 'queued':
                             already_submitted = True
                             break
                 if already_submitted:
                     continue
-                expert_id = req_bundle.get('expert_id') or stored_wo.record.expert_id or '专家'
+                expert_id = req_bundle.get('expert_id') or stored_wo.record.expert_id or tr('专家', 'specialist')
                 items = [row for row in (req_bundle.get('requests') or ()) if isinstance(row, dict)]
-                req_texts = [str(row.get('required_input')).strip() for row in items if row.get('required_input')]
-                reason_texts = [str(row.get('reason')).strip() for row in items if row.get('reason')]
-                required_input = '；'.join(req_texts) if req_texts else '需要你补充外部环境或凭据信息'
-                reason = '；'.join(reason_texts) if reason_texts else '当前检查缺少必要外部条件，已暂停重试等待补充。'
-                cards.append(PendingInteractionCard(
+                req_texts = tuple(str(row.get('required_input')).strip() for row in items if row.get('required_input'))
+                reason_texts = tuple(str(row.get('reason')).strip() for row in items if row.get('reason'))
+                cards.append(build_external_input_card(
                     card_id=f'ext:{work_order_id}:{request_id}',
-                    kind='external_input',
-                    title=f'专家需要你补充信息（{expert_id}）',
-                    summary=required_input,
-                    detail_lines=(f'原因：{reason}', '填写后将提交给 Plumb 统一评估并安排复查。'),
-                    actions=(
-                        CardAction('enter', '填写补充信息', 'external_input_fill', primary=True),
-                    ),
+                    expert_id=str(expert_id),
+                    req_texts=req_texts,
+                    reason_texts=reason_texts,
                     metadata={
                         'task_id': task_id,
                         'work_order_id': work_order_id,
                         'request_id': request_id,
-                        'expert_id': expert_id,
-                        'required_input': required_input,
-                        'reason': reason,
                     },
-                    priority=20,
                 ))
 
         # 3. Proposed actions awaiting explicit operator approval
@@ -325,73 +306,52 @@ class UiStreamOperations:
             if action_status == 'proposed':
                 proposal = row.get('action_proposal') or {}
                 action_name = proposal.get('action', 'start')
-                action_zh = {'start': '启动研究', 'continue': '继续研究', 'pause': '暂停研究', 'stop': '停止任务'}.get(
-                    action_name, action_name,
-                )
-                cards.append(PendingInteractionCard(
+                cards.append(build_proposal_card(
                     card_id=f'prop:{msg_id}',
-                    kind='proposal',
-                    title=f'等待你确认：{action_zh}',
-                    summary=proposal.get('goal') or row.get('text') or action_zh,
-                    detail_lines=(proposal.get('reason') or '确认后才会执行该操作；下方仍可继续聊天。',),
-                    actions=(
-                        CardAction('enter', f'确认{action_zh}', 'proposal_apply', primary=True),
-                        CardAction('d', '暂不执行', 'dismiss_message', destructive=True),
-                    ),
+                    action_name=str(action_name),
+                    summary_text=str(proposal.get('goal') or row.get('text') or ''),
+                    proposal_reason=str(proposal.get('reason') or ''),
                     metadata={
                         'action': action_name,
                         'text': proposal.get('goal', ''),
+                        'proposal_reason': proposal.get('reason', ''),
                         'criteria': tuple(proposal.get('acceptance', ())),
                         'message_id': msg_id,
                         'proposal_turn_id': row.get('dialogue_turn_id'),
                     },
-                    priority=30,
                 ))
             elif row.get('reply_status') in ('failed', 'needs_clarification') and not row.get('queue_action'):
                 is_failed = row.get('reply_status') == 'failed'
-                reason = row.get('reply_error') or row.get('reason') or (
-                    '本次回复未能完成' if is_failed else '需要补充更明确的意图'
+                raw_reason = row.get('reply_error') or row.get('reason') or ''
+                fallback_reason = (
+                    tr('本次回复未能完成', 'Reply interrupted before completion')
+                    if is_failed
+                    else tr('需要补充更明确的意图', 'Please clarify your intent')
                 )
-                cards.append(PendingInteractionCard(
+                card = build_reply_issue_card(
                     card_id=f'reply:{msg_id}',
-                    kind='reply_failure' if is_failed else 'clarification',
-                    title='上一条消息回复中断' if is_failed else '这条请求需要再明确一下',
+                    is_failed=is_failed,
                     summary=row.get('text', '')[:120],
-                    detail_lines=(reason,),
-                    actions=(
-                        CardAction('enter', '重试回复', 'retry_message', primary=True),
-                        CardAction('d', '跳过这条', 'dismiss_message', destructive=True),
-                    ),
-                    metadata={'message_id': msg_id, 'reason': reason},
-                    priority=40 if is_failed else 45,
-                ))
+                    reason=raw_reason or fallback_reason,
+                    metadata={'message_id': msg_id, 'reason': raw_reason or fallback_reason},
+                )
+                cards.append(card)
             elif (
                 reply_paused
                 and row.get('reply_status') in ('queued', 'answering', 'waiting')
                 and not row.get('queue_action')
             ):
-                if row.get('reply_status') == 'waiting':
-                    wait_reason = str(row.get('reason') or '').strip()
-                    title = '待回复消息已暂停等待'
-                    detail_lines = (
-                        *((wait_reason,) if wait_reason else ()),
-                        '配额恢复、扩容或条件就绪后，按回车继续生成回复。',
-                    )
-                else:
-                    title = '检测到历史会话未完成的待回复消息'
-                    detail_lines = ('恢复历史会话时默认只读打开，不会自动触发模型回复；确认后继续回答。',)
-                cards.append(PendingInteractionCard(
+                wait_reason = str(row.get('reason') or '').strip()
+                cards.append(build_reply_resume_card(
                     card_id=f'resume_reply:{msg_id}',
-                    kind='reply_resume',
-                    title=title,
                     summary=row.get('text', '')[:120],
-                    detail_lines=detail_lines,
-                    actions=(
-                        CardAction('enter', '继续生成回复', 'resume_pending_reply', primary=True),
-                        CardAction('d', '跳过这条', 'dismiss_message', destructive=True),
-                    ),
-                    metadata={'message_id': msg_id},
-                    priority=38,
+                    is_waiting=(row.get('reply_status') == 'waiting'),
+                    wait_reason=wait_reason,
+                    metadata={
+                        'message_id': msg_id,
+                        'reply_status': row.get('reply_status', ''),
+                        'wait_reason': wait_reason,
+                    },
                 ))
 
         cards.sort(key=lambda item: (item.priority, item.card_id))
@@ -412,28 +372,43 @@ class UiStreamOperations:
         evaluate via input_resolutions and never self-certifies or bypasses admission gates.
         """
         if not isinstance(text, str) or not text.strip():
-            raise ValueError('补充信息不能为空。')
+            raise ValueError(tr('补充信息不能为空。', 'External prerequisite input must not be empty.'))
         conversation, _ = self._conversation(conversation_id)
         task_id = conversation.get('task_id')
         if not task_id:
-            raise ValueError('当前会话尚未关联研究任务。')
+            raise ValueError(tr('当前会话尚未关联研究任务。', 'This conversation is not linked to a research task yet.'))
         if not task_accepts_advice(self._store, task_id):
-            raise ValueError('当前研究任务已停止或结束，无法再补充外部条件。')
+            raise ValueError(tr(
+                '当前研究任务已停止或结束，无法再补充外部条件。',
+                'Current research task has stopped or finished and can no longer accept external prerequisites.',
+            ))
         stored_wo = self._store.load_work_order(work_order_id)
         if (
             stored_wo is None
             or stored_wo.record.status != statuses.WAITING
             or stored_wo.record.waiting_for != 'external_input'
         ):
-            raise ValueError('该专家已不再等待外部信息，无需重复补充。')
+            raise ValueError(tr(
+                '该专家已不再等待外部信息，无需重复补充。',
+                'This specialist is no longer waiting for external input.',
+            ))
         requests = pending_requests(self._store, task_id)
         bundle = requests.get(work_order_id)
         if bundle is None:
-            raise ValueError('该专家已不再等待外部信息，无需重复补充。')
+            raise ValueError(tr(
+                '该专家已不再等待外部信息，无需重复补充。',
+                'This specialist is no longer waiting for external input.',
+            ))
         expected_req_id = bundle.get('request_id')
         if expected_req_id and request_id and expected_req_id != request_id:
-            raise ValueError('该外部条件请求已更新，请刷新卡片后再补充。')
-        formatted = f'[补充外部条件 · {work_order_id}/{request_id}] {text.strip()}'
+            raise ValueError(tr(
+                '该外部条件请求已更新，请刷新卡片后再补充。',
+                'This external prerequisite request has changed; refresh the card and retry.',
+            ))
+        formatted = tr(
+            f'[补充外部条件 · {work_order_id}/{request_id}] {text.strip()}',
+            f'[External Prerequisite · {work_order_id}/{request_id}] {text.strip()}',
+        )
         message = self.post_message(
             conversation['conversation_id'],
             formatted,

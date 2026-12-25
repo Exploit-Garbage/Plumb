@@ -20,4 +20,4 @@ def local_evidence_review(store, work):
         return False
     return any(event.get('kind') == 'goal_verification_requested'
                and event.get('work_order_id') == work.work_order_id
-               for event in store.list_events(work.task_id))
+               for event in store.list_events(work.task_id, kinds=('goal_verification_requested',)))

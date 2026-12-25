@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to <PLUMB_WORKSPACE>/plumb.json. Replace placeholders before selecting a model or enabling services and compute. Fill the SSH password directly in compute.nodes.lab.auth.password. Model and service keys accept text, {env: NAME}, or {file: absolute_path}. Only Responses HTTP/SSE model endpoints are supported.",
+  "_comment": "Copy to <PLUMB_WORKSPACE>/plumb.json. Replace placeholders before selecting a model or enabling services and compute. Model protocol accepts 'responses', 'chat_completions' (OpenAI/DeepSeek/Ollama/vLLM), or 'anthropic_messages' (Claude). Compute node transport accepts 'ssh' (default) or 'docker'.",
   "scheduling": {
     "max_inflight": 32,
     "max_inflight_per_task": 4
@@ -35,10 +35,7 @@
         "dedicated": true,
         "authorized": false,
         "allow_setup": false,
-        "preparation_tools": {
-          "cfr": {"path": "/opt/plumb/preparation-tools/cfr-0.152/cfr-0.152.jar", "version": "0.152"},
-          "ilspy": {"path": "/opt/plumb/preparation-tools/ilspycmd-9.1.0.7988-current/ilspycmd", "version": "9.1.0.7988"}
-        }
+        "preparation_tools": {}
       }
     }
   },

@@ -1,5 +1,6 @@
 """Read the supplied profiles' fixed frontmatter fields without rewriting their bytes."""
 
+from copy import deepcopy
 import json
 import re
 from dataclasses import replace
@@ -256,6 +257,11 @@ def _policy_artifacts(work, policy):
         # Copy the nested dictionary too: a per-order subset must not mutate the profile.
         artifacts['static_audit'] = {**artifacts.get('static_audit', {}),
                                      'assigned_baseline_identities': assigned}
+    cov = policy.get('static_audit_coverage')
+    if policy.get('static_audit_checker_source') and isinstance(cov, dict) and cov.get('unit'):
+        # Freeze mandatory static coverage denominator for PortBus L0 validation without
+        # triggering legacy materials_index checks under ``artifact_contract['static_audit']``.
+        artifacts['port_static_coverage_policy'] = deepcopy(cov)
     return artifacts
 
 

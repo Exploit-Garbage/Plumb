@@ -3,13 +3,20 @@
 import json
 import re
 
+from plumb.cli.i18n import tr
 from plumb.cli.terminal_render import (
     entry_title, public_excerpt, public_fragments, short_expert_title, tool_action, tool_failed, tool_name, tool_text,
 )
 from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
 
+_NEEDS_SANITIZE_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]')
+
 
 def display_text(text):
+    if not isinstance(text, str):
+        text = str(text)
+    if not _NEEDS_SANITIZE_RE.search(text):
+        return text
     text = text.encode('utf-8', 'backslashreplace').decode('utf-8')
     return ''.join(character if character in '\n\t' or ord(character) >= 32
                    and ord(character) != 127 else repr(character)[1:-1] for character in text)
@@ -55,6 +62,19 @@ class ScrollbackTranscript:
             blocks.extend(self._repeated_failures())
         return ''.join(blocks)
 
+    @staticmethod
+    def _projected_entry_text(entry) -> str:
+        raw = entry.text or ''
+        if entry.kind == 'dialogue_error':
+            from plumb.contracts.card_copy import localize_dialogue_error_text
+
+            return localize_dialogue_error_text(
+                raw,
+                partial_reply_text=getattr(entry, 'partial_reply_text', None),
+                error_reason=getattr(entry, 'error_reason', None),
+            )
+        return raw
+
     def _merge_native_reply(self, entry):
         if entry.response_format not in NATIVE_TEXT_FORMATS:
             return
@@ -64,18 +84,19 @@ class ScrollbackTranscript:
         key = (entry.key, ('prefix',))
         if key in self.fragments or entry.kind not in ('dialogue_reply', 'dialogue_error'):
             return
+        entry_text = self._projected_entry_text(entry)
         sources = [source for source, (reply, phase) in self.native_items.items()
                    if reply == entry.key and (entry.kind == 'dialogue_error'
                                              or phase not in ('commentary', 'partial_answer'))]
         printed = [self.fragments.get((source, ('prefix',)), '') for source in sources]
         previous = '\n\n'.join(part for part in printed if part)
-        if entry.kind != 'dialogue_error' and not entry.text.startswith(previous):
-            previous = next((part for part in reversed(printed) if part and entry.text.startswith(part)), '')
+        if entry.kind != 'dialogue_error' and not entry_text.startswith(previous):
+            previous = next((part for part in reversed(printed) if part and entry_text.startswith(part)), '')
         # A durable native answer may contain several completed items. Carry their combined
         # printed prefix when it matches, or the authoritative final item alone.
         # Scrollback cannot erase prior lines. Carry a matching printed prefix across the
         # durable reply identity; a changed final snapshot remains an explicit update.
-        if previous and entry.text.startswith(previous):
+        if previous and entry_text.startswith(previous):
             self.fragments[key] = previous
             if self.active and self.active[0] in sources:
                 self.active = key
@@ -85,13 +106,14 @@ class ScrollbackTranscript:
 
         if temporary_entry(entry):
             return []
-        if entry.kind == 'status' and entry.text.startswith('本轮模型回复已结束；'):
+        if entry.kind == 'status' and entry.text.startswith(('本轮模型回复已结束；', 'Model reply turn finished')):
             return []
         if entry.kind == 'leader_input':
             return self._leader_receipt(entry)
-        parts = (public_fragments(entry.text, streaming=entry.streaming or bool(entry.stream_outcome))
+        entry_text = self._projected_entry_text(entry)
+        parts = (public_fragments(entry_text, streaming=entry.streaming or bool(entry.stream_outcome))
                  if entry.role == 'assistant' and entry.kind == 'message'
-                 and entry.content_format != 'plain_text' else [(('prefix',), entry.text)])
+                 and entry.content_format != 'plain_text' else [(('prefix',), entry_text)])
         if entry.label in ('', 'conductor', 'Plumb'):
             parts = [(path, text) for path, text in parts if path[0] != 'next_work_orders']
         blocks = [self._fragment(entry, path, text) for path, text in parts]
@@ -99,7 +121,10 @@ class ScrollbackTranscript:
             previous = self.receipts.get(entry.key)
             state = entry.reply_status or entry.status
             if previous is not None and previous != state:
-                blocks.append(f'\n{entry_title(entry)} · 消息 {entry.key}\n')
+                blocks.append(tr(
+                    f'\n{entry_title(entry)} · 消息 {entry.key}\n',
+                    f'\n{entry_title(entry)} · message {entry.key}\n',
+                ))
             self.receipts[entry.key] = state
         return blocks
 
@@ -122,13 +147,13 @@ class ScrollbackTranscript:
         # history cannot join a suffix back into an already printed paragraph.
         changed = bool(previous)
         self.fragments[key] = text
-        actor = entry_title(entry).removesuffix(' · 正在回复')
+        actor = entry_title(entry).removesuffix(' · 正在回复').removesuffix(' · replying')
         same_message = self.active is not None and self.active[0] == entry.key
         title = '' if same_message and not changed else f'\n**{actor}**\n\n'
         if same_message and self.active != key:
             title += '\n'
         self.active = key
-        body = ('回复更新：\n' if changed else '') + display_text(text)
+        body = (tr('回复更新：\n', 'Updated reply:\n') if changed else '') + display_text(text)
         return title + body + ('\n' if body.endswith('\n') else '\n\n')
 
     def _tool(self, entry, expanded):
@@ -142,8 +167,10 @@ class ScrollbackTranscript:
         self.tools[entry.key, 'details'] = details
         self.active = None
         fence = '`' * max(3, max((len(run) for run in re.findall(r'`+', details)), default=0) + 1)
-        return [f'\n**{entry_title(entry)} · 工具详情**\n\n{fence}text\n'
-                + display_text(details) + f'\n{fence}\n\n']
+        return [tr(
+            f'\n**{entry_title(entry)} · 工具详情**\n\n{fence}text\n',
+            f'\n**{entry_title(entry)} · Tool Details**\n\n{fence}text\n',
+        ) + display_text(details) + f'\n{fence}\n\n']
 
     def _tool_failure(self, entry):
         reason = _tool_error(entry.item) if entry.item else ''
@@ -153,7 +180,7 @@ class ScrollbackTranscript:
         if previous == signature or (previous is not None and not reason):
             return []
         owner = short_expert_title(entry.label) + (f' · {entry.agent_id}' if entry.agent_id else '')
-        action = f'{owner}的「{_failure_action(entry)}」'
+        action = tr(f'{owner}的「{_failure_action(entry)}」', f'{owner} [{_failure_action(entry)}]')
         self.failures[entry.key] = signature
         group = self._failure_group(signature, action, previous)
         if previous is not None:
@@ -161,14 +188,22 @@ class ScrollbackTranscript:
                 return []
             # Output completion can precede the host's precise error. Append the new
             # reason without rewriting scrollback or counting this call a second time.
-            summary = action + '失败原因补充：' + public_excerpt(reason)
+            summary = action + tr('失败原因补充：', ' failure details: ') + public_excerpt(reason)
         elif group['count'] > 1:
             return []
         else:
-            summary = action + '未成功。'
-            summary += f'原因：{public_excerpt(reason)}' if reason else '具体回执保留在工具详情。'
+            summary = action + tr('未成功。', ' failed. ')
+            summary += (
+                tr(f'原因：{public_excerpt(reason)}', f'Reason: {public_excerpt(reason)}')
+                if reason
+                else tr('具体回执保留在工具详情。', 'Full receipt preserved in tool details.')
+            )
         self.active = None
-        return ['\n**工具回执**\n\n' + display_text(summary) + ' 完整回执保留在过程详情与原证据中。\n\n']
+        return [
+            tr('\n**工具回执**\n\n', '\n**Tool Receipt**\n\n')
+            + display_text(summary)
+            + tr(' 完整回执保留在过程详情与原证据中。\n\n', ' Full receipt preserved in trace details & evidence.\n\n')
+        ]
 
     def _failure_group(self, signature, action, previous):
         if previous is not None:
@@ -187,8 +222,14 @@ class ScrollbackTranscript:
             if group['count'] <= group['reported']:
                 continue
             group['reported'] = group['count']
-            blocks.append('\n**工具回执**\n\n' + display_text(group['action'])
-                          + f'因同一原因累计失败 {group["count"]} 次；逐次回执保留在过程详情与原证据中。\n\n')
+            blocks.append(
+                tr('\n**工具回执**\n\n', '\n**Tool Receipt**\n\n')
+                + display_text(group['action'])
+                + tr(
+                    f'因同一原因累计失败 {group["count"]} 次；逐次回执保留在过程详情与原证据中。\n\n',
+                    f' failed {group["count"]} times for the same reason; individual receipts preserved in trace details & evidence.\n\n',
+                )
+            )
         return blocks
 
 
@@ -197,7 +238,7 @@ def _failure_action(entry):
         return public_excerpt(tool_action(entry), 100)
     if entry.command.startswith('plumb_') and not any(char.isspace() for char in entry.command):
         return tool_name({'type': 'dynamicToolCall', 'tool': entry.command})
-    return '命令执行' if entry.command else '工具调用'
+    return tr('命令执行', 'command execution') if entry.command else tr('工具调用', 'tool call')
 
 
 def _tool_error(item):
@@ -235,7 +276,7 @@ def _failure_reason(text):
     guidance = (validation.get('guidance') or validation.get('message', '')) if isinstance(validation, dict) else ''
     if not isinstance(guidance, str):
         guidance = ''
-    return reason + ('\n下一步：' + guidance if guidance and guidance != reason else '')
+    return reason + (tr('\n下一步：', '\nNext step: ') + guidance if guidance and guidance != reason else '')
 
 
 def _error_lines(text):

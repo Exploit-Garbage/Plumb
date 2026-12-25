@@ -117,11 +117,16 @@ class TaskControls:
                 for _k, row, _r in self._store._repo.list_collection('lab_operations', task_id=task_id)
                 if isinstance(row, dict) and row.get('cleanup_confirmed') is False and row.get('operation_id')
             ]
-            op_hint = f'（未确认操作：{", ".join(pending_ops[:3])}）' if pending_ops else ''
-            raise ValueError(
+            from plumb.contracts.i18n import tr
+
+            ops_joined = ', '.join(pending_ops[:3])
+            op_hint = tr(f'（未确认操作：{ops_joined}）', f' (unconfirmed ops: {ops_joined})') if pending_ops else ''
+            raise ValueError(tr(
                 f'任务仍处于暂停清理核对阶段{op_hint}，远端清理回执尚未确认；'
-                '请确认实验机 SSH 可达且残留进程已退出后再次执行 /continue。'
-            )
+                '请确认实验机 SSH 可达且残留进程已退出后再次执行 /continue。',
+                f'Task is still verifying pause cleanup{op_hint} with unconfirmed remote cleanup receipts; '
+                'ensure the lab host is reachable and lingering processes have exited before running /continue.',
+            ))
         elif task.status == statuses.RUNNING and self._has_orphaned_running_execution(task_id):
             recovered = self.takeover(task_id, resume=True, enqueue_resume=False)
             if not recovered['resumed']:
@@ -174,8 +179,13 @@ class TaskControls:
         except RuntimeBusy:
             if acquired:
                 raise
+            from plumb.contracts.i18n import tr
+
             # Lock contention occurs before any recovery mutation; it is not a lost action outcome.
-            raise ValueError('原研究协调器尚未退出，继续未执行；请稍后重新发送继续请求。') from None
+            raise ValueError(tr(
+                '原研究协调器尚未退出，继续未执行；请稍后重新发送继续请求。',
+                'Previous research coordinator has not exited yet; please retry /continue shortly.',
+            )) from None
 
     def _continue_paused_locked(self, task_id):
         with self._store.transaction() as store:

@@ -4,7 +4,9 @@ from plumb.kernel.external_input import (
     SCOPE_CONTROLLER_CONFIG_OPTIONAL, pending_requests, work_external_input_scope,
 )
 from plumb.kernel.host_waits import pending_host_waits
+from plumb.kernel.prerequisites import _is_optional_degraded_tool_blocker
 from plumb.kernel.runtime_prerequisites import pending_gap_requests
+from plumb.kernel.store import list_task_events
 from plumb.kernel.work_replacement import replacements
 
 
@@ -12,10 +14,7 @@ def current_work(store, task_id, latest):
     works = store.list_work_orders(task_id)
     authors = {row.record.work_order_id: row.record for row in works}
     successors = replacements(store, task_id)
-    try:
-        corr_events = store.list_events(task_id, kinds=('expert_exit_review_correction_requested',))
-    except TypeError:
-        corr_events = store.list_events(task_id)
+    corr_events = list_task_events(store, task_id, kinds=('expert_exit_review_correction_requested',))
     corrections = {event['supersedes_review_work_order_id']: event['review_work_order_id']
                    for event in corr_events
                    if event.get('kind') == 'expert_exit_review_correction_requested'}
@@ -155,7 +154,6 @@ def _blocker(work_id, code, category, reason, owner, condition, *, refs=None, re
 
 def _prerequisites(store, task_id, works):
     from plumb.persistence.environment_state import prerequisite_current
-    from plumb.workflow.prerequisites import _is_optional_degraded_tool_blocker
 
     result = []
     for identifier, row, _ in store._repo.list_collection('prerequisite_requests', task_id=task_id):

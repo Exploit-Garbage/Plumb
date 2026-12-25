@@ -1,6 +1,8 @@
 """Commit an answer and its routing atomically, without admitting research actions."""
 
+from plumb.contracts.card_copy import localize_dialogue_error_text, translate_system_text
 from plumb.contracts.dialogue import validate_dialogue_output
+from plumb.contracts.i18n import tr
 from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
 from plumb.persistence.conversation_messages import MESSAGES
 from plumb.persistence.dialogue_state import TURNS, change_turn
@@ -14,7 +16,11 @@ def settle_reply(service, turn, result):
         if current['status'] in ('completed', 'failed'):
             return reply_result(store, current)
         if current['cancel_requested']:
-            return _fail(service, store, current, '回答已取消；原消息仍可重试或忽略。', result)
+            cancel_reason = tr(
+                '回答已取消；原消息仍可重试或忽略。',
+                'Reply cancelled; the original message can still be retried or skipped.',
+            )
+            return _fail(service, store, current, cancel_reason, result)
         classifications = {row['message_id']: row for row in output['inputs']}
         for identifier in turn['message_ids']:
             message, revision = store._repo.load(MESSAGES, identifier)
@@ -48,12 +54,14 @@ def _route(service, store, message, classification):
     return updated
 
 
-def _reply_message(service, store, turn, text, kind, *, result=None):
+def _reply_message(service, store, turn, text, kind, *, result=None, extra=None):
     body = {'message_id': turn['reply_id'], 'conversation_id': turn['conversation_id'],
             'task_id': turn['task_id'], 'agent_id': None, 'role': 'assistant', 'kind': kind,
             'text': text, 'status': 'recorded', 'created_at': service._kernel._clock.now(),
             'reply_to': list(turn['message_ids']), 'dialogue_turn_id': turn['turn_id'],
             'frozen_task_id': turn['task_id'], 'frozen_task_revision': turn['task_revision']}
+    if isinstance(extra, dict):
+        body.update(extra)
     response_format = (result or {}).get('response_format')
     if response_format in NATIVE_TEXT_FORMATS:
         body.update(content_format='plain_text', response_format=response_format)
@@ -69,19 +77,32 @@ def fail_reply(service, turn, reason, result):
 
 
 def _fail(service, store, turn, reason, result):
+    localized_reason = translate_system_text(reason)
     for identifier in turn['message_ids']:
         message, revision = store._repo.load(MESSAGES, identifier)
         if message.get('routing_state') == 'dismissed':
             continue
         store._repo.save(MESSAGES, identifier, {
             **message, 'routing_state': 'reply_failed', 'reply_status': 'failed',
-            'reply_error': reason, 'reason': reason,
+            'reply_error': localized_reason, 'reason': localized_reason,
         }, revision)
-    text = result.get('reply_text', '')
-    text = (text + '\n\n' if text else '') + '本次回答未完成：' + reason
-    _reply_message(service, store, turn, text, 'dialogue_error', result=result)
+    partial = result.get('reply_text', '')
+    text = localize_dialogue_error_text(
+        '',
+        partial_reply_text=partial,
+        error_reason=localized_reason,
+    )
+    _reply_message(
+        service,
+        store,
+        turn,
+        text,
+        'dialogue_error',
+        result=result,
+        extra={'partial_reply_text': partial, 'error_reason': localized_reason},
+    )
     failed = change_turn(store, turn['turn_id'], service._kernel._clock.now(),
-                         status='failed', error=reason,
+                         status='failed', error=localized_reason,
                          cleanup_confirmed=result.get('cleanup_confirmed', False),
                          response_format=result.get('response_format', 'legacy_json_v1'))
     return reply_result(store, failed)
@@ -92,14 +113,16 @@ def wait_reply(service, turn, result):
         current = store._repo.load(TURNS, turn['turn_id'])[0]
         if current['status'] in ('completed', 'failed'):
             return reply_result(store, current)
+        raw_wait = result.get('reason')
+        localized_wait = translate_system_text(raw_wait) if raw_wait is not None else None
         waiting = change_turn(store, turn['turn_id'], service._kernel._clock.now(),
-                              status='waiting', error=result.get('reason'))
+                              status='waiting', error=localized_wait)
         for identifier in turn['message_ids']:
             message, revision = store._repo.load(MESSAGES, identifier)
             if message.get('routing_state') == 'dismissed':
                 continue
             store._repo.save(MESSAGES, identifier, {
-                **message, 'reply_status': 'waiting', 'reason': result.get('reason', ''),
+                **message, 'reply_status': 'waiting', 'reason': localized_wait or '',
             }, revision)
         return reply_result(store, waiting)
 

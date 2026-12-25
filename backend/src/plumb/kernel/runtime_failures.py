@@ -5,9 +5,12 @@ from dataclasses import replace
 from plumb.kernel import statuses
 from plumb.kernel.store import Stored
 from plumb.contracts.provider_error import (
+    ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
     ERROR_KIND_QUOTA_EXHAUSTED,
     QUOTA_MIN_PROBE_WINDOW_S,
     _flatten_error_text,
+    context_window_exceeded_failure,
+    is_context_window_exceeded,
     is_quota_exhausted,
     parse_quota_reset_timestamp,
     provider_transport_failure,
@@ -188,6 +191,7 @@ def record_failure(store, session, error, now):
             'error_kind': (ERROR_KIND_QUOTA_EXHAUSTED if quota_exhausted
                            else 'provider_transport_failure' if transport
                            else 'protocol_timeout' if _protocol_timeout_error(error)
+                           else ERROR_KIND_CONTEXT_WINDOW_EXCEEDED if is_context_window_exceeded(str(error), error.diagnostics)
                            else error.diagnostics.get('error_kind', 'executor_error')),
             'reason': str(error), 'cleanup_confirmed': error.cleanup_confirmed,
             'retryable_startup': retryable, 'startup_failures': count,
@@ -393,13 +397,20 @@ def settle_failed_session(store, session, error, failure, *, ids=None, now=None)
         return
     store.save_session(Stored(session.record.with_status(statuses.SESSION_BLOCKED).released(), session.revision))
     finish_agent(store, session.record.session_id)
+    ctx_exceeded = (
+        failure.get('error_kind') == ERROR_KIND_CONTEXT_WINDOW_EXCEEDED
+        or context_window_exceeded_failure(failure)
+    )
     if (failure.get('error_kind') == 'protocol_timeout'
             or failure.get('retryable_protocol_timeout')
-            or failure.get('retryable_tool_arguments')):
+            or failure.get('retryable_tool_arguments')
+            or ctx_exceeded):
         _retire_poisoned_thread(
             store, session.record,
             reason=('repeated_invalid_tool_arguments'
-                    if failure.get('retryable_tool_arguments') else 'protocol_timeout'),
+                    if failure.get('retryable_tool_arguments')
+                    else ERROR_KIND_CONTEXT_WINDOW_EXCEEDED if ctx_exceeded
+                    else 'protocol_timeout'),
             tool_error_summary=failure.get('last_tool_error_summary'),
         )
     work = store.load_work_order(session.record.work_order_id)

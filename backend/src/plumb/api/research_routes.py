@@ -32,6 +32,7 @@ class ResearchBody(BaseModel):
     max_cycles: int = 1
     deployment: dict | None = None
     authorize_execution: StrictBool = False
+    workflow_profile: str | None = None
 
 
 class TakeoverBody(BaseModel):

@@ -36,10 +36,12 @@ class SessionInput:
 
     def pending(self):
         repo = getattr(self.store, '_repo', None)
+        active_tx = getattr(repo, '_active_transaction', None)
+        in_tx = callable(active_tx) and active_tx() is not None
         version_fn = getattr(repo, 'task_version', None)
-        version = version_fn(self.task_id) if callable(version_fn) else None
+        version = None if in_tx else (version_fn(self.task_id) if callable(version_fn) else None)
         if version is not None and version == self._pending_cache_version and self._pending_cache_value is not None:
-            return list(self._pending_cache_value)
+            return [dict(item) for item in self._pending_cache_value]
 
         messages = [{'id': row['message_id'], 'text': row['text']}
                     for row in pending_messages(self.store, self.task_id, self.agent_id)
@@ -69,8 +71,8 @@ class SessionInput:
             result = messages + supervision + pending_repair_inputs(self.store, self.task_id, self.session_id)
         if version is not None:
             self._pending_cache_version = version
-            self._pending_cache_value = tuple(result)
-        return result
+            self._pending_cache_value = tuple(dict(item) for item in result)
+        return [dict(item) for item in result]
 
     def delivered(self, message_id):
         self._pending_cache_version = None

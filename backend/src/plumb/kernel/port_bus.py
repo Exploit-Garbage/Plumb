@@ -28,6 +28,8 @@ VULN_LEDGER = 'vuln_ledger'
 
 CAP_CONTAINER_UP = 'container_up'
 CAP_HTTP_REACHABLE = 'http_reachable'
+CAP_TCP_SERVICE_REACHABLE = 'tcp_service_reachable'
+CAP_LOCAL_HARNESS_READY = 'local_harness_ready'
 CAP_APP_INITIALIZED = 'app_initialized'
 CAP_AUTH_READY = 'auth_ready'
 CAP_FULL_BUSINESS_READY = 'full_business_ready'
@@ -48,6 +50,10 @@ _REPORT_EVIDENCE_PORTS = (
     PortType.VERIFIED_EXPLOIT_SET.value,
     PortType.VALIDATED_VULN_REGISTRY.value,
 )
+NATIVE_BINARY_STACKS: tuple[str, ...] = (
+    'elf', 'native', 'c', 'cpp', 'pe', 'binary', 'firmware',
+)
+_NATIVE_BINARY_STACK_SET = frozenset(NATIVE_BINARY_STACKS)
 _STACK_ALIASES: dict[str, tuple[str, ...]] = {
     'jar': ('java',),
     'war': ('java',),
@@ -65,6 +71,7 @@ _STACK_ALIASES: dict[str, tuple[str, ...]] = {
     'golang': ('go',),
     'csharp': ('dotnet',),
     'c++': ('cpp',),
+    'firmware': ('elf', 'binary'),
 }
 _RCE_RECOMMENDATIONS_BY_STACK: tuple[tuple[frozenset[str], tuple[str, ...]], ...] = (
     (frozenset({'java', 'jar', 'war', 'class', 'jvm'}),
@@ -79,7 +86,7 @@ _RCE_RECOMMENDATIONS_BY_STACK: tuple[tuple[frozenset[str], tuple[str, ...]], ...
      ('vuln_code_exec', 'vuln_deserialization', 'vuln_route_bypass')),
     (frozenset({'go', 'golang'}),
      ('vuln_code_exec', 'vuln_route_bypass', 'vuln_file_access')),
-    (frozenset({'elf', 'native', 'c', 'cpp', 'pe', 'binary'}),
+    (_NATIVE_BINARY_STACK_SET,
      ('vuln_mem_primitive', 'vuln_code_exec', 'vuln_rop_chain')),
 )
 _DEFAULT_RCE_RECOMMENDATIONS: tuple[str, ...] = (
@@ -281,7 +288,20 @@ def publish_packet(
         )
         payload = packet.as_dict()
         repo.save(PORT_PACKETS, minted_id, payload, 0)
-        return payload
+
+    if port_name == PortType.BINARY_EXPLOIT_ARTIFACT_SET.value and status == PACKET_ACCEPTED:
+        from plumb.kernel.vuln_ledger import VulnLedgerReducer
+
+        VulnLedgerReducer.link_binary_exploit_artifacts(
+            store,
+            task_id=task_id,
+            producer_expert_id=producer_expert_id,
+            artifacts=packet.artifacts,
+            summary_meta=packet.summary_meta,
+            packet_id=minted_id,
+            delivery_id=delivery_id,
+        )
+    return payload
 
 
 def _normalize_artifact_row(row: dict) -> dict:
@@ -449,17 +469,29 @@ def _code_restoration_degradation_state(
     stack_set = set(detected_stacks)
     if not _needs_code_restoration(packets, stack_set):
         return False, None
+    # Pure native ELF/PE binaries can be audited directly via objdump/readelf/nm/strings on ExtractedTree
+    # when no native decompiler (e.g. ghidra) is configured on the node, avoiding a dead code_restorer round.
+    compiled_subset = stack_set & DECOMPILE_REQUIRED_STACKS
+    if compiled_subset and compiled_subset <= {'elf', 'pe'}:
+        has_native_decompiler = False
+        if store is not None and hasattr(store, '_repo'):
+            loaded_cap = store._repo.load('task_capabilities', task_id)
+            if loaded_cap and isinstance(loaded_cap[0], dict):
+                tools = loaded_cap[0].get('configured_preparation_tools') or ()
+                has_native_decompiler = 'ghidra' in tools
+        if not has_native_decompiler:
+            return False, None
     if store is None or not hasattr(store, 'list_work_orders'):
         return True, None
     try:
         all_orders = [row.record for row in store.list_work_orders(task_id)]
     except Exception:
         return True, None
-    superseded = {wo.replacement_of for wo in all_orders if getattr(wo, 'replacement_of', None)}
+    superseded = {wo.replacement_of for wo in all_orders if wo.replacement_of}
     restorers = [
         wo for wo in all_orders
         if wo.expert_id == 'code_restorer'
-        and not getattr(wo, 'exit_review_for', '')
+        and not wo.exit_review_for
         and wo.work_order_id not in superseded
     ]
     from plumb.kernel.external_input import (
@@ -591,8 +623,9 @@ def resolve_inputs_for_expert(
                 )
             continue
 
-        if slot.required_capabilities:
+        if slot.required_capabilities or slot.any_of_capabilities:
             req_caps = set(slot.required_capabilities)
+            any_caps = set(slot.any_of_capabilities)
             filtered = []
             union_available: set[str] = set()
             for pkt in candidates:
@@ -600,15 +633,25 @@ def resolve_inputs_for_expert(
                 if pkt['port_type'] == PortType.RUNTIME_ENV_STATE.value:
                     avail |= runtime_caps
                 union_available |= avail
-                if req_caps.issubset(avail):
+                all_ok = req_caps.issubset(avail)
+                any_ok = (not any_caps) or bool(any_caps & avail)
+                if all_ok and any_ok:
                     filtered.append({**pkt, 'capabilities': sorted(avail)})
             if not filtered:
                 if slot.requirement == 'required':
                     missing_caps = sorted(req_caps - union_available)
-                    missing_reasons.append(
-                        f'slot {slot.name!r} ({slot.port_type.value}) missing required capabilities '
-                        f'{missing_caps!r} (available: {sorted(union_available)!r})'
-                    )
+                    if not missing_caps and any_caps:
+                        primary = [ slot.any_of_capabilities[0] ]
+                        missing_reasons.append(
+                            f'slot {slot.name!r} ({slot.port_type.value}) missing required capabilities '
+                            f'{primary!r} (or any of {list(slot.any_of_capabilities)!r}; '
+                            f'available: {sorted(union_available)!r})'
+                        )
+                    else:
+                        missing_reasons.append(
+                            f'slot {slot.name!r} ({slot.port_type.value}) missing required capabilities '
+                            f'{missing_caps!r} (available: {sorted(union_available)!r})'
+                        )
                 continue
             selected = [filtered[-1]] if slot.cardinality == 'one' else filtered
         else:
@@ -761,15 +804,20 @@ def build_vuln_blackboard_boards(
     positive_states = {'DYNAMIC_EXISTS', 'INDEPENDENTLY_CONFIRMED', 'EXPORTED_0DAY'}
     queue_states = {'STATIC_CANDIDATE', 'VERIFYING'}
 
+    from plumb.kernel.vuln_ledger import (
+        candidate_verification_priority_key,
+        is_disruptive_candidate,
+    )
+
     raw_rows = [
         body for _id, body, _rev in store._repo.list_collection(VULN_LEDGER, task_id=task_id)
         if isinstance(body, dict)
     ]
     raw_rows.sort(
-        key=lambda r: (
-            str(r.get('source_expert_id', '')),
-            str(r.get('point_id', '')),
-            str(r.get('vuln_key', '')),
+        key=lambda r: candidate_verification_priority_key(
+            r,
+            str(r.get('vuln_key') or f"{r.get('source_expert_id', '')}:{r.get('point_id', '')}"),
+            is_disruptive=is_disruptive_candidate(r),
         )
     )
 
@@ -1117,6 +1165,7 @@ def _compute_spine_next(
     total_chains: int = 0,
     condition_blocked_count: int = 0,
     recoverable_condition_blocked_keys: Sequence[str] = (),
+    is_native: bool = False,
 ) -> list[str]:
     """Select the 1-2 highest-priority frontier spine experts for Spine-First scheduling."""
     has_env = PortType.RUNTIME_ENV_STATE.value in ports_summary
@@ -1146,7 +1195,7 @@ def _compute_spine_next(
     if has_extracted and needs_restore:
         if 'code_restorer' in ready_spine:
             return ['code_restorer']
-    if has_extracted and not needs_restore and not has_routes:
+    if has_extracted and not needs_restore and not has_routes and not (is_native and has_candidates):
         if 'deployment_engineer' in ready_spine and not has_env:
             return ['deployment_engineer', 'api_extractor'] if 'api_extractor' in ready_spine else ['deployment_engineer']
         if 'api_extractor' in ready_spine:
@@ -1196,6 +1245,8 @@ def _compute_spine_next(
 
     if not frontier:
         for eid in SPINE_EXPERTS:
+            if eid == 'api_extractor' and (is_native and has_candidates):
+                continue
             if eid == 'chain_analyst' and total_exists == 0:
                 continue
             if eid == 'poc_author' and total_chains == 0:
@@ -1415,6 +1466,105 @@ def _compute_static_sweep_summary(
     return summary
 
 
+_BINARY_PLANNING_EXPERTS: tuple[str, ...] = (
+    'binary_symbol_resolver',
+    'heap_layout_planner',
+    'runtime_object_forger',
+    'remote_oracle_planner',
+    'binary_exploit_architect',
+)
+
+
+def compute_observed_surface_signals(active_packets: Sequence[PortPacket]) -> dict:
+    """Deterministically summarize structural attack-surface signals from active PortBus packets."""
+    detected_stacks = sorted(_collect_detected_stacks(active_packets))
+    unauth_routes = 0
+    total_routes = 0
+    has_serialization = False
+    has_file_upload = False
+    has_template_or_script = False
+    has_native_binary = bool(set(detected_stacks) & _NATIVE_BINARY_STACK_SET)
+    non_http_protocols: set[str] = set()
+
+    for pkt in active_packets:
+        meta = pkt.summary_meta or {}
+        if pkt.port_type == PortType.ROUTE_REGISTRY.value:
+            total_routes += int(meta.get('interface_count', 0) or 0)
+            unauth_routes += int(meta.get('unauthenticated_count', 0) or meta.get('anonymous_count', 0) or 0)
+        if meta.get('has_serialization') or meta.get('serialization_sinks'):
+            has_serialization = True
+        if meta.get('has_file_upload') or meta.get('upload_endpoints'):
+            has_file_upload = True
+        if meta.get('has_template_or_script') or meta.get('code_exec_sinks'):
+            has_template_or_script = True
+        for cap in pkt.capabilities:
+            if cap in (CAP_TCP_SERVICE_REACHABLE, CAP_LOCAL_HARNESS_READY):
+                non_http_protocols.add(cap)
+        for art in pkt.artifacts:
+            rel = str(art.get('relative_path') or '').lower()
+            if rel.endswith(('.elf', '.bin', '.so', '.exe')):
+                has_native_binary = True
+            if 'upload' in rel or 'multipart' in rel:
+                has_file_upload = True
+            if 'serial' in rel or 'hessian' in rel or 'kryo' in rel or 'xstream' in rel:
+                has_serialization = True
+
+    signals: dict = {'detected_stacks': detected_stacks}
+    if total_routes:
+        signals['total_routes'] = total_routes
+    if unauth_routes:
+        signals['unauth_routes'] = unauth_routes
+    if has_serialization:
+        signals['has_serialization_surface'] = True
+    if has_file_upload:
+        signals['has_file_upload_surface'] = True
+    if has_template_or_script:
+        signals['has_template_or_script_sink'] = True
+    if has_native_binary:
+        signals['has_native_binary_surface'] = True
+    if non_http_protocols:
+        signals['non_http_capabilities'] = sorted(non_http_protocols)
+    return signals
+
+
+def build_shared_recon_index(
+    routes: Sequence[dict],
+    *,
+    auth_filters: Sequence[dict] = (),
+    sink_hits: Sequence[dict] = (),
+) -> dict:
+    """Build a compact read-only semantic recon index reusable across all 20 ``vuln_*`` experts."""
+    by_auth: dict[str, int] = {}
+    handler_map: list[dict] = []
+    for row in list(routes or ())[:256]:
+        if not isinstance(row, dict):
+            continue
+        auth = str(row.get('auth_boundary') or row.get('auth_mode') or 'unknown').strip().lower()
+        by_auth[auth] = by_auth.get(auth, 0) + 1
+        path = str(row.get('path') or row.get('entry_path_or_symbol') or '').strip()
+        handler = str(row.get('handler') or row.get('runtime_component') or '').strip()
+        if path or handler:
+            handler_map.append({'path': path[:120], 'handler': handler[:120], 'auth': auth[:32]})
+    sink_buckets: dict[str, list[str]] = {}
+    for hit in list(sink_hits or ())[:512]:
+        if not isinstance(hit, dict):
+            continue
+        cat = str(hit.get('vuln_expert') or hit.get('category') or 'general').strip()
+        loc = str(hit.get('locator') or hit.get('path') or '').strip()
+        if loc:
+            bucket = sink_buckets.setdefault(cat, [])
+            if len(bucket) < 32 and loc not in bucket:
+                bucket.append(loc[:160])
+    return {
+        'schema': 'shared-recon-index/v1',
+        'route_count': len(routes or ()),
+        'routes_by_auth': by_auth,
+        'auth_filters': [dict(f) for f in list(auth_filters or ())[:32] if isinstance(f, dict)],
+        'route_handlers': handler_map[:128],
+        'sink_slices': sink_buckets,
+    }
+
+
 def _compute_recommended_rce_specialists(
     *,
     ready_non_retired: set[str],
@@ -1424,19 +1574,35 @@ def _compute_recommended_rce_specialists(
     completed_static: set[str] | frozenset[str] = frozenset(),
     inflight_static: set[str] | frozenset[str] = frozenset(),
     handoff_unrun: Sequence[str] = (),
+    active_packets: Sequence[PortPacket] = (),
 ) -> list[str]:
-    """Recommend 3 rolling unrun stack-matched static specialists once RouteRegistry is ready.
-
-    Wave 1 preserves the core stack-matched RCE trio; once Wave 1 starts or completes,
-    prioritizes unrun handoff targets and breadth-sweep specialists (cred_config_hunter,
-    vuln_crypto_misuse, vuln_file_access, sca_analyst, and remaining stack-applicable vuln_*).
-    """
-    if PortType.ROUTE_REGISTRY.value not in ports_summary or needs_restore:
-        return []
+    """Recommend 3 rolling unrun stack-matched static (or native binary exploit planning) specialists."""
     eff = _effective_stacks(detected_stacks)
+    is_native = bool(eff & _NATIVE_BINARY_STACK_SET)
     done_or_running = set(completed_static) | set(inflight_static)
     picks: list[str] = []
-    # First: any still-unrun primary stack core RCE specialists (first matching stack family).
+
+    # When memory primitives exist on a native binary target, recommend the 5 binary exploit planners!
+    if is_native and any(
+        pkt.port_type == PortType.STATIC_CANDIDATE_BUNDLE.value
+        and pkt.producer_expert_id in ('vuln_mem_primitive', 'vuln_rop_chain')
+        and (int((pkt.summary_meta or {}).get('candidate_point_count', 0) or 0) > 0
+             or int((pkt.summary_meta or {}).get('candidate_count', 0) or 0) > 0
+             or bool((pkt.summary_meta or {}).get('point_ids')))
+        for pkt in active_packets
+    ):
+        for bex in _BINARY_PLANNING_EXPERTS:
+            if bex in ready_non_retired and bex not in done_or_running and bex not in picks:
+                picks.append(bex)
+        if picks:
+            return picks[:3]
+
+    if PortType.ROUTE_REGISTRY.value not in ports_summary and not (
+        is_native and PortType.EXTRACTED_TREE.value in ports_summary
+    ):
+        return []
+    if needs_restore:
+        return []
     if eff:
         for stack_keys, experts in _RCE_RECOMMENDATIONS_BY_STACK:
             if eff & stack_keys:
@@ -1613,9 +1779,9 @@ def build_planner_view(
             all_wos = [row.record for row in store.list_work_orders(task_id)]
         except Exception:
             all_wos = []
-        superseded_wos = {wo.replacement_of for wo in all_wos if getattr(wo, 'replacement_of', None)}
+        superseded_wos = {wo.replacement_of for wo in all_wos if wo.replacement_of}
         for wo in all_wos:
-            if getattr(wo, 'exit_review_for', '') or wo.work_order_id in superseded_wos:
+            if wo.exit_review_for or wo.work_order_id in superseded_wos:
                 continue
             if wo.status == 'waiting':
                 w_item: dict = {
@@ -1752,6 +1918,7 @@ def build_planner_view(
         total_chains=total_chains,
         condition_blocked_count=len(condition_blocked_board),
         recoverable_condition_blocked_keys=recoverable_cb_keys,
+        is_native=bool(eff_stacks & _NATIVE_BINARY_STACK_SET),
     )
     completed_static = {
         eid for eid in completed_audits if _is_stage5_static_specialist(eid)
@@ -1790,6 +1957,7 @@ def build_planner_view(
         completed_static=completed_static,
         inflight_static=inflight_static,
         handoff_unrun=handoff_unrun,
+        active_packets=active_packets,
     )
     static_sweep = _compute_static_sweep_summary(
         ready_non_retired=ready_non_retired,
@@ -1803,6 +1971,7 @@ def build_planner_view(
         handoff_targets=handoff_targets,
         handoff_followup=handoff_followup,
     )
+    observed_signals = compute_observed_surface_signals(active_packets)
 
     surface_cursor: dict = {
         'detected_stacks': sorted(detected_stacks),
@@ -1857,6 +2026,7 @@ def build_planner_view(
         'schema': 'port_planner_view/v1',
         'task_id': task_id,
         'surface_cursor': surface_cursor,
+        'observed_surface_signals': observed_signals,
         'spine_next': spine_next,
         'recommended_rce_specialists': recommended_rce,
         **({'static_sweep': static_sweep} if static_sweep is not None else {}),

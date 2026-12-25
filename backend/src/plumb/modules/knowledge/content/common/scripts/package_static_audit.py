@@ -53,6 +53,178 @@ JSON_MATRIX_FIELDS: tuple[str, ...] = ('evidence_refs', 'point_ids', 'gap_ids')
 CLOSED_RESULTS: frozenset[str] = frozenset({'candidate', 'refuted', 'not_applicable'})
 ALL_RESULTS: frozenset[str] = frozenset({'candidate', 'refuted', 'not_applicable', 'unresolved'})
 
+EXPERT_STATE_RESULTS = {
+    'vuln_admin_surface': {
+        'admin_console': ('candidate', 'refuted', 'unresolved'),
+        'debug_endpoint': ('candidate', 'refuted', 'unresolved'),
+        'management_api': ('candidate', 'refuted', 'unresolved'),
+        'configuration_reload': ('candidate', 'refuted', 'unresolved'),
+        'heapdump_stacktrace': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_authz_horizontal': {
+        'same_role_cross_object': ('candidate', 'refuted', 'unresolved'),
+        'platform_shared_resource': ('not_applicable', 'refuted', 'unresolved'),
+        'no_object_boundary': ('not_applicable', 'refuted'),
+        'derived_owner': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_authz_vertical': {
+        'role_escalation': ('candidate', 'refuted', 'unresolved'),
+        'privileged_api': ('candidate', 'refuted', 'unresolved'),
+        'admin_boundary': ('candidate', 'refuted', 'unresolved'),
+        'tenant_boundary': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_business_logic': {
+        'replay': ('candidate', 'refuted', 'unresolved'),
+        'race': ('candidate', 'refuted', 'unresolved'),
+        'state_transition': ('candidate', 'refuted', 'unresolved'),
+        'business_rule_bypass': ('candidate', 'refuted', 'unresolved'),
+        'financial_flow': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_code_exec': {
+        'script_eval': ('candidate', 'refuted', 'unresolved'),
+        'command_construct': ('candidate', 'refuted', 'unresolved'),
+        'template_injection': ('candidate', 'refuted', 'unresolved'),
+        'expression_eval': ('candidate', 'refuted', 'unresolved'),
+        'native_exec': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_crypto_misuse': {
+        'weak_algorithm': ('candidate', 'refuted', 'unresolved'),
+        'insecure_random': ('candidate', 'refuted', 'unresolved'),
+        'tls_validation': ('candidate', 'refuted', 'unresolved'),
+        'signature_validation': ('candidate', 'refuted', 'unresolved'),
+        'key_management': ('candidate', 'refuted', 'unresolved'),
+        'oracle': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_deserialization': {
+        'java': ('candidate', 'refuted', 'unresolved'),
+        'dotnet': ('candidate', 'refuted', 'unresolved'),
+        'php': ('candidate', 'refuted', 'unresolved'),
+        'python': ('candidate', 'refuted', 'unresolved'),
+        'ruby': ('candidate', 'refuted', 'unresolved'),
+        'yaml_json': ('candidate', 'refuted', 'unresolved'),
+        'binary': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_file_access': {
+        'path_traversal': ('candidate', 'refuted', 'unresolved'),
+        'absolute_path': ('candidate', 'refuted', 'unresolved'),
+        'archive_entry': ('candidate', 'refuted', 'unresolved'),
+        'symlink': ('candidate', 'refuted', 'unresolved'),
+        'file_upload': ('candidate', 'refuted', 'unresolved'),
+        'arbitrary_write': ('candidate', 'refuted', 'unresolved'),
+        'arbitrary_read': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_http_protocol': {
+        'request_smuggling': ('candidate', 'refuted', 'unresolved'),
+        'desync': ('candidate', 'refuted', 'unresolved'),
+        'host_header': ('candidate', 'refuted', 'unresolved'),
+        'cache_poisoning': ('candidate', 'refuted', 'unresolved'),
+        'uri_confusion': ('candidate', 'refuted', 'unresolved'),
+        'websocket_upgrade': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_mem_primitive': {
+        'stack_overflow': ('candidate', 'refuted', 'unresolved'),
+        'heap_overflow': ('candidate', 'refuted', 'unresolved'),
+        'oob_read': ('candidate', 'refuted', 'unresolved'),
+        'oob_write': ('candidate', 'refuted', 'unresolved'),
+        'format_string': ('candidate', 'refuted', 'unresolved'),
+        'use_after_free': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_object_injection': {
+        'mass_assignment': ('candidate', 'refuted', 'unresolved'),
+        'prototype_pollution': ('candidate', 'refuted', 'unresolved'),
+        'parameter_binding': ('candidate', 'refuted', 'unresolved'),
+        'graph_injection': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_protocol_auth': {
+        'default_credential': ('candidate', 'refuted', 'unresolved'),
+        'anonymous_protocol': ('candidate', 'refuted', 'unresolved'),
+        'weak_handshake': ('candidate', 'refuted', 'unresolved'),
+        'token_validation': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_rop_chain': {
+        'nx': ('candidate', 'refuted', 'unresolved'),
+        'aslr': ('candidate', 'refuted', 'unresolved'),
+        'canary': ('candidate', 'refuted', 'unresolved'),
+        'relro': ('candidate', 'refuted', 'unresolved'),
+        'control_flow': ('candidate', 'refuted', 'unresolved'),
+        'seccomp': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_route_bypass': {
+        'routing_mismatch': ('candidate', 'refuted', 'unresolved'),
+        'path_normalization': ('candidate', 'refuted', 'unresolved'),
+        'method_dispatch': ('candidate', 'refuted', 'unresolved'),
+        'middleware_scope': ('candidate', 'refuted', 'unresolved'),
+        'catch_all': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_sandbox_app': {
+        'template_sandbox': ('candidate', 'refuted', 'unresolved'),
+        'script_sandbox': ('candidate', 'refuted', 'unresolved'),
+        'expression_sandbox': ('candidate', 'refuted', 'unresolved'),
+        'plugin_sandbox': ('candidate', 'refuted', 'unresolved'),
+        'dsl_boundary': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_sandbox_runtime': {
+        'jvm_boundary': ('candidate', 'refuted', 'unresolved'),
+        'container_boundary': ('candidate', 'refuted', 'unresolved'),
+        'seccomp': ('candidate', 'refuted', 'unresolved'),
+        'apparmor': ('candidate', 'refuted', 'unresolved'),
+        'vm_boundary': ('candidate', 'refuted', 'unresolved'),
+        'wasm_boundary': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_server_injection': {
+        'ldap': ('candidate', 'refuted', 'unresolved'),
+        'xpath': ('candidate', 'refuted', 'unresolved'),
+        'template_el': ('candidate', 'refuted', 'unresolved'),
+        'jndi': ('candidate', 'refuted', 'unresolved'),
+        'crlf': ('candidate', 'refuted', 'unresolved'),
+        'mail_header': ('candidate', 'refuted', 'unresolved'),
+        'log_injection': ('candidate', 'refuted', 'unresolved'),
+        'config_injection': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_sqli': {
+        'sql_string': ('candidate', 'refuted', 'unresolved'),
+        'dynamic_order': ('candidate', 'refuted', 'unresolved'),
+        'orm_raw': ('candidate', 'refuted', 'unresolved'),
+        'where_injection': ('candidate', 'refuted', 'unresolved'),
+        'second_order': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_ssrf': {
+        'url_fetch': ('candidate', 'refuted', 'unresolved'),
+        'dns_rebinding': ('candidate', 'refuted', 'unresolved'),
+        'redirect_follow': ('candidate', 'refuted', 'unresolved'),
+        'scheme_file': ('candidate', 'refuted', 'unresolved'),
+        'internal_service': ('candidate', 'refuted', 'unresolved'),
+        'metadata_endpoint': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+    'vuln_xxe_xml': {
+        'external_entity': ('candidate', 'refuted', 'unresolved'),
+        'dtd_processing': ('candidate', 'refuted', 'unresolved'),
+        'xinclude': ('candidate', 'refuted', 'unresolved'),
+        'xml_bomb': ('candidate', 'refuted', 'unresolved'),
+        'xpath_injection': ('candidate', 'refuted', 'unresolved'),
+        'other': ('candidate', 'not_applicable', 'refuted', 'unresolved'),
+    },
+}
+
 CODE_EXEC_UNITS: tuple[str, ...] = (
     'exec-process-boundary',
     'exec-eval-boundary',
@@ -130,6 +302,12 @@ def _str_list(value: Any) -> list[str]:
 
 def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
     if not path.is_file():
+        if label == 'taskpack':
+            raise PackageAuditError(
+                f'{label} file not found: {path} '
+                '(note: taskpack.json lives on the local control plane, not on the remote lab host; '
+                'write $PLUMB_SESSION_WORK/taskpack_anchor.json or omit --taskpack and pass --work-order-id and --expert-id)'
+            )
         raise PackageAuditError(f'{label} file not found: {path}')
     try:
         data = json.loads(path.read_text(encoding='utf-8'))
@@ -263,7 +441,11 @@ def _build_rows_and_model(
 
         result = str(raw.get('result') or raw.get('conclusion') or 'not_applicable').strip()
         if result not in ALL_RESULTS:
-            raise PackageAuditError(f'row {cov_id!r}: invalid result {result!r}')
+            raise PackageAuditError(
+                f'row {cov_id!r}: invalid result {result!r}; static coverage_matrix.csv result allows ONLY '
+                f'{sorted(ALL_RESULTS)!r} (never use "partial", "NOT_REPRODUCED", "CONDITION_BLOCKED", or '
+                f'"STATIC_CANDIDATE" — use "unresolved" for unclosed units or "candidate" for concrete sinks)'
+            )
 
         if result in CLOSED_RESULTS:
             analysis_state = str(raw.get('analysis_state') or 'analyzed').strip()
@@ -299,6 +481,24 @@ def _build_rows_and_model(
             or first_pt.get('class_state')
             or _default_class_state(expert_id, result)
         ).strip()
+        state_map = EXPERT_STATE_RESULTS.get(expert_id)
+        if state_map is not None:
+            if class_state not in state_map:
+                raise PackageAuditError(
+                    f'row {cov_id!r}: invalid class_state {class_state!r} for {expert_id}; '
+                    f'allowed {sorted(state_map.keys())!r}'
+                )
+            allowed_results = state_map[class_state]
+            if result not in allowed_results:
+                na_hint = (
+                    ' (for result="not_applicable", set class_state="other")'
+                    if result == 'not_applicable' and 'not_applicable' in state_map.get('other', ())
+                    else ''
+                )
+                raise PackageAuditError(
+                    f'row {cov_id!r}: class_state {class_state!r} for {expert_id} cannot yield '
+                    f'result {result!r}; allowed {list(allowed_results)!r}{na_hint}'
+                )
 
         raw_group = str(raw.get('group_id') or '').strip()
         if raw_group == 'routes':
@@ -643,6 +843,28 @@ def _write_candidate_point_bundle(
         'trigger_md', 'chain_md', 'audit_report_md', 'expected_response_md',
     ):
         point_doc.pop(transient_key, None)
+
+    row_states = sorted({
+        str(r.get('class_state') or '').strip()
+        for r in matching_rows
+        if str(r.get('class_state') or '').strip()
+    })
+    if len(row_states) > 1:
+        cov_ids = [r['coverage_id'] for r in matching_rows]
+        raise PackageAuditError(
+            f'candidate point {point_id!r} is referenced by coverage_matrix rows with multiple '
+            f'class_states {row_states!r} (coverage_ids={cov_ids!r}); attach {point_id!r} only to '
+            f'its primary mechanism row(s) sharing a single class_state, and mark auxiliary pass-through '
+            f'rows as refuted/not_applicable citing the primary mechanism (do not split duplicate same-entry points)'
+        )
+
+    explicit_pt_state = str(raw_pt.get('expert_class_state') or raw_pt.get('class_state') or '').strip()
+    if explicit_pt_state and explicit_pt_state != first_row['class_state']:
+        raise PackageAuditError(
+            f'candidate point {point_id!r} declares class_state {explicit_pt_state!r} which conflicts '
+            f'with matching coverage_matrix row class_state {first_row["class_state"]!r}; '
+            f'align point class_state and matrix row class_state before packaging'
+        )
 
     point_doc.update({
         'point_id': point_id,
@@ -1221,7 +1443,7 @@ def build_draft_schema_hint(expert_id: str | None = None) -> dict[str, Any]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--print-schema', action='store_true',
+    parser.add_argument('--print-schema', '--self-describe', dest='print_schema', action='store_true',
                         help='Print compact audit_draft.json template and allowed enums, then exit 0')
     parser.add_argument('--draft', type=Path, default=None,
                         help='Path to structured audit_draft.json')

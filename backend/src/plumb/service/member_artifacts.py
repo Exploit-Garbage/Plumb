@@ -15,8 +15,8 @@ def read_member_artifact(store, evidence, task_id, agent_id, reference):
         for artifact in delivery['artifacts']:
             if artifact['artifact_ref'] == reference:
                 return _read(evidence, task_id, reference, artifact, 'accepted')
-    for _, delivery, _ in store._repo.list_collection('deliveries'):
-        if delivery['session_id'] not in sessions:
+    for _delivery_id, delivery in store.list_deliveries_for_task(task_id):
+        if delivery.get('session_id') not in sessions:
             continue
         for artifact in delivery.get('artifacts', []):
             if artifact['artifact_ref'] == reference:

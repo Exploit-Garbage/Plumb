@@ -38,26 +38,17 @@ def dialogue_input_token(store, task_id):
 
 
 def conversation_messages(store, conversation_id):
-    try:
-        rows = [(identifier, body, revision)
-                for identifier, body, revision in store._repo.list_collection(
-                    MESSAGES, conversation_id=conversation_id)
-                if body.get('conversation_id') == conversation_id]
-    except TypeError:
-        rows = [(identifier, body, revision)
-                for identifier, body, revision in store._repo.list_collection(MESSAGES)
-                if body['conversation_id'] == conversation_id]
+    rows = [(identifier, body, revision)
+            for identifier, body, revision in store._repo.list_collection(
+                MESSAGES, conversation_id=conversation_id)
+            if body.get('conversation_id') == conversation_id]
     return sorted(rows, key=lambda row: int(row[0].rsplit('-', 1)[1]))
 
 
 def conversation_turns(store, conversation_id):
-    try:
-        rows = [body for _, body, _ in store._repo.list_collection(
-            TURNS, conversation_id=conversation_id)
-            if body.get('conversation_id') == conversation_id]
-    except TypeError:
-        rows = [body for _, body, _ in store._repo.list_collection(TURNS)
-                if body['conversation_id'] == conversation_id]
+    rows = [body for _, body, _ in store._repo.list_collection(
+        TURNS, conversation_id=conversation_id)
+        if body.get('conversation_id') == conversation_id]
     return sorted(rows, key=lambda row: int(row['turn_id'].rsplit('-', 1)[1]))
 
 
@@ -76,10 +67,7 @@ def frozen_task(store, task_id):
     if task_id is None:
         return {'frozen_task_id': None, 'frozen_task_revision': None, 'frozen_goal_epoch': None}
     task = store.load_task(task_id)
-    try:
-        epoch_events = store.list_events(task_id, has_epoch=True)
-    except TypeError:
-        epoch_events = store.list_events(task_id)
+    epoch_events = store.list_events(task_id, has_epoch=True)
     epochs = [row['epoch'] for row in epoch_events if 'epoch' in row]
     return {'frozen_task_id': task_id, 'frozen_task_revision': task.revision,
             'frozen_goal_epoch': epochs[-1] if epochs else None}
@@ -193,12 +181,9 @@ def change_turn(store, turn_id, now, **changes):
 
 
 def applying_action(store, conversation_id, except_action=None):
-    try:
-        rows = store._repo.list_collection(
-            'conversation_actions', conversation_id=conversation_id, status='applying',
-        )
-    except TypeError:
-        rows = store._repo.list_collection('conversation_actions')
+    rows = store._repo.list_collection(
+        'conversation_actions', conversation_id=conversation_id, status='applying',
+    )
     return any(identifier != except_action and row['conversation_id'] == conversation_id
                and row['status'] == 'applying'
                for identifier, row, _ in rows)

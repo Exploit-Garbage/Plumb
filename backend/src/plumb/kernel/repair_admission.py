@@ -98,12 +98,12 @@ def delegated_repair_reason(store, work):
 
 
 def _held_interruptions(store, work, *, include_released=False):
-    from plumb.service.environment_changes import active_holds
-    from plumb.workflow.conductor.plan_results import result_inputs, work_results
+    from plumb.kernel.impact_basis import result_inputs, work_results
+    from plumb.kernel.orchestration_ports import get_orchestration_ports
 
     holds = ([row for row in store.list_events(work.task_id, kinds=('environment_change_held',))
               if row.get('kind') == 'environment_change_held']
-             if include_released else active_holds(store))
+             if include_released else get_orchestration_ports().active_holds(store))
     held = [row for row in holds
             if (row['task_id'], row['work_order_id']) == (work.task_id, work.work_order_id)]
     covered = set()
@@ -126,7 +126,10 @@ def _held_interruptions(store, work, *, include_released=False):
 
 
 def _hold_environment_current(store, hold):
-    events = store.list_events(hold['task_id'])
+    events = store.list_events(
+        hold['task_id'],
+        kinds=('environment_change_held', 'environment_progress'),
+    )
     position = next(index for index, row in enumerate(events)
                     if row.get('kind') == 'environment_change_held' and row['hold_id'] == hold['hold_id'])
     changes = [row for row in events[position + 1:] if row.get('kind') == 'environment_progress']

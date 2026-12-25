@@ -51,6 +51,8 @@ def submitted_output(delivery, *, contract_version=None):
         return delivery['corrected_output']
     version = delivery.get('delivery_contract_version', contract_version if contract_version is not None else 1)
     original = delivery.get('raw_output')
+    if original is None and delivery.get('raw_output_elided'):
+        original = delivery.get('output')
     if original is not None:
         return original
     if version >= 2:

@@ -10,14 +10,25 @@ from plumb.service.usage_diagnostics import summarize_diagnostics
 
 
 def dialogue_usage(store, evidence, conversation_id):
-    accounting = store._repo.list_collection('dialogue_accounting')
-    turns = {identifier: body for identifier, body, _ in store._repo.list_collection(TURNS)
-             if body['conversation_id'] == conversation_id}
+    turns = {
+        identifier: body
+        for identifier, body, _ in store._repo.list_collection(TURNS, conversation_id=conversation_id)
+        if body.get('conversation_id') == conversation_id
+    }
+    accounting_by_id: dict[str, dict] = {
+        identifier: body
+        for identifier, body, _ in store._repo.list_collection(
+            'dialogue_accounting', conversation_id=conversation_id,
+        )
+    }
+    for turn_id in turns:
+        if turn_id not in accounting_by_id:
+            loaded = store._repo.load('dialogue_accounting', turn_id)
+            if loaded is not None:
+                accounting_by_id[turn_id] = loaded[0]
     usage_by_turn, tasks = {}, {}
     unattributed = 0
-    for identifier, body, _ in accounting:
-        if body['conversation_id'] != conversation_id and identifier not in turns:
-            continue
+    for identifier, body in sorted(accounting_by_id.items()):
         if not _owned_accounting(store, conversation_id, identifier, body, turns.get(identifier)):
             unattributed += 1
             continue
@@ -27,7 +38,7 @@ def dialogue_usage(store, evidence, conversation_id):
     report['diagnostics'] = summarize_diagnostics(usage_by_turn, lambda identifier:
         _read_diagnostic(evidence, conversation_id, identifier, tasks[identifier]))
     # A present but unowned receipt is different from a turn with no settlement at this snapshot.
-    report['missing_receipt_sessions'] = len(set(turns) - {identifier for identifier, _, _ in accounting})
+    report['missing_receipt_sessions'] = len(set(turns) - set(accounting_by_id))
     report['unattributed_accounting_records'] = unattributed
     return report
 

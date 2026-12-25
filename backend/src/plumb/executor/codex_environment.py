@@ -71,6 +71,19 @@ def executor_environment(secret_env_names=(), *, codex_home=None):
         environment['CODEX_HOME'] = str(Path(codex_home).resolve())
     elif environment.get('CODEX_HOME'):
         environment['CODEX_HOME'] = str(home)
+    # When protocol != 'responses', ensure the loopback translation gateway holds the real upstream
+    # API key in Plumb host memory, and scrub the child Codex subprocess env to a loopback placeholder.
+    from plumb.executor.protocol_gateway import LOOPBACK_PLACEHOLDER_TOKEN
+    from plumb.executor.provider import CodexProvider
+
+    try:
+        provider = CodexProvider.from_env(environment)
+    except ValueError:
+        provider = None
+    if provider is not None and provider.protocol != 'responses':
+        if environment.get(provider.api_key_env, '').strip() or provider.allows_keyless():
+            provider.wire_base_url(environment)
+            environment[provider.api_key_env] = LOOPBACK_PLACEHOLDER_TOKEN
     return environment
 
 

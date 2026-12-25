@@ -2,23 +2,21 @@
 
 import json
 
+from plumb.kernel.store import list_task_events
+
 COLLECTION = 'host_tool_refusals'
 RECORDED = 'host_tool_refused'
 SUPPORTED = frozenset(('shared_environment_hold', 'consumer_cleanup_pending', 'planning_input_pending'))
 
 
 def contract_basis(work):
-    from plumb.workflow.conductor.impact import work_basis
+    from plumb.kernel.impact_basis import work_basis
 
     return {key: value for key, value in work_basis(work).items() if key != 'attempts'}
 
 
 def _list_events(store, task_id, kinds):
-    try:
-        return store.list_events(task_id, kinds=kinds)
-    except TypeError:
-        allowed = frozenset(kinds)
-        return [row for row in store.list_events(task_id) if row.get('kind') in allowed]
+    return list_task_events(store, task_id, kinds=kinds)
 
 
 def _field(obj, name):
@@ -108,7 +106,7 @@ def condition_resolved(store, row):
     if code in ('shared_environment_hold', 'consumer_cleanup_pending'):
         return _hold_condition_resolved(store, refs, code)
     if code == 'planning_input_pending':
-        from plumb.workflow.conductor.impact import impact_allows, pending_inputs
+        from plumb.kernel.impact_basis import impact_allows, pending_inputs
 
         required = frozenset(tuple(item) for item in refs.get('input_ids', ()))
         if not required:
@@ -120,13 +118,13 @@ def condition_resolved(store, row):
 
 
 def _hold_condition_resolved(store, refs, code):
-    from plumb.service.environment_changes import HELD, RELEASED, _consumer_cleanup_reason
+    from plumb.kernel.orchestration_ports import HELD, RELEASED, get_orchestration_ports
 
     identifier = refs.get('hold_id')
     events = [row for _, row, _ in store._repo.list_collection('events', kinds=(HELD, RELEASED))
               if row.get('hold_id') == identifier]
     hold = next((row for row in events if row['kind'] == HELD), None)
-    if hold is None or _consumer_cleanup_reason(store, hold):
+    if hold is None or get_orchestration_ports().consumer_cleanup_reason(store, hold):
         return False
     return code == 'consumer_cleanup_pending' or any(row['kind'] == RELEASED for row in events)
 

@@ -11,22 +11,19 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 import shlex
 
+from plumb.contracts.lab_effects import (
+    EFFECT_VERSION,
+    PARALLEL_READ_SIDE_CLASSIFICATIONS,
+    PRIVATE_PROCESSING,
+    RUNTIME_OBSERVATION,
+    SHARED_OR_UNKNOWN,
+    SOURCE_READ,
+)
 from plumb.contracts.prerequisite import (
     COLLECTION as PREREQUISITE_COLLECTION,
     DIAGNOSTICS as PREREQUISITE_DIAGNOSTICS,
     TRANSFORMS as PREREQUISITE_TRANSFORMS,
 )
-
-SOURCE_READ = 'source_read'
-PRIVATE_PROCESSING = 'session_private_write'
-RUNTIME_OBSERVATION = 'runtime_observation'
-SHARED_OR_UNKNOWN = 'shared_or_unknown'
-PARALLEL_READ_SIDE_CLASSIFICATIONS = frozenset({
-    SOURCE_READ,
-    PRIVATE_PROCESSING,
-    RUNTIME_OBSERVATION,
-})
-EFFECT_VERSION = 1
 MAX_COMMAND_TOKENS = 129
 MAX_SCRIPT_BYTES = 65536
 MAX_SCRIPT_LINES = 64

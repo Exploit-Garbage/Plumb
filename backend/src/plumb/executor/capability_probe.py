@@ -11,7 +11,12 @@ from plumb.contracts.executor import CapabilityRequest, FeatureSet, SessionReque
 from plumb.contracts.subagent import SUBAGENT_FEATURE
 from plumb.executor.app_server import AppServerExecutor
 from plumb.executor.base import ExecutorError
-from plumb.executor.capability_observation import ObservationWindow, positive_seconds, record_result
+from plumb.executor.capability_observation import (
+    FAST_HANDSHAKE_SECONDS,
+    ObservationWindow,
+    positive_seconds,
+    record_result,
+)
 from plumb.executor.capability_config import receipt_config_identity
 from plumb.executor.capability_diagnostics import tool_argument_problem
 from plumb.executor.capability_selection import selected_tools, transport_problem
@@ -29,27 +34,29 @@ from plumb.executor.observation_probe import validate_selection
 
 def probe_capabilities(*, executable, model, provider, profile, dynamic_tools=(), transport='app-server',
                        documentation_search=False, workspace=None, denied_read_paths=(), secret_env_names=(),
-                       native_subagents=False, network_access=False, observe_seconds=90, lab_observation_mode=False,
-                       workflow='adaptive'):
+                       native_subagents=False, network_access=False, observe_seconds=FAST_HANDSHAKE_SECONDS,
+                       lab_observation_mode=False, workflow='adaptive', started_monotonic: float | None = None):
     if lab_observation_mode:
         validate_selection(profile, transport, documentation_search=documentation_search,
             native_subagents=native_subagents, network_access=network_access, dynamic_tools=dynamic_tools)
     dynamic_tools = _planning_probe_tools(profile, dynamic_tools, workflow=workflow)
     observe_seconds = positive_seconds(observe_seconds)
-    if provider is None:
-        raise ValueError('This probe needs an explicit fixed Responses provider; ambient authentication is not forwarded.')
     dynamic_tools = _dialogue_probe_tools(profile, dynamic_tools, transport,
                                           documentation_search, native_subagents)
     identity = binary_identity(executable)
     checks, events = [], []
-    receipt = {'binary': identity, 'provider_id': provider.provider_id, 'model': model,
-        'profile': profile, 'transport': transport, 'workflow': workflow,
+    is_default_provider = provider is None
+    receipt = {'binary': identity, 'provider_id': 'default' if is_default_provider else provider.provider_id,
+        'model': model, 'profile': profile, 'transport': transport, 'workflow': workflow,
         'policy_settings': list(profile_settings(profile, native_subagents=native_subagents)),
-        'probe_source': 'observed_provider_request', 'probe_completed': False, 'status': 'unsupported',
-        'catalog_complete': False, 'host_tools': [], 'cleanup_confirmed': False,
+        'probe_source': 'observed_runtime_handshake' if is_default_provider else 'observed_provider_request',
+        'probe_completed': False, 'status': 'unsupported',
+        'catalog_complete': None if is_default_provider else False,
+        'host_tools': [], 'cleanup_confirmed': False, 'process_started': False,
         'probe_semantics_version': PROBE_SEMANTICS_VERSION,
         'tool_contract_version': TOOL_CONTRACT_VERSION,
-        'provider_base_url': provider.base_url, 'documentation_search': documentation_search,
+        'provider_base_url': None if is_default_provider else provider.base_url,
+        'documentation_search': documentation_search,
         'features': [SUBAGENT_FEATURE] if native_subagents else [], 'native_subagents': native_subagents,
         'config_identity': receipt_config_identity(config_identity(secret_env_names=secret_env_names), transport),
         'network_access': network_access, 'provider_catalog': provider_catalog_identity(provider),
@@ -66,12 +73,20 @@ def probe_capabilities(*, executable, model, provider, profile, dynamic_tools=()
         root, callback = _prepare_probe_session(directory, dynamic_tools, checks)
         receipt['config_identity'] = receipt_config_identity(
             config_identity(root, secret_env_names=secret_env_names), transport)
-        observation = ObservationWindow(observe_seconds)
+        reserve_s = min(1.25, max(0.35, observe_seconds * 0.16))
+        observation = ObservationWindow(
+            observe_seconds,
+            started_monotonic=started_monotonic,
+            teardown_reserve_seconds=reserve_s,
+        )
         request = _probe_request(profile, transport, root, callback, dynamic_tools, events,
             network_access=network_access, documentation_search=documentation_search,
             denied_read_paths=denied_read_paths, secret_env_names=secret_env_names,
             native_subagents=native_subagents, observation=observation, lab_observation_mode=lab_observation_mode)
-        receipt = _run_probe(receipt, request, provider, checks, events, executable, model, observation)
+        if is_default_provider:
+            receipt = _run_direct_handshake_probe(receipt, request, checks, events, executable, model, observation)
+        else:
+            receipt = _run_probe(receipt, request, provider, checks, events, executable, model, observation)
         receipt['observation_window'] = observation.snapshot()
     return receipt
 
@@ -122,6 +137,7 @@ def _probe_request(profile, transport, root, callback, tools, events, *, network
         call_tool=None if profile == 'format_repair' else callback,
         documentation_search=documentation_search, denied_read_paths=tuple(denied_read_paths),
         secret_env_names=tuple(secret_env_names), is_cancelled=observation.is_cancelled,
+        timeout_s=observation.execution_remaining_seconds(),
         capability_request=(CapabilityRequest(features=FeatureSet(required=(SUBAGENT_FEATURE,)))
                             if native_subagents else None), publish_runtime=events.append)
 
@@ -177,27 +193,137 @@ def _probe_directory(receipt, *, workspace=None):
             receipt['probe_directory'] = directory
 
 
+def _record_executor_error(receipt, error: ExecutorError, request, observation) -> None:
+    phase = error.diagnostics.get('phase')
+    detail = ' '.join(str(error).split())[:400]
+    summary = f'{type(error).__name__}: {detail}' if detail else type(error).__name__
+    receipt['reason'] = ('Executor self-check failed' + (f' during {phase}' if phase else '')
+                         + ': ' + summary)
+    receipt['failure_code'] = ('provider_requires_code_mode' if 'code mode' in str(error).lower()
+                               else error.diagnostics.get('error_kind', 'executor_error'))
+    diag_fields = {key: error.diagnostics[key] for key in (
+        'phase', 'process_started', 'turn_start_attempted', 'turn_id_observed',
+        'error_kind', 'remediation_hint')
+        if key in error.diagnostics}
+    stderr_text = error.diagnostics.get('stderr')
+    if isinstance(stderr_text, str) and stderr_text.strip():
+        excerpt = ' | '.join(line.strip() for line in stderr_text.splitlines() if line.strip())[:400]
+        if excerpt:
+            diag_fields['stderr_excerpt'] = excerpt
+    receipt['executor_diagnostics'] = diag_fields
+    receipt['executor_cleanup_confirmed'] = error.cleanup_confirmed
+    if 'process_started' in error.diagnostics:
+        receipt['process_started'] = bool(error.diagnostics['process_started'])
+    if problem := tool_argument_problem(error.diagnostics, request.dynamic_tools):
+        receipt['tool_argument_error'] = problem
+    record_result(receipt, error.partial_result, observation)
+
+
+def _observed_process_started(receipt, events) -> bool:
+    if receipt.get('process_started') is True:
+        return True
+    if any(
+        row.get('phase') in ('started', 'running', 'finished', 'spawned')
+        and (row.get('pid') or row.get('process_group'))
+        for row in events
+    ):
+        return True
+    diag = receipt.get('executor_diagnostics')
+    if isinstance(diag, dict) and 'process_started' in diag:
+        return bool(diag['process_started'])
+    return bool(receipt.get('probe_completed'))
+
+
+def _run_direct_handshake_probe(receipt, request, checks, events, executable, model, observation):
+    """Run a real target-free subprocess handshake for default/official provider without MITM proxy."""
+    if receipt['transport'] == 'exec':
+        from plumb.executor.codex import CodexExecutor
+
+        executor = CodexExecutor(executable, model, provider=None, _capability_probe=True)
+    else:
+        executor = AppServerExecutor(
+            executable,
+            model,
+            provider=None,
+            _capability_probe=True,
+            _probe_setup=lambda runtime: _local_checks(runtime, checks),
+        )
+    try:
+        result = executor.run(request)
+        receipt['process_started'] = True
+        record_result(receipt, result, observation)
+        receipt['probe_completed'] = _probe_completed(request, result)
+        receipt['usage'] = result.usage.as_dict()
+        if receipt['transport'] == 'exec':
+            checks.extend(_exec_checks(result, request.tool_profile))
+    except ExecutorError as error:
+        _record_executor_error(receipt, error, request, observation)
+    except OSError as error:
+        receipt['process_started'] = False
+        receipt['executor_cleanup_confirmed'] = True
+        receipt['failure_code'] = 'executor_launch_failed'
+        receipt['reason'] = f'Default executor subprocess failed to start ({type(error).__name__}: {error}).'
+
+    receipt['process_started'] = _observed_process_started(receipt, events)
+    receipt.update(
+        catalogs=[],
+        local_checks=checks,
+        host_tools=[tool['name'] for tool in request.dynamic_tools],
+        provider_http_statuses=[],
+        provider_metrics=[],
+        declared_tool_shapes=declared_shapes(request.dynamic_tools),
+    )
+    problems: list[str] = []
+    if not receipt['process_started']:
+        problems.append('Default executor subprocess did not start.')
+    if not checks or any(row['status'] != 'succeeded' for row in checks):
+        failed = ', '.join(row['check'] for row in checks if row['status'] != 'succeeded')
+        problems.append('Required local sandbox checks did not succeed: ' + (failed or 'no checks observed') + '.')
+    passed = {row['check'] for row in checks if row['status'] == 'succeeded'}
+    for check in required_checks(request.tool_profile, request.dynamic_tools):
+        if check not in passed:
+            problems.append('The actual model turn did not complete required check: ' + check + '.')
+    if not receipt['probe_completed']:
+        problems.append('The model self-check did not complete with the required response.')
+    if receipt['process_started']:
+        receipt['cleanup_confirmed'] = (
+            any(row.get('phase') == 'finished' and row.get('cleanup_confirmed') for row in events)
+            and receipt.get('executor_cleanup_confirmed', True)
+        )
+    else:
+        receipt['cleanup_confirmed'] = bool(receipt.get('executor_cleanup_confirmed', True))
+    if not receipt['cleanup_confirmed']:
+        problems.append('Executor cleanup is not confirmed; do not start another check.')
+    if receipt['process_started'] and receipt['probe_completed'] and receipt['cleanup_confirmed'] and not problems:
+        receipt['status'] = 'verified'
+    receipt['reason'] = '; '.join(filter(None, [receipt.get('reason'), *problems])) or 'Default runtime handshake verified.'
+    return receipt
+
+
 def _run_probe(receipt, request, provider, checks, events, executable, model, observation):
     with ExitStack() as resources:
         try:
-            observer, url = resources.enter_context(observe_provider(provider.base_url))
+            observer, url = resources.enter_context(observe_provider(provider.wire_base_url(), observation=observation))
         except OSError as error:
             # This boundary precedes executor construction and every provider connection.
             # Later execution or cleanup failures retain their existing unknown-state handling.
             receipt.update(failure_code='capability_observer_unavailable', cleanup_confirmed=True,
-                executor_started=False, provider_request_started=False, catalogs=[], local_checks=[],
-                provider_http_statuses=[], provider_metrics=[], reason='Loopback capability observer could not start '
+                process_started=False, executor_started=False, provider_request_started=False,
+                catalogs=[], local_checks=[], provider_http_statuses=[], provider_metrics=[],
+                reason='Loopback capability observer could not start '
                 f'before executor startup ({type(error).__name__}, errno={error.errno}).')
             return receipt
+        probe_provider = replace(provider, base_url=url, protocol='responses')
         if receipt['transport'] == 'exec':
             from plumb.executor.codex import CodexExecutor
 
-            executor = CodexExecutor(executable, model, provider=replace(provider, base_url=url), _capability_probe=True)
+            executor = CodexExecutor(executable, model, provider=probe_provider, _capability_probe=True)
         else:
-            executor = AppServerExecutor(executable, model, provider=replace(provider, base_url=url),
+            executor = AppServerExecutor(executable, model, provider=probe_provider,
                 _capability_probe=True, _probe_setup=lambda runtime: _local_checks(runtime, checks))
         try:
             result = executor.run(request)
+            receipt['process_started'] = True
             record_result(receipt, result, observation)
             receipt['probe_completed'] = _probe_completed(request, result)
             receipt['usage'] = result.usage.as_dict()
@@ -212,27 +338,8 @@ def _run_probe(receipt, request, provider, checks, events, executable, model, ob
                 receipt['probe_completed'] = _probe_completed(request, result)
                 receipt['usage'] = result.usage.as_dict()
         except ExecutorError as error:
-            phase = error.diagnostics.get('phase')
-            detail = ' '.join(str(error).split())[:400]
-            summary = f'{type(error).__name__}: {detail}' if detail else type(error).__name__
-            receipt['reason'] = ('Executor self-check failed' + (f' during {phase}' if phase else '')
-                                 + ': ' + summary)
-            receipt['failure_code'] = ('provider_requires_code_mode' if 'code mode' in str(error).lower()
-                                       else error.diagnostics.get('error_kind', 'executor_error'))
-            diag_fields = {key: error.diagnostics[key] for key in (
-                'phase', 'process_started', 'turn_start_attempted', 'turn_id_observed',
-                'error_kind', 'remediation_hint')
-                if key in error.diagnostics}
-            stderr_text = error.diagnostics.get('stderr')
-            if isinstance(stderr_text, str) and stderr_text.strip():
-                excerpt = ' | '.join(line.strip() for line in stderr_text.splitlines() if line.strip())[:400]
-                if excerpt:
-                    diag_fields['stderr_excerpt'] = excerpt
-            receipt['executor_diagnostics'] = diag_fields
-            receipt['executor_cleanup_confirmed'] = error.cleanup_confirmed
-            if problem := tool_argument_problem(error.diagnostics, request.dynamic_tools):
-                receipt['tool_argument_error'] = problem
-            record_result(receipt, error.partial_result, observation)
+            _record_executor_error(receipt, error, request, observation)
+    receipt['process_started'] = _observed_process_started(receipt, events)
     receipt['provider_metrics'] = observer.metrics_snapshot()
     return _summarize_probe(receipt, request, observer, checks, events)
 

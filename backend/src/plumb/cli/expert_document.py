@@ -72,7 +72,12 @@ class ReaderDocument:
             spans.append((key, start, end))
             span_starts.append(start)
             spans_by_key[key] = (start, end)
-        self.lines = lines or [[('', '暂未收到公开过程。新的回复和工具结果会自动显示。')]]
+        from plumb.cli.i18n import tr
+
+        self.lines = lines or [[('', tr(
+            '暂未收到公开过程。新的回复和工具结果会自动显示。',
+            'No public progress recorded yet. New replies and tool results appear automatically.',
+        ))]]
         self.spans, self._span_starts, self._spans_by_key, self.cache = (
             spans, span_starts, spans_by_key, cache,
         )

@@ -1,7 +1,7 @@
 """Keep fixed preparation inside one host resource window, without a model handoff."""
 
 from plumb.contracts.prerequisite import COLLECTION
-from plumb.workflow.prerequisites import current, _wrapper_state
+from plumb.kernel.prerequisites import _wrapper_state, current, terminal_block_reason
 
 
 def request_inline(service, task_id, work, spec, *, context, call_id, logical_delivery_id='',
@@ -28,7 +28,6 @@ def schedule_inline_recovery(service, store, task_id):
     from plumb.kernel import statuses
     from plumb.kernel.store import Stored
     from plumb.kernel.work_replacement import replacements
-    from plumb.workflow.prerequisites import terminal_block_reason
 
     from plumb.kernel.external_input import (
         SCOPE_CONTROLLER_CONFIG_OPTIONAL,

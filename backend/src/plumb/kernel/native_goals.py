@@ -46,7 +46,7 @@ def _is_author(store, work):
         return False
     return not any(row.get('kind') == 'goal_verification_requested'
                    and row.get('work_order_id') == work.work_order_id
-                   for row in store.list_events(work.task_id))
+                   for row in store.list_events(work.task_id, kinds=('goal_verification_requested',)))
 
 
 def _resumable_goal(store, session):

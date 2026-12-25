@@ -42,10 +42,18 @@ class LabService:
         self.store, self.evidence, self.ids = store, evidence, ids
         self.node_resolver, self.transport_factory = node_resolver, transport_factory
 
+    def _resolve_transport_factory(self, node):
+        if self.transport_factory is SSHLab and getattr(node, 'transport', 'ssh') == 'docker':
+            from plumb.adapters.lab_docker import DockerLabTransport
+
+            return DockerLabTransport
+        return self.transport_factory
+
     def _open_transport(self, node):
-        if self.transport_factory is SSHLab:
+        factory = self._resolve_transport_factory(node)
+        if factory is SSHLab:
             return pooled_ssh_transport(node)
-        return self.transport_factory(node)
+        return factory(node)
 
     def authorize(self, task_id, node_id=None, *, remote_paths=(), allow_setup=False):
         node = self.node_resolver(node_id)
@@ -479,7 +487,8 @@ class LabService:
                     'output_complete': False, 'cleanup_scope': scope, 'remote_process_started': False}
         try:
             # Crash recovery always uses a fresh non-pooled transport for clean isolation.
-            with self.transport_factory(node) as transport:
+            factory = self._resolve_transport_factory(node)
+            with factory(node) as transport:
                 path = row.get('receipt_path') or grant.receipt_path(row['operation_id'])
                 receipt = _read_recovery_receipt(transport, path, row)
             return _recovery_result(receipt)

@@ -113,7 +113,7 @@ docker compose pull && docker compose up -d
 
 ### Option B: Local Source Install
 
-Requires **Python 3.13+** linked against **SQLite 3.51.3 or newer**, plus a configured **Codex CLI**. Node.js and npm are optional and only needed for the local Web console.
+Requires **Python 3.13+** linked against **SQLite 3.35.0+** (**3.51.3 or newer recommended**; the official Docker image ships **SQLite 3.55+**), plus a configured **Codex CLI**. Node.js and npm are optional and only needed for the local Web console.
 
 > **Platform Support**: Native **Linux / macOS** control plane; on **Windows**, run Plumb inside **WSL (Ubuntu 24.04)** — see the step-by-step [Windows (WSL) Installation Guide](https://docs.superhuman.com/@plumb/plumb-official-documentation-english).
 
@@ -124,7 +124,7 @@ python3.13 -m venv .venv
 .venv/bin/python -m pip install -e './backend[cli,lab,api]'
 ```
 
-Verify the SQLite version linked by your Python interpreter (Plumb refuses to open databases below 3.51.3 to avoid the [SQLite WAL-reset corruption bug](https://www.sqlite.org/wal.html#walresetbug)):
+Verify the SQLite version linked by your Python interpreter (**SQLite >= 3.51.3** is recommended for production runs to avoid the [SQLite WAL-reset corruption bug](https://www.sqlite.org/wal.html#walresetbug); runtimes between `3.35.0` and `3.51.2` start normally with a startup/doctor advisory):
 
 ```sh
 .venv/bin/python -c 'import sqlite3; print(sqlite3.sqlite_version)'
@@ -150,7 +150,7 @@ cp plumb.example.json "$WS/plumb.json"
 
 Edit `$WS/plumb.json` and review the four sections below (keep passwords, API keys, and private hosts strictly in your local workspace—never commit them to Git):
 
-1. **Custom LLM Provider (`models`)**: Plumb requires an **OpenAI Responses HTTP/SSE** endpoint, and `executor check` requires an explicit configured provider (ambient `official` login alone is not enough for preflight verification). Define your provider under `models.providers` and point `models.default` to it:
+1. **Custom LLM Provider (`models`)**: Plumb supports **OpenAI Responses HTTP/SSE** (`"responses"`), **OpenAI / DeepSeek / Ollama / vLLM Chat Completions** (`"chat_completions"`), and **Anthropic Claude Messages** (`"anthropic_messages"`). Define your provider under `models.providers` and point `models.default` to it:
 
 ```json
 {
@@ -176,7 +176,7 @@ Edit `$WS/plumb.json` and review the four sections below (keep passwords, API ke
 }
 ```
 
-   - `protocol`: Must be `"responses"` (Responses HTTP/SSE only; Chat Completions-only endpoints are not supported).
+   - `protocol`: `"responses"` (OpenAI Responses HTTP/SSE), `"chat_completions"` (DeepSeek, OpenAI Chat, Ollama, vLLM, Azure), or `"anthropic_messages"` (Claude `/v1/messages`, automatically translated via Plumb's built-in loopback sidecar).
    - `base_url` / `model`: Responses API base URL and model identifier.
    - `api_key`: Supports three formats (the first two are recommended):
      - Environment variable reference: `{"env": "PLUMB_MODEL_API_KEY"}` (export the variable in the same shell running `./plumb`);
@@ -236,6 +236,7 @@ Specify the target lab host, product directory, real deployment & verification p
 ./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server \
   start \
     --workflow adaptive \
+    --profile full_closed_source_deploy \
     --scope "192.0.2.10:/product/example-product" \
     --goal "Conduct security research on example-product under /product/example-product on lab host 192.0.2.10. Prioritize real deployment and live runtime verification first, then proceed through code extraction, code restoration, API extraction, code auditing, dynamic verification, and PoC authoring to determine whether verifiable unauthenticated RCE exists. This target is an authorized private test environment."
 ```
@@ -266,25 +267,33 @@ In `status` and `trace`, `wo-1` should dispatch to `deployment_engineer` (`resea
 
 ## Interactive Terminal & Common Commands
 
-You can also launch the interactive TUI:
+You can also launch the interactive TUI (supports `--lang en|zh` or `$PLUMB_LANG`, and auto-detects `$LC_ALL` / `$LANG` on TTY):
 
 ```sh
-./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server
+./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server --lang en
 ```
 
 Key commands and shortcuts:
 
 | Command / Key | Behavior |
 | --- | --- |
-| `/agents`, `Ctrl-G` | Overview of all active experts, phases, live actions, and wait reasons |
-| `/agent <ID>` | Inspect a specific expert's reasoning, tool calls, artifacts, and evidence |
-| `/trace [TASK_ID]` | Inspect per-session call chain, dependencies, and recorded timings |
-| `/status`, `/report` | View task status, open items, or final research report |
-| `/pause`, `F7` | Pause execution and wait for cleanup confirmation |
-| `/resume [TASK_ID]`, `/continue` | Open a historical task and resume after cleanup checks pass |
-| `/stop` | Stop the task and revoke its authorization |
+| `Ctrl-O`, `/inspect [ID\|report\|trace]` | Open 4-section full-screen Inspector Drawer (`Experts`, `0-Day & Artifacts`, `Report & Settlement`, `Trace & Timings`; aliases `/agents`, `/agent <ID>`) |
+| `Ctrl-G` | Edit multiline prompt drafts in external `$VISUAL` / `$EDITOR` |
+| `Ctrl-T` | Toggle the 4-slot live specialist reasoning & activity HUD |
+| `Shift-Tab` | Focus & act on pending plan / authorization / external-input cards in the top CardDeck (without hijacking typing) |
+| `z` (inside Inspector) | Toggle full-width Copy-Safe zoom mode (hides left nav & cursor for clean SSH drag-selection) |
+| `/onboard`, `/config [PATH]` | Interactive 3-step onboarding wizard (`[1/3]` model/protocol → `[2/3]` live connectivity check → `[3/3]` local / `docker://` / `ssh://` scope) or local `read_roots` setup |
+| `/lang [en\|zh]`, `--lang en\|zh` | Switch the full-screen interface between English and Chinese at runtime or startup |
+| `//...` | Escape a literal leading `/` prompt (e.g. `//api/v1/login`); single-`/` inputs are locally intercepted and never leaked to the model |
+| `/goal [OBJECTIVE]` | Set an autonomous research goal driven until independent Goal verification |
+| `/report`, `/trace [TASK_ID]`, `/status` | View 4-way settlement & report, call-chain timings, or status summary |
+| `/pause`, `Ctrl-C` | Pause execution and verify remote cleanup receipts |
+| `/resume [CONV_ID]`, `/continue` | Pick/open a historical conversation or resume after cleanup verification |
+| `/stop`, `/exit` | Stop the task and revoke authorization, or verify cleanup and exit (`?` / `/help` for shortcuts) |
 
 Other useful CLI entrypoints:
+- **Select workflow profile on start**: `./plumb --workspace "$WS" --product "$PRODUCT" start --profile whitebox_source_audit --scope "..." --goal "..."` (`full_closed_source_deploy` | `whitebox_source_audit` | `live_target_fast_verify` | `verifier_only_blind_triage` | `native_binary_firmware`)
+- **Offline L0 delivery gate verification**: `./plumb verify-delivery --expert dynamic_prober --dir /path/to/output_dir [--delivery-json delivery.json]`
 - **Debug a single expert**: `./plumb --workspace "$WS" --product "$PRODUCT" --transport app-server --expert deployment_engineer --prompt "..."`
 - **Check/refresh knowledge supply**: `./plumb --workspace "$WS" --product "$PRODUCT" knowledge-supply status|refresh`
 - **Request corrective re-review**: `./plumb --workspace "$WS" --product "$PRODUCT" re-review TASK_ID REVIEW_WORK_ORDER_ID --reason "..."`
@@ -295,9 +304,9 @@ Other useful CLI entrypoints:
 
 | Field | Purpose |
 | --- | --- |
-| `models.default`, `models.providers` | Active LLM provider and model settings (Responses HTTP/SSE required) |
+| `models.default`, `models.providers` | Active LLM provider and model settings (`responses`, `chat_completions`, or `anthropic_messages`) |
 | `models.executable` | Optional absolute path to the `codex` binary |
-| `compute.default`, `compute.nodes` | Authorized SSH lab nodes (uses explicit node auth; does not read `~/.ssh/config`) |
+| `compute.default`, `compute.nodes` | Authorized SSH or local Docker (`"transport": "docker"`) lab nodes |
 | `compute.nodes.<name>.proxy_node` | Optional explicit SSH jump-host node |
 | `research.read_roots` | Allowlist of authorized local material directories (absolute paths) |
 | `research.deployment.allowed_modes` | Allowed deployment backends, default `["container", "emulation"]` |

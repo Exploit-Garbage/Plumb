@@ -6,12 +6,20 @@ from plumb.service.source_reports import ArtifactNotFound
 
 
 def member_evidence_references(store, task_id, agent_id):
-    sessions = [row for _, row, _ in store._repo.list_collection('sessions', task_id=task_id)
-                if row.get('agent_id') == agent_id]
+    raw_sessions = (
+        store.list_sessions_for_task(task_id)
+        if hasattr(store, 'list_sessions_for_task')
+        else [row for _, row, _ in store._repo.list_collection('sessions', task_id=task_id)]
+    )
+    sessions = [row for row in raw_sessions if row.get('agent_id') == agent_id]
     if not sessions:
         return []
     works = {row.record.work_order_id: row.record for row in store.list_work_orders(task_id)}
-    deliveries = [row for _, row, _ in store._repo.list_collection('deliveries', work_order_task_id=task_id)]
+    deliveries = (
+        [row for _, row in store.list_deliveries_for_task(task_id)]
+        if hasattr(store, 'list_deliveries_for_task')
+        else [row for _, row, _ in store._repo.list_collection('deliveries', work_order_task_id=task_id)]
+    )
     calls = [row for _, row, _ in store._repo.list_collection('host_tool_calls', task_id=task_id)]
     return task_evidence_references(sessions, works, deliveries, calls).get(agent_id, [])
 

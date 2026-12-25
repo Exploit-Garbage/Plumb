@@ -13,7 +13,19 @@ def claim_permit(store, work):
 
 
 def historical_claim_permit(store, work, claim):
-    events = store.list_events(work.task_id)
+    wanted_kinds = tuple(dict.fromkeys(
+        k for k in (
+            claim.get('kind') if isinstance(claim, dict) else None,
+            ROUTED,
+            RECHECK_GRANTED,
+            RECORDED,
+            RECHECK,
+            RESOLVED,
+            'external_input_recheck_requested',
+        )
+        if isinstance(k, str) and k
+    ))
+    events = store.list_events(work.task_id, kinds=wanted_kinds)
     position = events.index(claim)
     # The append-only prefix is the original authority snapshot. Current routing may
     # have transferred a special claim away; a later live route must not upgrade it.

@@ -20,26 +20,85 @@ from contextlib import contextmanager
 from threading import Lock, local
 from pathlib import Path
 
+from plumb.persistence.repository_schema import (
+    _CAUSAL_COLLECTIONS,
+    _CROSS_TASK_COLLECTIONS_SQL,
+    _CURRENT_SCHEMA_REV,
+    _PK_TASK_COLLECTIONS_SQL,
+    _REQUIRED_TRIGGERS,
+    _SCHEMA,
+    _sql_tid_expr,
+    apply_schema_migration,
+    assert_writable_schema_supported,
+    assert_write_version_current,
+    build_collection_query,
+    is_schema_current as _is_schema_current,
+)
 from plumb.persistence.write_gate import WRITE_WAIT_SECONDS, POLL_SECONDS, check_wait, writer_turn
 
 READ_WAIT_SECONDS = 5.0
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 MIN_SQLITE_VERSION = (3, 35, 0)
+RECOMMENDED_SQLITE_VERSION = (3, 51, 3)
+_NON_DIRTY_COLLECTIONS = frozenset({'session_leases', 'static_checker_blobs'})
 _ACTIVE_TRANSACTIONS = local()
 
-_VERSION_LOCK = Lock()
-_INPROC_VERSIONS: dict[str, dict[str, int]] = {}
-_EXTERNAL_VERSIONS: dict[str, int] = {}
+
+def sqlite_health_status(version_info: tuple[int, int, int] | None = None) -> dict:
+    """Return structured SQLite version and WAL-reset safety diagnostics (Option 1 policy)."""
+    v_info = tuple((version_info or sqlite3.sqlite_version_info)[:3])
+    v_str = '.'.join(str(x) for x in v_info)
+    meets_min = v_info >= MIN_SQLITE_VERSION
+    meets_rec = v_info >= RECOMMENDED_SQLITE_VERSION
+    advisory = (
+        None if meets_rec else (
+            f'SQLite {v_str} is below recommended {".".join(map(str, RECOMMENDED_SQLITE_VERSION))} '
+            '(WAL-reset hazard under long multi-agent runs; official Docker ships SQLite 3.55+).'
+        )
+    )
+    return {
+        'version': v_str,
+        'version_info': list(v_info),
+        'min_supported': '.'.join(map(str, MIN_SQLITE_VERSION)),
+        'recommended': '.'.join(map(str, RECOMMENDED_SQLITE_VERSION)),
+        'meets_minimum': meets_min,
+        'meets_recommended': meets_rec,
+        'wal_reset_advisory': advisory,
+    }
+
 _LISTENERS_LOCK = Lock()
 _CHANGE_LISTENERS: dict[str, dict[int, object]] = {}
 _LISTENER_SEQ = 0
 
-_SCHEMA = """CREATE TABLE IF NOT EXISTS records (
-    collection TEXT NOT NULL,
-    id TEXT NOT NULL,
-    revision INTEGER NOT NULL,
-    body TEXT NOT NULL,
-    PRIMARY KEY (collection, id))"""
+
+def _record_sequence_key(record_id: str) -> tuple[str, int]:
+    prefix, _, suffix = record_id.rpartition('-')
+    return (prefix, int(suffix)) if suffix.isdigit() else (record_id, 0)
+
+
+def _sort_causal_rows(rows: list[tuple]) -> None:
+    """Sort ``(id, body, revision, created_seq, rowid)`` rows in strict commit causal order."""
+    if not rows:
+        return
+    if all(row[3] is not None for row in rows):
+        rows.sort(key=lambda row: (row[3], row[4], _record_sequence_key(row[0])))
+        return
+    prev_cseq = None
+    monotonic_with_rowid = True
+    for row in sorted(rows, key=lambda r: r[4]):
+        if row[3] is not None:
+            if prev_cseq is not None and row[3] < prev_cseq:
+                monotonic_with_rowid = False
+                break
+            prev_cseq = row[3]
+    if monotonic_with_rowid:
+        rows.sort(key=lambda row: (row[4], _record_sequence_key(row[0])))
+    else:
+        rows.sort(key=lambda row: (
+            row[3] if row[3] is not None else row[4],
+            row[4],
+            _record_sequence_key(row[0]),
+        ))
 
 
 class RevisionConflict(Exception):
@@ -97,13 +156,6 @@ def _open_sqlite_connection(resolved_path: Path, *, read_only: bool, timeout_s: 
         conn.execute('PRAGMA cache_size=-65536')
         conn.execute('PRAGMA synchronous=NORMAL')
         conn.execute('PRAGMA wal_autocheckpoint=1000')
-        try:
-            mode_row = conn.execute('PRAGMA journal_mode').fetchone()
-            if not mode_row or str(mode_row[0]).lower() != 'wal':
-                conn.execute('PRAGMA journal_mode=WAL')
-        except sqlite3.OperationalError as error:
-            if not _is_sqlite_busy(error):
-                raise
     except BaseException:
         _safe_close_connection(conn)
         raise
@@ -113,19 +165,21 @@ def _open_sqlite_connection(resolved_path: Path, *, read_only: bool, timeout_s: 
 class _PoolEntry:
     __slots__ = (
         'conn', 'inode', 'read_only', 'busy_timeout_ms',
-        'last_data_version', 'in_use', 'closed', 'close_after_use',
+        'in_use', 'closed', 'close_after_use',
         '_lock', '_finalizer', '__weakref__',
     )
 
-    def __init__(self, conn: sqlite3.Connection, inode: tuple[int, int] | None, *, read_only: bool):
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        inode: tuple[int, int] | None,
+        *,
+        read_only: bool,
+    ):
         self.conn = conn
         self.inode = inode
         self.read_only = read_only
         self.busy_timeout_ms = DEFAULT_BUSY_TIMEOUT_MS
-        try:
-            self.last_data_version = int(conn.execute('PRAGMA data_version').fetchone()[0])
-        except sqlite3.Error:
-            self.last_data_version = 0
         self.in_use = False
         self.closed = False
         self.close_after_use = False
@@ -293,11 +347,7 @@ def register_change_listener(resolved_key: str, callback):
 
 
 def _bump_inproc_version(resolved_key: str, dirty_tasks: set[str]) -> None:
-    with _VERSION_LOCK:
-        bucket = _INPROC_VERSIONS.setdefault(resolved_key, {'*': 0})
-        bucket['*'] += 1
-        for tid in dirty_tasks:
-            bucket[tid] = bucket.get(tid, 0) + 1
+    """Dispatch post-commit in-process change notifications (durable versions live in SQLite)."""
     with _LISTENERS_LOCK:
         callbacks = tuple((_CHANGE_LISTENERS.get(resolved_key) or {}).values())
     if callbacks:
@@ -318,11 +368,24 @@ class Repository:
         self._resolved_key = str(self._resolved_path)
         self._pool = _ConnectionPool(self._resolved_path)
         self._finalizer = weakref.finalize(self, self._pool.close_all)
-        deadline = time.monotonic() + WRITE_WAIT_SECONDS
-        with writer_turn(self.path, deadline, None), self._connect(read_only=False, timeout_s=0) as db:
-            _lock_statement(db, 'PRAGMA journal_mode=WAL', deadline, None)
-            _lock_statement(db, 'BEGIN IMMEDIATE', deadline, None)
-            _migrate(db)
+        try:
+            if self._resolved_path.is_file() and self._resolved_path.stat().st_size > 0:
+                with self._connect(read_only=False) as db:
+                    if _is_schema_current(db):
+                        return
+            deadline = time.monotonic() + WRITE_WAIT_SECONDS
+            with writer_turn(self.path, deadline, None), self._connect(read_only=False, timeout_s=0) as db:
+                assert_writable_schema_supported(db)
+                _lock_statement(db, 'PRAGMA journal_mode=WAL', deadline, None)
+                _lock_statement(db, 'BEGIN IMMEDIATE', deadline, None)
+                if _is_schema_current(db):
+                    if db.in_transaction:
+                        db.rollback()
+                    return
+                _migrate(db, deadline)
+        except BaseException:
+            self._pool.close_all()
+            raise
 
     def close(self) -> None:
         """Close all pooled SQLite connections associated with this repository."""
@@ -344,8 +407,11 @@ class Repository:
             db.execute('BEGIN')
             if db.execute('PRAGMA user_version').fetchone()[0] > 1:
                 raise ValueError('Database schema is newer or belongs to the legacy implementation.')
+            has_created_seq = any(
+                row[1] == 'created_seq' for row in db.execute('PRAGMA table_info(records)').fetchall()
+            )
             # A single WAL snapshot keeps sessions and their accounting in one committed view.
-            yield _TransactionRepository(path, db)
+            yield _TransactionRepository(path, db, has_created_seq=has_created_seq)
         finally:
             try:
                 if db.in_transaction:
@@ -411,8 +477,9 @@ class Repository:
             stack.append(transaction)
             committed = False
             try:
+                assert_write_version_current(db)
                 yield transaction
-                db.commit()
+                _commit_statement(db, deadline, cancelled)
                 committed = True
             except BaseException:
                 if db.in_transaction:
@@ -424,42 +491,18 @@ class Repository:
                 _bump_inproc_version(self._resolved_key, transaction._dirty_tasks)
 
     def task_version(self, task_id: str | None = None) -> int:
-        """Return a monotonic version counter advancing on both in-process and cross-process writes."""
-        resolved_key = getattr(self, '_resolved_key', None) or str(Path(self.path).resolve())
+        """Return a durable SQLite-backed monotonic version counter across threads and processes.
+
+        Maintained atomically inside SQLite by ``trg_records_dirty_*`` triggers on ``_repo_seq``
+        and ``_task_seq`` so cross-process commits, reader-thread switches, and multiple writes
+        within one uncommitted transaction are always observed without per-connection
+        ``PRAGMA data_version`` drift.
+        """
         active = self._active_transaction()
         if active is not None and active is not self:
             return active.task_version(task_id)
-
-        dv = 0
-        pool = getattr(self, '_pool', None)
-        if pool is not None:
-            mapping = pool._thread_map()
-            entry_before = mapping.get((resolved_key, True))
-        else:
-            entry_before = None
-
         with self._connect(read_only=True) as db:
-            row = db.execute('PRAGMA data_version').fetchone()
-            dv = int(row[0]) if row else 0
-            entry_after = pool._thread_map().get((resolved_key, True)) if pool is not None else None
-            with _VERSION_LOCK:
-                if entry_after is not None and entry_after is entry_before:
-                    delta = dv - entry_after.last_data_version
-                    if delta > 0:
-                        _EXTERNAL_VERSIONS[resolved_key] = _EXTERNAL_VERSIONS.get(resolved_key, 0) + delta
-                        entry_after.last_data_version = dv
-                elif entry_after is not None:
-                    # Any newly created read connection (including after release(broken=True) or
-                    # close_all() where entry_before is None) may observe cross-process writes that
-                    # predate its initial PRAGMA data_version; always advance external version.
-                    _EXTERNAL_VERSIONS[resolved_key] = _EXTERNAL_VERSIONS.get(resolved_key, 0) + 1
-                    entry_after.last_data_version = dv
-                bucket = _INPROC_VERSIONS.get(resolved_key)
-                inproc = (bucket.get(task_id, 0) if task_id is not None else bucket.get('*', 0)) if bucket else 0
-                external = _EXTERNAL_VERSIONS.get(resolved_key, 0)
-                if entry_after is None:
-                    external += dv
-                return inproc + external
+            return _query_durable_task_version(db, task_id)
 
     def load(self, collection: str, record_id: str) -> tuple[dict, int] | None:
         """Return ``(body, revision)`` or ``None`` if the record does not exist."""
@@ -481,99 +524,69 @@ class Repository:
                         conversation_id=None, tool=None,
                         has_epoch: bool = False,
                         has_attempt: bool = False) -> list[tuple[str, dict, int]]:
-        """Return every ``(id, body, revision)`` in ``collection``, ordered by id.
-
-        The kernel scans collections to drive scheduling — pending tasks to dispatch, inflight
-        sessions to count against ``max_inflight`` (docs/06 §4 P1). SQL stays confined to this
-        repository (DRY); the ``ORDER BY id`` gives a stable, replayable iteration order.
-        """
+        """Return every ``(id, body, revision)`` in ``collection`` matching predicates."""
+        kinds_tuple = tuple(dict.fromkeys(kinds)) if kinds is not None else None
+        if kinds_tuple is not None and not kinds_tuple:
+            return []
         active = self._active_transaction()
         if active is not None and active is not self:
             return active.list_collection(
-                collection, task_id=task_id, status=status,
-                work_order_id=work_order_id, work_order_task_id=work_order_task_id,
-                kinds=kinds, author=author, cleanup_confirmed=cleanup_confirmed,
-                conversation_id=conversation_id, tool=tool,
-                has_epoch=has_epoch, has_attempt=has_attempt,
+                collection,
+                task_id=task_id,
+                work_order_task_id=work_order_task_id,
+                status=status,
+                work_order_id=work_order_id,
+                author=author,
+                kinds=kinds_tuple,
+                tool=tool,
+                cleanup_confirmed=cleanup_confirmed,
+                conversation_id=conversation_id,
+                has_epoch=has_epoch,
+                has_attempt=has_attempt,
             )
-        if collection == 'lab_operations' and cleanup_confirmed is False:
-            # Literal predicates let SQLite match the partial index records_lab_uncleaned.
-            predicates, values = ["collection='lab_operations'", "json_extract(body, '$.cleanup_confirmed')=0"], []
-        elif collection == 'events' and has_epoch:
-            predicates, values = ["collection='events'", "json_type(body, '$.epoch') IS NOT NULL"], []
-            if has_attempt:
-                predicates.append("json_type(body, '$.attempt') IS NOT NULL")
-            if cleanup_confirmed is not None:
-                predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
-        elif collection == 'events' and has_attempt:
-            predicates, values = ["collection='events'", "json_type(body, '$.attempt') IS NOT NULL"], []
-            if cleanup_confirmed is not None:
-                predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
-        elif collection == 'events' and tool is not None and kinds is not None and 'host_tool' in tuple(kinds):
-            other_kinds = tuple(k for k in kinds if k != 'host_tool')
-            if other_kinds and task_id is not None and status is None and work_order_id is None and author is None and cleanup_confirmed is None and conversation_id is None:
-                in_clause = ','.join('?' for _ in other_kinds)
-                sql = (
-                    "SELECT id, body, revision FROM ("
-                    f"SELECT id, body, revision FROM records WHERE collection='events' AND json_extract(body, '$.task_id')=? AND json_extract(body, '$.kind') IN ({in_clause}) "
-                    "UNION ALL "
-                    "SELECT id, body, revision FROM records WHERE collection='events' AND json_extract(body, '$.kind')='host_tool' AND json_extract(body, '$.tool')=? AND json_extract(body, '$.task_id')=?"
-                    ") ORDER BY id"
-                )
-                params = [task_id, *other_kinds, tool, task_id]
-                with self._connect(read_only=True) as db:
-                    rows = db.execute(sql, params).fetchall()
-                return [(row[0], json.loads(row[1]), row[2]) for row in rows]
-            if not other_kinds:
-                predicates = ["collection='events'", "json_extract(body, '$.kind')='host_tool'",
-                              "json_extract(body, '$.tool')=?"]
-                values = [tool]
-                kinds = None
-                tool = None
-                if cleanup_confirmed is not None:
-                    predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
-            else:
-                predicates = ["collection='events'",
-                              "(json_extract(body, '$.kind')!='host_tool' OR json_extract(body, '$.tool')=?)"]
-                values = [tool]
-                tool = None
-                if cleanup_confirmed is not None:
-                    predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
-        else:
-            predicates, values = ['collection=?'], [collection]
-            if cleanup_confirmed is not None:
-                predicates.append(f"json_extract(body, '$.cleanup_confirmed')={1 if cleanup_confirmed else 0}")
-            if has_epoch:
-                predicates.append("json_type(body, '$.epoch') IS NOT NULL")
-            if has_attempt:
-                predicates.append("json_type(body, '$.attempt') IS NOT NULL")
-        for field, value in (('task_id', task_id), ('status', status),
-                             ('work_order_id', work_order_id), ('by', author),
-                             ('conversation_id', conversation_id), ('tool', tool)):
+        sql, values = build_collection_query(
+            collection,
+            has_created_seq=bool(getattr(self, '_has_created_seq', True)),
+            task_id=task_id,
+            work_order_task_id=work_order_task_id,
+            status=status,
+            work_order_id=work_order_id,
+            author=author,
+            kinds_tuple=kinds_tuple,
+            tool=tool,
+            cleanup_confirmed=cleanup_confirmed,
+            conversation_id=conversation_id,
+            has_epoch=has_epoch,
+            has_attempt=has_attempt,
+        )
+        with self._connect(read_only=True) as db:
+            rows = db.execute(sql, values).fetchall()
+        if collection in _CAUSAL_COLLECTIONS:
+            _sort_causal_rows(rows)
+        return [(row[0], json.loads(row[1]), row[2]) for row in rows]
+
+    def count_collection(self, collection: str, *, task_id=None, status=None, kinds=None) -> int:
+        """Return exact row count via SQLite ``COUNT(*)`` without decoding JSON bodies."""
+        kinds_tuple = tuple(dict.fromkeys(kinds)) if kinds is not None else None
+        if kinds_tuple is not None and not kinds_tuple:
+            return 0
+        active = self._active_transaction()
+        if active is not None and active is not self:
+            return active.count_collection(collection, task_id=task_id, status=status, kinds=kinds_tuple)
+        predicates, values = ['collection=?'], [collection]
+        for field, value in (('task_id', task_id), ('status', status)):
             if value is not None:
                 predicates.append(f"json_extract(body, '$.{field}')=?")
                 values.append(value)
-        if kinds is not None:
-            if not kinds:
-                return []
-            predicates.append("json_extract(body, '$.kind') IN ("
-                              + ','.join('?' for _ in kinds) + ')')
-            values.extend(kinds)
-        if work_order_task_id is not None:
-            # Deliveries own a work-order ID, not a task ID. Filter before decoding their
-            # potentially large event archives; a live view must not load other tasks' history.
-            predicates.append("json_extract(body, '$.work_order_id') IN (SELECT id FROM records "
-                              "WHERE collection='work_orders' AND json_extract(body, '$.task_id')=?)")
-            values.append(work_order_task_id)
+        if kinds_tuple is not None:
+            predicates.append("json_extract(body, '$.kind') IN (" + ','.join('?' for _ in kinds_tuple) + ')')
+            values.extend(kinds_tuple)
         with self._connect(read_only=True) as db:
-            # SQLite can choose the primary key instead of records_work_order_id when this
-            # join uses IN (<subquery>). That turns a task lookup into a full delivery scan;
-            # forced index use keeps the existing contract and avoids re-parsing huge bodies.
-            index = ' INDEXED BY records_work_order_id' \
-                if collection == 'deliveries' and work_order_task_id is not None else ''
-            rows = db.execute('SELECT id, body, revision FROM records' + index
-                              + ' WHERE ' + ' AND '.join(predicates) + ' ORDER BY id', values).fetchall()
-        return [(row[0], json.loads(row[1]), row[2]) for row in rows]
+            row = db.execute(
+                'SELECT COUNT(*) FROM records WHERE ' + ' AND '.join(predicates),
+                values,
+            ).fetchone()
+        return int(row[0]) if row else 0
 
     def list_ids(self, collection: str) -> list[str]:
         """Return only record IDs; startup id-seeding must not decode every body.
@@ -642,11 +655,12 @@ class Repository:
 class _TransactionRepository(Repository):
     """An explicit transaction view, never installed on the shared repository."""
 
-    def __init__(self, path: Path, connection: sqlite3.Connection):
+    def __init__(self, path: Path, connection: sqlite3.Connection, *, has_created_seq: bool = True):
         self.path = Path(path)
         self._resolved_path = self.path.resolve()
         self._resolved_key = str(self._resolved_path)
         self._connection = connection
+        self._has_created_seq = bool(has_created_seq)
         self._dirty_any = False
         self._dirty_tasks: set[str] = set()
 
@@ -661,22 +675,34 @@ class _TransactionRepository(Repository):
 
     def _write(self, collection, record_id, body, expected_revision) -> int:
         revision = super()._write(collection, record_id, body, expected_revision)
-        self._dirty_any = True
-        if isinstance(body, dict):
-            tid = body.get('task_id')
-            if isinstance(tid, str) and tid:
-                self._dirty_tasks.add(tid)
-        if collection == 'tasks' and isinstance(record_id, str) and record_id:
-            self._dirty_tasks.add(record_id)
+        if collection not in _NON_DIRTY_COLLECTIONS:
+            self._dirty_any = True
+            if isinstance(body, dict):
+                tid = body.get('task_id')
+                if isinstance(tid, str) and tid:
+                    self._dirty_tasks.add(tid)
+            if collection == 'tasks' and isinstance(record_id, str) and record_id:
+                self._dirty_tasks.add(record_id)
         return revision
 
     def task_version(self, task_id: str | None = None) -> int:
-        with _VERSION_LOCK:
-            bucket = _INPROC_VERSIONS.get(self._resolved_key)
-            inproc = (bucket.get(task_id, 0) if task_id is not None else bucket.get('*', 0)) if bucket else 0
-            external = _EXTERNAL_VERSIONS.get(self._resolved_key, 0)
-        uncommitted = 1 if (self._dirty_any and (task_id is None or task_id in self._dirty_tasks)) else 0
-        return inproc + external + uncommitted
+        return _query_durable_task_version(self._connection, task_id)
+
+
+def _query_durable_task_version(db: sqlite3.Connection, task_id: str | None) -> int:
+    try:
+        if task_id is None:
+            row = db.execute('SELECT dirty_seq FROM _repo_seq WHERE id = 1').fetchone()
+            return int(row[0]) if row else 0
+        row = db.execute(
+            'SELECT r.unscoped_seq + COALESCE((SELECT t.seq FROM _task_seq t WHERE t.task_id = ?), 0) '
+            'FROM _repo_seq r WHERE r.id = 1',
+            (task_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.OperationalError:
+        row = db.execute('PRAGMA data_version').fetchone()
+        return int(row[0]) if row else 0
 
 
 def _require_supported_sqlite():
@@ -695,7 +721,28 @@ def _require_supported_sqlite():
 def _is_sqlite_busy(error: sqlite3.OperationalError) -> bool:
     code = getattr(error, 'sqlite_errorcode', None)
     busy = code is not None and code & 0xff == sqlite3.SQLITE_BUSY
-    return busy or (code is None and str(error) == 'database is locked')
+    msg = str(error).lower()
+    return busy or 'database is locked' in msg or 'database table is locked' in msg
+
+
+def _commit_statement(db: sqlite3.Connection, deadline: float, cancelled) -> None:
+    """Retry ``db.commit()`` on transient cross-process WAL reader ``SQLITE_BUSY`` within deadline.
+
+    Re-checks ``cancelled`` and ``deadline`` before every attempt (including after backoff sleep)
+    and clamps sleep duration to the remaining budget with no 5ms overshoot floor.
+    """
+    while True:
+        check_wait(deadline, cancelled)
+        try:
+            db.commit()
+            return
+        except sqlite3.OperationalError as error:
+            if not _is_sqlite_busy(error):
+                raise
+        check_wait(deadline, cancelled)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(POLL_SECONDS, remaining))
 
 
 def _lock_statement(db, statement, deadline, cancelled):
@@ -707,65 +754,18 @@ def _lock_statement(db, statement, deadline, cancelled):
         except sqlite3.OperationalError as error:
             if not _is_sqlite_busy(error):
                 raise
+        check_wait(deadline, cancelled)
         # Retry only admission, before any read/write or external side effect is performed.
-        time.sleep(min(POLL_SECONDS, max(0, deadline - time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(POLL_SECONDS, remaining))
 
 
-def _migrate(db):
-    """Stamp the existing rewrite schema once; never interpret old Plume tables as this model."""
+def _migrate(db, deadline=None):
+    """Stamp or heal the rewrite schema once; never downgrade newer schemas or legacy Plume DBs."""
     try:
-        version = db.execute('PRAGMA user_version').fetchone()[0]
-        if version > 1:
-            raise ValueError('Database schema is newer or belongs to the legacy implementation.')
-        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        if version == 0 and tables and 'records' not in tables:
-            raise ValueError('Legacy database requires explicit migration; it is not a rewrite workspace.')
-        db.execute(_SCHEMA)
-        for field in ('task_id', 'status', 'work_order_id', 'kind', 'by', 'conversation_id'):
-            db.execute(f"CREATE INDEX IF NOT EXISTS records_{field} ON records "
-                       f"(collection, json_extract(body, '$.{field}'), id)")
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_coll_conv_status ON records "
-            "(collection, json_extract(body, '$.conversation_id'), json_extract(body, '$.status'), id)"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_coll_task_kind ON records "
-            "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.kind'), id)"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_coll_task_status ON records "
-            "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.status'), id)"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_coll_task_wo ON records "
-            "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.work_order_id'), id)"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_coll_task_by ON records "
-            "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.by'), id)"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_lab_uncleaned ON records "
-            "(collection, json_extract(body, '$.cleanup_confirmed'), id) "
-            "WHERE collection='lab_operations' AND json_extract(body, '$.cleanup_confirmed')=0"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_event_epoch ON records "
-            "(collection, json_extract(body, '$.task_id'), id) "
-            "WHERE collection='events' AND json_type(body, '$.epoch') IS NOT NULL"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_event_attempt ON records "
-            "(collection, json_extract(body, '$.task_id'), id) "
-            "WHERE collection='events' AND json_type(body, '$.attempt') IS NOT NULL"
-        )
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS records_event_host_tool ON records "
-            "(collection, json_extract(body, '$.task_id'), json_extract(body, '$.tool'), id) "
-            "WHERE collection='events' AND json_extract(body, '$.kind')='host_tool'"
-        )
-        db.execute('PRAGMA user_version=1')
-        db.commit()
+        apply_schema_migration(db)
+        _commit_statement(db, time.monotonic() + WRITE_WAIT_SECONDS if deadline is None else deadline, None)
     except BaseException:
         db.rollback()
         raise

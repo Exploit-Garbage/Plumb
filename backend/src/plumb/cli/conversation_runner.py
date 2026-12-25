@@ -2,11 +2,26 @@
 
 import time
 
+from plumb.cli.chat_commands import SlashInputError, parse_operator_input
+from plumb.cli.i18n import tr
 from plumb.cli.scrollback import ScrollbackTranscript
 from plumb.cli.terminal_chat import ChatController
 
 
-def run_conversation_prompt(terminal, prompt, criteria=()):
+def run_conversation_prompt(terminal, prompt, criteria=(), *, already_normalized: bool = False):
+    if not already_normalized:
+        try:
+            parsed = parse_operator_input(prompt, mode='oneshot_cli')
+        except SlashInputError as error:
+            raise ValueError(str(error)) from None
+        if parsed.kind == 'command':
+            raise ValueError(tr(
+                f'命令 {parsed.command} 仅可在交互终端中使用（如需发送以 / 开头的普通消息，请使用 // 前缀）。',
+                f'Command {parsed.command} is only available inside interactive mode (prefix with // for literal /-messages).',
+            ))
+        if parsed.kind == 'empty':
+            raise ValueError(tr('Prompt 不能为空。', 'Prompt must not be empty.'))
+        prompt = parsed.text
     chat, transcript = ChatController(terminal), ScrollbackTranscript()
     try:
         chat.post(prompt, criteria)
@@ -35,13 +50,19 @@ def run_conversation_prompt(terminal, prompt, criteria=()):
 def _configuration(chat, terminal):
     if chat.authorization_action and chat.pending is None:
         if not terminal.interactive:
-            raise ValueError('执行请求已保存。开始研究前请运行 plumb --configure，或通过 --contract 提供授权配置。')
+            raise ValueError(tr(
+                '执行请求已保存。开始研究前请运行 plumb --configure，或通过 --contract 提供授权配置。',
+                'Execution request saved. Run `plumb --configure` or provide `--contract` before starting research.',
+            ))
         chat.request_configuration()
     if chat.pending is None:
         return
     if not terminal.interactive:
-        raise ValueError('执行请求已保存。开始研究前请运行 plumb --configure，或通过 --contract 提供授权配置。')
-    chat._configure(terminal.ask('授权读取路径（直接回车使用当前目录）：'))
+        raise ValueError(tr(
+            '执行请求已保存。开始研究前请运行 plumb --configure，或通过 --contract 提供授权配置。',
+            'Execution request saved. Run `plumb --configure` or provide `--contract` before starting research.',
+        ))
+    chat._configure(terminal.ask(tr('授权读取路径（直接回车使用当前目录）：', 'Authorized read paths (Enter for current directory): ')))
 
 
 def _finished(chat):

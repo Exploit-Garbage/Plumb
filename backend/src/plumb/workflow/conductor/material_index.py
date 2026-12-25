@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 from plumb.kernel.environment_dispatch import dispatch_ready
+from plumb.kernel.impact_basis import _consumer_material_problem as _consumer_problem
 from plumb.kernel.product_material_index import (
     product_material_index_provenance_problem, publish_product_material_index_document,
     read_product_material_index, requires_product_material_index,
@@ -45,15 +46,6 @@ def lead_material_index_plan_problem(store, task_id, plan, *, research_stage):
     return _consumer_problem(current, consumers)
 
 
-def _consumer_problem(document, consumers):
-    if any(requires_static_analysis_baselines(work) for work in consumers):
-        if problem := static_analysis_baseline_problem(document):
-            return problem
-    if any(requires_runtime_environment(work) for work in consumers):
-        return runtime_environment_problem(document)
-    return ''
-
-
 def _plan_consumers(store, plan, research_stage):
     consumers = []
     for proposal in plan.next_work_orders:
@@ -82,32 +74,7 @@ def publish_lead_material_index(store, ids, task_id, session_id, product_id, doc
     return receipt
 
 
-def static_baseline_gap(store, task_id, *, candidate=None):
-    from plumb.kernel.format_recovery import local_format_continuation_pending
-    from plumb.kernel.port_publication import has_port_bus
-    from plumb.kernel.wait_classification import classification_dispatch_allowed
-
-    if has_port_bus(store, task_id):
-        return ''
-    candidates = ([candidate] if candidate is not None else
-                  [row.record for row in store.list_pending_work_orders(task_id)])
-    consumers = [work for work in candidates
-                 if not classification_dispatch_allowed(store, work)
-                 and not local_format_continuation_pending(store, work)
-                 and shares_history(work, store)
-                 and requires_product_material_index(work)]
-    if not consumers:
-        return ''
-    product_id = store.load_task(task_id).record.product_id
-    try:
-        current = read_product_material_index(store, product_id)
-    except (OSError, ValueError) as error:
-        return f'Existing product materials index is unreadable: {error}'
-    if current is None:
-        return 'Analysis requires a published product materials index before it can be admitted.'
-    if problem := product_material_index_provenance_problem(current, store, product_id):
-        return 'Existing product materials index provenance is invalid: ' + problem
-    return _consumer_problem(current, consumers)
+from plumb.kernel.impact_basis import static_baseline_gap
 
 
 def block_material_gap(conductor, task_id):

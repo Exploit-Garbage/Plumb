@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 import math
 import time
 
+FAST_HANDSHAKE_SECONDS = 8.0
+FULL_MATRIX_SECONDS = 90.0
+
 
 def positive_seconds(value):
     seconds = float(value)
@@ -13,15 +16,34 @@ def positive_seconds(value):
 
 
 class ObservationWindow:
-    def __init__(self, seconds=90):
-        self.seconds = seconds
+    def __init__(
+        self,
+        seconds=FAST_HANDSHAKE_SECONDS,
+        *,
+        max_seconds=None,
+        started_monotonic: float | None = None,
+        teardown_reserve_seconds: float = 0.0,
+    ):
+        effective = positive_seconds(seconds)
+        if max_seconds is not None:
+            effective = min(effective, positive_seconds(max_seconds))
+        self.seconds = effective
         self.started_at = datetime.now(timezone.utc).isoformat()
-        self.started = time.monotonic()
+        self.started = time.monotonic() if started_monotonic is None else float(started_monotonic)
+        reserve = max(0.0, min(float(teardown_reserve_seconds), effective * 0.5))
+        self.teardown_reserve_seconds = reserve
+        self.execution_budget_seconds = max(0.05, effective - reserve)
         self.cancel_requested = False
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.seconds - (time.monotonic() - self.started))
+
+    def execution_remaining_seconds(self) -> float:
+        return max(0.0, self.execution_budget_seconds - (time.monotonic() - self.started))
 
     def is_cancelled(self):
         # Elapsed time alone does not prove the executor observed a cancellation request.
-        if time.monotonic() - self.started >= self.seconds:
+        if time.monotonic() - self.started >= self.execution_budget_seconds:
             self.cancel_requested = True
         return self.cancel_requested
 

@@ -12,12 +12,14 @@ import threading
 import time
 from urllib.parse import urlsplit
 
+from plumb.executor.protocol_gateway import _read_http_body
 from plumb.executor.tool_contracts import schema_shape
 
 
 class CatalogObserver:
-    def __init__(self, upstream):
+    def __init__(self, upstream, *, observation=None):
         self.upstream = urlsplit(upstream)
+        self.observation = observation
         self.catalogs, self.errors = [], []
         self.request_shapes = []
         self.http_statuses = []
@@ -125,7 +127,7 @@ def _handler(observer):
             metric = observer.begin_request(self.path)
             try:
                 _forward_request(self, observer, metric)
-            except (OSError, http.client.HTTPException, ValueError) as error:
+            except (OSError, http.client.HTTPException, ValueError, OverflowError) as error:
                 with observer.lock:
                     metric['exception_type'] = type(error).__name__
                 observer.errors.append('Probe forwarding failed; no credentials or payload recorded.')
@@ -137,25 +139,39 @@ def _handler(observer):
 
 def _forward_request(handler, observer, metric):
     source = observer.upstream
-    body = handler.rfile.read(int(handler.headers.get('Content-Length', 0)))
+    body = _read_http_body(handler.rfile, handler.headers)
     observer.record(body)
     prefix = source.path.rstrip('/')
+    if prefix.endswith('/responses'):
+        prefix = prefix[:-len('/responses')]
     if not handler.path.startswith('/responses') or '?' in handler.path:
         with observer.lock:
             metric['request_rejected'] = True
         handler.send_error(400, 'Only the configured Responses endpoint is supported.')
         return
+    timeout_s = 30.0
+    if observer.observation is not None:
+        if hasattr(observer.observation, 'is_cancelled') and observer.observation.is_cancelled():
+            with observer.lock:
+                metric['request_rejected'] = True
+            handler.send_error(504, 'Capability observation window elapsed.')
+            return
+        if hasattr(observer.observation, 'execution_remaining_seconds'):
+            timeout_s = min(30.0, max(0.1, float(observer.observation.execution_remaining_seconds())))
+        elif hasattr(observer.observation, 'remaining_seconds'):
+            timeout_s = min(30.0, max(0.1, float(observer.observation.remaining_seconds())))
     if source.scheme == 'https':
         from plumb.adapters.documentation import _ssl_context
         connection = http.client.HTTPSConnection(
-            source.hostname, source.port, timeout=30, context=_ssl_context()
+            source.hostname, source.port, timeout=timeout_s, context=_ssl_context()
         )
     else:
-        connection = http.client.HTTPConnection(source.hostname, source.port, timeout=30)
+        connection = http.client.HTTPConnection(source.hostname, source.port, timeout=timeout_s)
     headers = {key: value for key, value in handler.headers.items()
-               if key.lower() not in ('host', 'connection', 'transfer-encoding')}
+               if key.lower() not in ('host', 'connection', 'transfer-encoding', 'content-length')}
+    target_path = f'{prefix}{handler.path}?{source.query}' if source.query else f'{prefix}{handler.path}'
     try:
-        connection.request('POST', prefix + handler.path, body, headers)
+        connection.request('POST', target_path, body, headers)
         response = connection.getresponse()
         observer.http_statuses.append(response.status)
         observer.received_headers(metric, response.status, response.getheader('Content-Encoding', 'identity'))
@@ -176,11 +192,11 @@ def _forward_request(handler, observer, metric):
 
 
 @contextmanager
-def observe_provider(upstream):
-    observer = CatalogObserver(upstream)
+def observe_provider(upstream, *, observation=None):
+    observer = CatalogObserver(upstream, observation=observation)
     server = ThreadingHTTPServer(('127.0.0.1', 0), _handler(observer))
     server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     thread.start()
     try:
         yield observer, f'http://127.0.0.1:{server.server_address[1]}'

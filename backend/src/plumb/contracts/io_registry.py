@@ -186,6 +186,7 @@ class InputSlot:
     requirement: str  # 'required' | 'optional' | 'conditional'
     cardinality: str  # 'one' | 'many'
     required_capabilities: tuple[str, ...]
+    any_of_capabilities: tuple[str, ...]
     synthesize_fan_in_index: bool
     include_globs: tuple[str, ...]
     exclude_globs: tuple[str, ...]
@@ -197,6 +198,7 @@ class InputSlot:
         requirement: str | None = None,
         cardinality: str | None = None,
         required_capabilities: tuple[str, ...] = (),
+        any_of_capabilities: tuple[str, ...] = (),
         synthesize_fan_in_index: bool = False,
         include_globs: tuple[str, ...] = (),
         exclude_globs: tuple[str, ...] = (),
@@ -213,6 +215,7 @@ class InputSlot:
         object.__setattr__(self, 'requirement', requirement)
         object.__setattr__(self, 'cardinality', cardinality)
         object.__setattr__(self, 'required_capabilities', tuple(required_capabilities))
+        object.__setattr__(self, 'any_of_capabilities', tuple(any_of_capabilities))
         object.__setattr__(self, 'synthesize_fan_in_index', bool(synthesize_fan_in_index))
         object.__setattr__(self, 'include_globs', tuple(include_globs))
         object.__setattr__(self, 'exclude_globs', tuple(exclude_globs))
@@ -420,8 +423,11 @@ def _build_registry() -> dict[str, ExpertContract]:
                     FileRule('deployment_result.json', format='json', required=True),
                     FileRule('env_state.json', format='json', required=False),
                 ),
-                emits_capabilities=('container_up', 'http_reachable', 'app_initialized',
-                                    'auth_ready', 'full_business_ready'),
+                emits_capabilities=(
+                    'container_up', 'http_reachable', 'tcp_service_reachable',
+                    'local_harness_ready', 'app_initialized', 'auth_ready',
+                    'full_business_ready',
+                ),
             ),),
             review=MACHINE_ONLY_REVIEW,
             dag_role=DAG_ROLE_SPINE,
@@ -749,7 +755,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('bypass_plans', PortType.HARDENING_BYPASS_PLAN_SET,
                           requirement='required', cardinality='many'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
-                          required_capabilities=('http_reachable',)),
+                          any_of_capabilities=('http_reachable', 'tcp_service_reachable')),
                 InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
                 InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
                 InputSlot('runtime_surface', PortType.RUNTIME_SURFACE_MAP, requirement='optional'),
@@ -780,6 +786,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('static_candidates', PortType.STATIC_CANDIDATE_BUNDLE,
                           requirement='required', cardinality='many', synthesize_fan_in_index=True),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='optional'),
+                _NOTES_OPT,
             ),
             outputs=(OutputSlot(
                 name='binary_symbols',
@@ -802,6 +809,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('static_candidates', PortType.STATIC_CANDIDATE_BUNDLE,
                           requirement='required', cardinality='many', synthesize_fan_in_index=True),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='optional'),
+                _NOTES_OPT,
             ),
             outputs=(OutputSlot(
                 name='heap_plans',
@@ -825,6 +833,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='required', cardinality='many', synthesize_fan_in_index=True),
                 InputSlot('binary_artifacts', PortType.BINARY_EXPLOIT_ARTIFACT_SET,
                           requirement='optional', cardinality='many'),
+                _NOTES_OPT,
             ),
             outputs=(OutputSlot(
                 name='forged_objects',
@@ -847,6 +856,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('static_candidates', PortType.STATIC_CANDIDATE_BUNDLE,
                           requirement='required', cardinality='many', synthesize_fan_in_index=True),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='optional'),
+                _NOTES_OPT,
             ),
             outputs=(OutputSlot(
                 name='oracle_plans',
@@ -870,6 +880,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                           requirement='required', cardinality='many', synthesize_fan_in_index=True),
                 InputSlot('binary_artifacts', PortType.BINARY_EXPLOIT_ARTIFACT_SET,
                           requirement='optional', cardinality='many'),
+                _NOTES_OPT,
             ),
             outputs=(OutputSlot(
                 name='binary_blueprints',
@@ -891,12 +902,14 @@ def _build_registry() -> dict[str, ExpertContract]:
             summary='Verify static candidates from any upstream expert against the live lab instance.',
             inputs=(
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
-                          required_capabilities=('http_reachable',)),
+                          any_of_capabilities=('http_reachable', 'tcp_service_reachable', 'local_harness_ready')),
                 InputSlot('static_candidates', PortType.STATIC_CANDIDATE_BUNDLE,
                           requirement='required', cardinality='many', synthesize_fan_in_index=True),
                 InputSlot('verified_bypasses', PortType.VERIFIED_BYPASS_SET,
                           requirement='optional', cardinality='many'),
                 InputSlot('credentials', PortType.CREDENTIAL_INVENTORY,
+                          requirement='optional', cardinality='many'),
+                InputSlot('binary_artifacts', PortType.BINARY_EXPLOIT_ARTIFACT_SET,
                           requirement='optional', cardinality='many'),
                 _NOTES_OPT,
             ),
@@ -969,7 +982,7 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('attack_chains', PortType.ATTACK_CHAIN_SET,
                           requirement='optional', cardinality='many'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
-                          required_capabilities=('http_reachable',)),
+                          any_of_capabilities=('http_reachable', 'tcp_service_reachable')),
                 InputSlot('extracted_tree', PortType.EXTRACTED_TREE, requirement='optional'),
                 InputSlot('restored_source', PortType.RESTORED_SOURCE_TREE, requirement='optional'),
                 InputSlot('route_registry', PortType.ROUTE_REGISTRY, requirement='optional'),
@@ -1033,7 +1046,9 @@ def _build_registry() -> dict[str, ExpertContract]:
                 InputSlot('attack_chains', PortType.ATTACK_CHAIN_SET,
                           requirement='required', cardinality='many'),
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='optional',
-                          required_capabilities=('http_reachable',)),
+                          any_of_capabilities=('http_reachable', 'tcp_service_reachable', 'local_harness_ready')),
+                InputSlot('binary_artifacts', PortType.BINARY_EXPLOIT_ARTIFACT_SET,
+                          requirement='optional', cardinality='many'),
                 _NOTES_OPT,
             ),
             outputs=(OutputSlot(
@@ -1118,7 +1133,7 @@ def _build_registry() -> dict[str, ExpertContract]:
             summary='Independently replay dynamic proofs and PoCs on a clean/restored target instance.',
             inputs=(
                 InputSlot('runtime_env', PortType.RUNTIME_ENV_STATE, requirement='required',
-                          required_capabilities=('http_reachable',)),
+                          any_of_capabilities=('http_reachable', 'tcp_service_reachable', 'local_harness_ready')),
                 InputSlot('dynamic_verifications', PortType.DYNAMIC_VERIFICATION_SET,
                           requirement='conditional', cardinality='many',
                           exclude_globs=('*.md', '**/*.md')),

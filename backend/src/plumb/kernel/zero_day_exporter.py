@@ -584,8 +584,14 @@ def _resolve_product_name(store, task, report_doc: dict | None) -> str:
             if isinstance(candidate, str) and candidate.strip() and candidate.strip().lower() != 'default':
                 return _sanitize_segment(candidate.strip(), fallback='unknown-product')
 
+    from plumb.kernel.store import list_task_events
+
     try:
-        events = store.list_events(task.task_id)
+        events = list_task_events(
+            store,
+            task.task_id,
+            kinds=('artifact_import', 'product_research_registered', 'dag_task_registered', 'source_bound'),
+        )
     except Exception:
         events = ()
     for ev in events:
@@ -611,8 +617,14 @@ def _resolve_product_name(store, task, report_doc: dict | None) -> str:
 
 def _resolve_product_version(store, task_id: str, report_doc: dict | None) -> str:
     """Extract version strictly in priority: `artifact_import` -> `source_bound` -> `report.json` -> `'unknown'`."""
+    from plumb.kernel.store import list_task_events
+
     try:
-        events = store.list_events(task_id)
+        events = list_task_events(
+            store,
+            task_id,
+            kinds=('artifact_import', 'product_research_registered', 'dag_task_registered', 'source_bound'),
+        )
     except Exception:
         events = ()
 

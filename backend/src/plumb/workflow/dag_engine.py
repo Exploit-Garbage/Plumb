@@ -15,6 +15,7 @@ import base64
 import csv
 import hashlib
 import json
+import re
 from typing import Sequence
 
 from plumb.contracts.environment import environment_for
@@ -31,6 +32,9 @@ from plumb.kernel.execution import execution_block_reason
 from plumb.kernel.port_bus import (
     CAP_CONTAINER_UP,
     CAP_HTTP_REACHABLE,
+    CAP_LOCAL_HARNESS_READY,
+    CAP_SOURCE_READABLE,
+    CAP_TCP_SERVICE_REACHABLE,
     PACKET_ACCEPTED,
     _effective_runtime_capabilities,
     list_packets,
@@ -41,15 +45,36 @@ from plumb.kernel.product_final_output import ProductFinalOutputError, publish_f
 from plumb.kernel.product_findings import ProductFindingsError, publish_product_findings, read_product_findings
 from plumb.kernel.records import WorkOrder
 from plumb.kernel.runtime_failures import retry_state
-from plumb.kernel.store import Stored
-from plumb.kernel.vuln_ledger import STATE_STATIC_CANDIDATE, VulnLedgerReducer
+from plumb.kernel.store import Stored, list_task_events
+from plumb.kernel.vuln_ledger import (
+    STATE_STATIC_CANDIDATE,
+    VulnLedgerReducer,
+    is_disruptive_candidate,
+)
 from plumb.persistence.provider_cooldown import COLLECTION as COOLDOWN_COLLECTION, quota_circuit_status
+from plumb.contracts.workflow_profiles import (
+    WORKFLOW_PROFILES,
+    WORKFLOW_PROFILE_ALIASES,
+    normalize_workflow_profile,
+)
 from plumb.persistence.published_reports import latest_source_report, publish_source_report
 
 FINAL_OUTPUT_EVENT = 'product_final_output'
 DAG_EPOCH_COLLECTION = 'dag_epochs'
 MAX_AUTO_VERIFY_CLONES_PER_DIGEST = 2
 DYNAMIC_PROBER_MAX_BATCH = 3
+_NON_AUTO_EXTRACT_PROFILES = frozenset({
+    'whitebox_source_audit',
+    'native_binary_firmware',
+    'live_target_fast_verify',
+    'verifier_only_blind_triage',
+})
+_SAFE_POINT_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,79}')
+_READABLE_SOURCE_SUFFIXES: dict[str, str] = {
+    '.py': 'python', '.js': 'nodejs', '.ts': 'nodejs', '.jsx': 'nodejs', '.tsx': 'nodejs',
+    '.java': 'java', '.go': 'go', '.php': 'php', '.rb': 'ruby', '.cs': 'dotnet',
+    '.c': 'c', '.cc': 'cpp', '.cpp': 'cpp', '.h': 'c', '.rs': 'rust',
+}
 
 LIMITS = [
     'simulation: research concerns only the exact authorized imported versions and scopes.',
@@ -81,21 +106,37 @@ def accepted_delivery(store, order) -> dict | None:
 
 
 def _environment_is_live_ready(store, task_id: str) -> bool:
-    """Honor host environment_state truth: never infer service_ready=True from RuntimeEnvState
-    when lab_environments marks status != 'ready' or needs_reverify=True."""
-    from plumb.contracts.deployment_policy import lead_managed
-    from plumb.contracts.environment import environment_for
+    """Fail-closed durable host readiness check.
 
+    Returns True ONLY when ``environment_for(store, task_id)`` is a non-``lead_managed`` dict with
+    ``status == 'ready'``, ``service_ready is True``, and ``not needs_reverify``.
+    """
+    env_state = environment_for(store, task_id)
+    if not isinstance(env_state, dict) or lead_managed(env_state):
+        return False
+    return (
+        env_state.get('status') == 'ready'
+        and env_state.get('service_ready') is True
+        and not env_state.get('needs_reverify')
+    )
+
+
+def _environment_blocks_runtime_packets(store, task_id: str) -> bool:
+    """Return True when durable host environment_state invalidates RuntimeEnvState packets."""
     env_state = environment_for(store, task_id)
     if isinstance(env_state, dict) and not lead_managed(env_state):
-        if env_state.get('status') != 'ready' or env_state.get('needs_reverify'):
-            return False
-    return True
+        if (
+            env_state.get('status') != 'ready'
+            or env_state.get('needs_reverify')
+            or env_state.get('service_ready') is False
+        ):
+            return True
+    return False
 
 
 def _has_ready_runtime_env(store, task_id: str) -> bool:
     """Return True when PortBus holds an accepted RuntimeEnvState packet with live readiness."""
-    if not _environment_is_live_ready(store, task_id):
+    if _environment_blocks_runtime_packets(store, task_id):
         return False
     env_pkts = list_packets(
         store, task_id, port_type=PortType.RUNTIME_ENV_STATE, allow_provisional=False,
@@ -104,20 +145,108 @@ def _has_ready_runtime_env(store, task_id: str) -> bool:
         return False
     all_active = list_packets(store, task_id, allow_provisional=False)
     caps = _effective_runtime_capabilities(all_active)
-    if {CAP_HTTP_REACHABLE, CAP_CONTAINER_UP, 'env_ready'} & caps:
+    if {CAP_HTTP_REACHABLE, CAP_TCP_SERVICE_REACHABLE, CAP_LOCAL_HARNESS_READY, CAP_CONTAINER_UP, 'env_ready'} & caps:
         return True
     return any(bool(pkt.capabilities) for pkt in env_pkts)
 
 
 def _has_prober_runtime_env(store, task_id: str) -> bool:
-    """Return True when RuntimeEnvState is ready or any non-stale RuntimeEnvState has http_reachable."""
-    if not _environment_is_live_ready(store, task_id):
+    """Return True when RuntimeEnvState is ready or any non-stale RuntimeEnvState has protocol reachability."""
+    if _environment_blocks_runtime_packets(store, task_id):
         return False
     if _has_ready_runtime_env(store, task_id):
         return True
     non_stale = list_packets(store, task_id, allow_provisional=True)
     has_env_pkt = any(p.port_type == PortType.RUNTIME_ENV_STATE.value for p in non_stale)
-    return has_env_pkt and CAP_HTTP_REACHABLE in _effective_runtime_capabilities(non_stale)
+    reach_caps = {CAP_HTTP_REACHABLE, CAP_TCP_SERVICE_REACHABLE, CAP_LOCAL_HARNESS_READY}
+    return has_env_pkt and bool(reach_caps & _effective_runtime_capabilities(non_stale))
+
+
+def _publish_json_packet(
+    store,
+    evidence,
+    ids,
+    *,
+    task_id: str,
+    payload: dict,
+    relative_path: str,
+    evidence_kind: str,
+    ref_prefix: str,
+    port_type: PortType,
+    producer_expert_id: str,
+    work_order_id: str,
+    slot_name: str,
+    capabilities: Sequence[str] = (),
+    summary_meta: dict | None = None,
+    epoch: int = 1,
+    ref_override: str = '',
+) -> dict:
+    """Serialize ``payload`` into EvidenceStore and publish an accepted ``PortPacket``."""
+    blob = (json.dumps(payload, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    ref = ref_override or (
+        ids.mint(ref_prefix) if ids is not None and hasattr(ids, 'mint') else f'{ref_prefix}-{task_id}'
+    )
+    evidence.put(task_id, ref, blob, kind=evidence_kind)
+    return publish_packet(
+        store,
+        task_id=task_id,
+        port_type=port_type,
+        producer_expert_id=producer_expert_id,
+        work_order_id=work_order_id,
+        artifacts=[{
+            'relative_path': relative_path,
+            'artifact_ref': ref,
+            'sha256': hashlib.sha256(blob).hexdigest(),
+            'bytes': len(blob),
+        }],
+        capabilities=list(capabilities),
+        summary_meta=dict(summary_meta or {}),
+        slot_name=slot_name,
+        status=PACKET_ACCEPTED,
+        epoch=epoch,
+    )
+
+
+def _create_bootstrap_work_order(
+    store,
+    ids,
+    *,
+    task_id: str,
+    expert_id: str,
+    goal: str,
+    acceptance: tuple[str, ...],
+    targets: tuple[str, ...],
+    research_stage: str,
+    decision_reason: str,
+    inputs: tuple[str, ...] = (),
+    priority: int = 0,
+) -> str:
+    """Mint, persist, and record an accepted kernel bootstrap ``WorkOrder``."""
+    wo_id = ids.mint('wo')
+    work = WorkOrder(
+        work_order_id=wo_id,
+        task_id=task_id,
+        goal=goal,
+        acceptance=acceptance,
+        expert_id=expert_id,
+        status=statuses.PENDING,
+        targets=targets,
+        operation='research',
+        priority=priority,
+        inputs=inputs,
+        research_stage=research_stage,
+    )
+    store.create_work_order(work)
+    store.append_decision(ids.mint('dec'), {
+        'by': 'kernel',
+        'task_id': task_id,
+        'disposition': 'accepted',
+        'work_order_id': wo_id,
+        'profile_id': expert_id,
+        'goal': work.goal,
+        'reason': decision_reason,
+    })
+    return wo_id
 
 
 def _delivery_observed_in_plans(store, task_id: str, delivery_id: str) -> bool:
@@ -209,6 +338,253 @@ def should_yield_auto_verify_to_0day_closure(store, task_id: str, *, now: float 
     return False
 
 
+def _inspect_local_read_roots(read_roots: Sequence[str]) -> tuple[int, list[str], list[str]]:
+    """Deterministically inspect authorized local ``read_roots`` for readable source or native binaries."""
+    from pathlib import Path
+
+    source_count = 0
+    stacks: set[str] = set()
+    binary_files: list[str] = []
+    visited = 0
+    for root_str in read_roots or ():
+        root = Path(root_str)
+        if not root.exists():
+            continue
+        candidates = [root] if root.is_file() else root.rglob('*')
+        for item in candidates:
+            if visited >= 2000:
+                break
+            if item.is_symlink() or not item.is_file():
+                continue
+            visited += 1
+            suffix = item.suffix.lower()
+            if suffix in _READABLE_SOURCE_SUFFIXES:
+                source_count += 1
+                stacks.add(_READABLE_SOURCE_SUFFIXES[suffix])
+            elif suffix in ('.elf', '.so', '.bin'):
+                stacks.add('elf')
+                binary_files.append(str(item))
+            elif suffix in ('.exe', '.dll'):
+                stacks.add('pe')
+                binary_files.append(str(item))
+            else:
+                try:
+                    with item.open('rb') as fh:
+                        magic = fh.read(4)
+                    if magic == b'\x7fELF':
+                        stacks.add('elf')
+                        binary_files.append(str(item))
+                    elif magic[:2] == b'MZ':
+                        stacks.add('pe')
+                        binary_files.append(str(item))
+                except OSError:
+                    pass
+    return source_count, sorted(stacks), binary_files[:32]
+
+
+def _seed_workflow_profile_ports(
+    *,
+    store,
+    evidence,
+    ids,
+    task,
+    workflow_profile: str,
+    manifest_body: dict,
+) -> dict:
+    """Host-verified deterministic T=0 port seeding for specialized workflow profiles.
+
+    Redlines enforced:
+      - NEVER fabricates ``service_ready=True`` without a verified live readiness receipt and
+        ``_environment_is_live_ready(store, task.task_id) == True``.
+      - External blind-triage candidates enter strictly as ``STATE_STATIC_CANDIDATE`` (never
+        ``DYNAMIC_EXISTS`` or ``achieved``).
+    """
+    seeded: dict = {'seeded_ports': []}
+    task_id = task.task_id
+
+    if workflow_profile == 'whitebox_source_audit' and task.read_roots and evidence is not None:
+        src_count, stacks, _bins = _inspect_local_read_roots(task.read_roots)
+        if src_count > 0:
+            loc_doc = {
+                'extracted_tree_path': task.read_roots[0],
+                'read_roots': list(task.read_roots),
+                'source_readable': True,
+                'readable_source_files': src_count,
+                'detected_stacks': stacks,
+            }
+            _publish_json_packet(
+                store,
+                evidence,
+                ids,
+                task_id=task_id,
+                payload=loc_doc,
+                relative_path='extraction_location.json',
+                evidence_kind='whitebox_extracted_tree',
+                ref_prefix='ext',
+                port_type=PortType.EXTRACTED_TREE,
+                producer_expert_id='host_import',
+                work_order_id='host-whitebox-seed',
+                slot_name='extracted_tree',
+                capabilities=(CAP_SOURCE_READABLE,),
+                summary_meta={
+                    'source_readable': True,
+                    'detected_stacks': stacks,
+                    'file_count': src_count,
+                },
+            )
+            seeded['seeded_ports'].append(PortType.EXTRACTED_TREE.value)
+
+    if workflow_profile == 'native_binary_firmware' and task.read_roots and evidence is not None:
+        _src_count, stacks, bin_files = _inspect_local_read_roots(task.read_roots)
+        declared_stacks = [str(s).lower() for s in (manifest_body.get('detected_stacks') or ()) if str(s).strip()]
+        merged_stacks = sorted(set(stacks) | set(declared_stacks) | ({'elf'} if bin_files and not stacks else set()))
+        if bin_files:
+            loc_doc = {
+                'extracted_tree_path': task.read_roots[0],
+                'binary_files': bin_files,
+                'source_readable': False,
+                'detected_stacks': merged_stacks,
+            }
+            _publish_json_packet(
+                store,
+                evidence,
+                ids,
+                task_id=task_id,
+                payload=loc_doc,
+                relative_path='extraction_location.json',
+                evidence_kind='binary_extracted_tree',
+                ref_prefix='ext',
+                port_type=PortType.EXTRACTED_TREE,
+                producer_expert_id='host_import',
+                work_order_id='host-binary-seed',
+                slot_name='extracted_tree',
+                summary_meta={
+                    'source_readable': False,
+                    'detected_stacks': merged_stacks,
+                    'binary_count': len(bin_files),
+                },
+            )
+            seeded['seeded_ports'].append(PortType.EXTRACTED_TREE.value)
+
+    if workflow_profile in ('live_target_fast_verify', 'verifier_only_blind_triage') and evidence is not None:
+        # Fail-closed: NEVER trust unverified manifest_body['verified_runtime_receipt'] alone!
+        # Require durable host-verified environment_state (_environment_is_live_ready == True).
+        if _environment_is_live_ready(store, task_id):
+            env_state = environment_for(store, task_id) or {}
+            verif_spec = ((env_state.get('verification') or {}).get('spec') or env_state.get('deployment_spec') or {})
+            receipt_hint = (
+                manifest_body.get('verified_runtime_receipt')
+                if isinstance(manifest_body.get('verified_runtime_receipt'), dict)
+                else {}
+            )
+            proto = str(
+                env_state.get('protocol')
+                or verif_spec.get('protocol')
+                or receipt_hint.get('protocol')
+                or 'http'
+            ).lower()
+            address = str(
+                env_state.get('server_address')
+                or verif_spec.get('url')
+                or verif_spec.get('endpoint')
+                or receipt_hint.get('server_address')
+                or receipt_hint.get('harness_path')
+                or 'http://127.0.0.1'
+            )
+            cap = (
+                CAP_TCP_SERVICE_REACHABLE if proto == 'tcp'
+                else (CAP_LOCAL_HARNESS_READY if proto in ('local', 'harness') else CAP_HTTP_REACHABLE)
+            )
+            env_doc = {
+                'server_address': address,
+                'protocol': proto,
+                'verified_by_host': True,
+            }
+            _publish_json_packet(
+                store,
+                evidence,
+                ids,
+                task_id=task_id,
+                payload=env_doc,
+                relative_path='deployment_result.json',
+                evidence_kind='verified_runtime_seed',
+                ref_prefix='env',
+                port_type=PortType.RUNTIME_ENV_STATE,
+                producer_expert_id='host_import',
+                work_order_id='host-live-verify-seed',
+                slot_name='runtime_env',
+                capabilities=(cap,),
+                summary_meta=env_doc,
+            )
+            seeded['seeded_ports'].append(PortType.RUNTIME_ENV_STATE.value)
+
+    if workflow_profile == 'verifier_only_blind_triage' and evidence is not None:
+        seed_candidates = (
+            manifest_body.get('seed_candidates')
+            if manifest_body.get('seed_candidates') is not None
+            else manifest_body.get('external_candidates')
+        )
+        if isinstance(seed_candidates, list) and seed_candidates:
+            artifacts: list[dict] = []
+            valid_points: list[str] = []
+            for idx, item in enumerate(seed_candidates):
+                if not isinstance(item, dict):
+                    continue
+                pid = str(item.get('point_id') or f'ext-{idx + 1:03d}').strip()
+                if not _SAFE_POINT_ID_RE.fullmatch(pid) or '..' in pid:
+                    raise ValueError(
+                        f'Invalid external candidate point_id {pid!r}: must match '
+                        f'{_SAFE_POINT_ID_RE.pattern!r} with no path traversal.'
+                    )
+                entry_pt = str(item.get('entry_point') or '').strip()
+                if not entry_pt:
+                    continue
+                pdoc = {
+                    'point_id': pid,
+                    'entry_point': entry_pt,
+                    'vuln_class': str(item.get('vuln_class') or 'rce'),
+                    'auth_mode': str(item.get('auth_mode') or 'anonymous'),
+                    'summary': str(item.get('summary') or f'External triage candidate {pid}'),
+                }
+                pblob = json.dumps(pdoc, ensure_ascii=False, indent=2).encode('utf-8')
+                pref = ids.mint('cand')
+                evidence.put(task_id, pref, pblob, kind='external_triage_candidate')
+                artifacts.append({
+                    'relative_path': f'points/{pid}/point.json',
+                    'artifact_ref': pref,
+                    'sha256': hashlib.sha256(pblob).hexdigest(),
+                })
+                valid_points.append(pid)
+            if artifacts:
+                publish_packet(
+                    store,
+                    task_id=task_id,
+                    port_type=PortType.STATIC_CANDIDATE_BUNDLE,
+                    producer_expert_id='host_import',
+                    work_order_id='host-blind-triage-seed',
+                    artifacts=artifacts,
+                    summary_meta={
+                        'candidate_count': len(valid_points),
+                        'candidate_point_count': len(valid_points),
+                        'point_ids': valid_points,
+                    },
+                    slot_name='static_candidates',
+                    status=PACKET_ACCEPTED,
+                    epoch=1,
+                )
+                VulnLedgerReducer.ingest_delivery(
+                    store,
+                    evidence,
+                    task_id=task_id,
+                    expert_id='host_import',
+                    delivery_id='host-blind-triage-seed',
+                    artifacts=artifacts,
+                    product_id=task.product_id,
+                )
+                seeded['seeded_ports'].append(PortType.STATIC_CANDIDATE_BUNDLE.value)
+    return seeded
+
+
 def register_dag_research(
     *,
     store,
@@ -221,6 +597,7 @@ def register_dag_research(
     has_deployment: bool = False,
     bootstrap: bool = True,
     streaming_dynamic_verification: bool | None = None,
+    workflow_profile: str | None = None,
 ) -> dict:
     """Register a Dynamic DAG research task, seed PortBus, and materialize Wave-0 bootstrap work."""
     if type(max_cycles) is not int or max_cycles < 1 or regime not in ('A', 'B', 'C', 'DAG'):
@@ -229,6 +606,8 @@ def register_dag_research(
         raise ValueError('This task already has registered research.')
 
     manifest_body = manifest or {'artifacts': [], 'inputs': [], 'simulation': True}
+    raw_profile = workflow_profile if workflow_profile is not None else manifest_body.get('workflow_profile')
+    resolved_profile = normalize_workflow_profile(raw_profile)
     pkg_artifacts = _prepare_package_blobs(evidence, task_id, manifest_body.get('artifacts', ()))
 
     task = store.load_task(task_id).record
@@ -247,6 +626,7 @@ def register_dag_research(
         'manifest': manifest_body,
         'regime': 'DAG',
         'requested_regime': regime,
+        'workflow_profile': resolved_profile,
         'max_cycles': max_cycles,
         'has_deployment': bool(has_deployment),
         'bootstrap': bool(bootstrap),
@@ -268,6 +648,14 @@ def register_dag_research(
             'max_epochs': max_cycles,
             'history': [],
         }, 0)
+    if not store.list_events(task_id, kinds=('dag_port_bus_initialized',)):
+        store.append_event(ids.mint('evt'), {
+            'kind': 'dag_port_bus_initialized',
+            'task_id': task_id,
+            'auto_extract_after_deploy': resolved_profile not in _NON_AUTO_EXTRACT_PROFILES,
+            'workflow_profile': resolved_profile,
+            'simulation': True,
+        })
 
     if pkg_artifacts:
         publish_packet(
@@ -287,8 +675,50 @@ def register_dag_research(
             epoch=1,
         )
 
+    profile_seed = _seed_workflow_profile_ports(
+        store=store,
+        evidence=evidence,
+        ids=ids,
+        task=task,
+        workflow_profile=resolved_profile,
+        manifest_body=manifest_body,
+    )
+    has_seeded_extracted = PortType.EXTRACTED_TREE.value in profile_seed['seeded_ports']
+    has_seeded_candidates = PortType.STATIC_CANDIDATE_BUNDLE.value in profile_seed['seeded_ports']
+
     bootstrapped: list[str] = []
     if bootstrap and not store.list_work_orders(task_id):
+        if has_seeded_candidates and _has_prober_runtime_env(store, task_id):
+            auto_wo = maybe_auto_dispatch_dynamic_prober(store, ids, task_id)
+            if auto_wo:
+                bootstrapped.append(auto_wo)
+                return {**reg_payload, **profile_seed, 'bootstrapped_work_orders': bootstrapped}
+        if has_seeded_extracted and resolved_profile == 'whitebox_source_audit':
+            bootstrapped.append(_create_bootstrap_work_order(
+                store,
+                ids,
+                task_id=task_id,
+                expert_id='api_extractor',
+                goal='Extract HTTP/RPC routes, auth middleware chains, and handlers into RouteRegistry from whitebox source.',
+                acceptance=('Deliver valid route_registry.csv and analysis_report.md backed by host observation evidence.',),
+                targets=task.read_roots,
+                research_stage='dag:1:bootstrap',
+                decision_reason='T=0 whitebox_source_audit bootstrap: ExtractedTree seeded directly from readable source.',
+            ))
+            return {**reg_payload, **profile_seed, 'bootstrapped_work_orders': bootstrapped}
+        if has_seeded_extracted and resolved_profile == 'native_binary_firmware':
+            bootstrapped.append(_create_bootstrap_work_order(
+                store,
+                ids,
+                task_id=task_id,
+                expert_id='vuln_mem_primitive',
+                goal='Audit unpacked native binaries for memory corruption primitives and mitigations.',
+                acceptance=('Deliver compliant static audit bundle for native binary memory primitives.',),
+                targets=task.read_roots,
+                research_stage='dag:1:bootstrap',
+                decision_reason='T=0 native_binary_firmware bootstrap: unpacked binary tree ready for primitive audit.',
+            ))
+            return {**reg_payload, **profile_seed, 'bootstrapped_work_orders': bootstrapped}
         env_state = environment_for(store, task_id)
         grant = grant_for(store, task_id) or {}
         effective_policy = (env_state or {}).get('deployment_policy') or policy_for(store, task_id)
@@ -297,10 +727,13 @@ def register_dag_research(
             and (effective_policy or {}).get('research_order') == 'deployment_first'
         )
         has_container_contract = any(
-            ev.get('kind') == 'application_authorized' for ev in store.list_events(task_id)
+            ev.get('kind') == 'application_authorized'
+            for ev in store.list_events(task_id, kinds=('application_authorized',))
         )
         runtime_ready = _has_ready_runtime_env(store, task_id) or bool(
-            env_state is not None and env_state.get('status') == 'ready'
+            env_state is not None
+            and env_state.get('status') == 'ready'
+            and not env_state.get('needs_reverify')
         )
         host_owns_deploy_first = bool(
             is_isolated_deploy_first
@@ -323,35 +756,43 @@ def register_dag_research(
         if needs_deploy_first:
             # Strict Deploy-First Gate: ONLY materialize deployment_engineer at T=0;
             # extractor is held until RuntimeEnvState is verified alive!
-            deploy_id = ids.mint('wo')
-            deploy_work = WorkOrder(
-                work_order_id=deploy_id,
+            bootstrapped.append(_create_bootstrap_work_order(
+                store,
+                ids,
                 task_id=task_id,
+                expert_id='deployment_engineer',
                 goal='全量部署目标全部随包模块与服务并完成同入口可达/登录验收，产出 RuntimeEnvState。',
                 acceptance=('Deliver truthful deployment_result.json and readiness verification.',),
-                expert_id='deployment_engineer',
-                status=statuses.PENDING,
                 targets=task.read_roots,
-                operation='research',
-                priority=0,
                 research_stage='lab:environment:deployment',
-            )
-            store.create_work_order(deploy_work)
-            store.append_decision(ids.mint('dec'), {
-                'by': 'kernel',
-                'task_id': task_id,
-                'disposition': 'accepted',
-                'work_order_id': deploy_id,
-                'profile_id': 'deployment_engineer',
-                'goal': deploy_work.goal,
-                'reason': 'T=0 strict deploy-first bootstrap: verify live target before static extraction.',
-            })
-            bootstrapped.append(deploy_id)
-        elif (pkg_artifacts or task.read_roots) and not host_owns_deploy_first:
-            extractor_id = ids.mint('wo')
-            extractor_work = WorkOrder(
-                work_order_id=extractor_id,
+                decision_reason='T=0 strict deploy-first bootstrap: verify live target before static extraction.',
+            ))
+        elif (
+            resolved_profile == 'live_target_fast_verify'
+            and PortType.RUNTIME_ENV_STATE.value in profile_seed['seeded_ports']
+            and CAP_HTTP_REACHABLE in _effective_runtime_capabilities(list_packets(store, task_id, allow_provisional=False))
+        ):
+            bootstrapped.append(_create_bootstrap_work_order(
+                store,
+                ids,
                 task_id=task_id,
+                expert_id='surface_mapper',
+                goal='Map live HTTP target functional domains and network-reachable entrypoints into RuntimeSurfaceMap.',
+                acceptance=('Deliver surface_inventory.csv and analysis_report.md backed by host observation evidence.',),
+                targets=task.read_roots,
+                research_stage='dag:1:bootstrap',
+                decision_reason='T=0 live_target_fast_verify bootstrap: verified live HTTP target ready for surface mapping.',
+            ))
+        elif (
+            (pkg_artifacts or task.read_roots)
+            and not host_owns_deploy_first
+            and resolved_profile not in _NON_AUTO_EXTRACT_PROFILES
+        ):
+            bootstrapped.append(_create_bootstrap_work_order(
+                store,
+                ids,
+                task_id=task_id,
+                expert_id='extractor',
                 goal=(
                     'Materialize read-only target backend code, configs, and dependencies '
                     'from imported packages or source trees into ExtractedTree.'
@@ -360,36 +801,35 @@ def register_dag_research(
                     'Materialize a read-only extracted_tree directory and deliver valid '
                     'extraction_location.json backed by host observation evidence.',
                 ),
-                expert_id='extractor',
-                status=statuses.PENDING,
                 targets=task.read_roots,
-                operation='research',
-                priority=0,
                 inputs=tuple(manifest_body.get('inputs', ())),
                 research_stage='dag:1:bootstrap',
-            )
-            store.create_work_order(extractor_work)
-            store.append_decision(ids.mint('dec'), {
-                'by': 'kernel',
-                'task_id': task_id,
-                'disposition': 'accepted',
-                'work_order_id': extractor_id,
-                'profile_id': 'extractor',
-                'goal': extractor_work.goal,
-                'reason': 'T=0 fast-start bootstrap: deterministic package extraction.',
-            })
-            bootstrapped.append(extractor_id)
+                decision_reason='T=0 fast-start bootstrap: deterministic package extraction.',
+            ))
 
-    return {**reg_payload, 'bootstrapped_work_orders': bootstrapped}
+    return {**reg_payload, **profile_seed, 'bootstrapped_work_orders': bootstrapped}
 
 
-def ensure_task_port_bus(store, evidence, ids, task_id: str, *, max_epochs: int = 1) -> None:
-    """Initialize ``dag_epochs``, mark PortBus active, and seed ``read_roots`` package packet."""
-    import hashlib
-    import json
+def ensure_task_port_bus(
+    store,
+    evidence,
+    ids,
+    task_id: str,
+    *,
+    max_epochs: int = 1,
+    workflow_profile: str | None = None,
+) -> None:
+    """Initialize ``dag_epochs``, mark PortBus active, and seed ``read_roots`` + profile ports."""
+    import os
 
     if store is None or not hasattr(store, '_repo'):
         return
+    raw_wp = (
+        workflow_profile
+        if workflow_profile is not None
+        else ((os.environ.get('PLUMB_WORKFLOW_PROFILE') or '').strip() or None)
+    )
+    resolved_profile = normalize_workflow_profile(raw_wp) if raw_wp else ''
     try:
         bounded_epochs = max(1, int(max_epochs or 1))
     except (TypeError, ValueError):
@@ -403,44 +843,131 @@ def ensure_task_port_bus(store, evidence, ids, task_id: str, *, max_epochs: int 
                 'history': [],
             }, 0)
         already = tx.list_events(task_id, kinds=('dag_port_bus_initialized',))
+        auto_extract_flag = resolved_profile not in _NON_AUTO_EXTRACT_PROFILES
         if not already:
             evt_id = ids.mint('evt') if ids is not None and hasattr(ids, 'mint') else f'dag-bus-{task_id}'
             tx.append_event(evt_id, {
                 'kind': 'dag_port_bus_initialized',
                 'task_id': task_id,
-                'auto_extract_after_deploy': True,
+                'auto_extract_after_deploy': auto_extract_flag,
+                **({'workflow_profile': resolved_profile} if resolved_profile else {}),
+                'simulation': True,
+            })
+        elif resolved_profile and not any(ev.get('workflow_profile') for ev in already):
+            evt_id = ids.mint('evt') if ids is not None and hasattr(ids, 'mint') else f'dag-bus-wp-{task_id}'
+            tx.append_event(evt_id, {
+                'kind': 'dag_port_bus_initialized',
+                'task_id': task_id,
+                'auto_extract_after_deploy': auto_extract_flag,
+                'workflow_profile': resolved_profile,
                 'simulation': True,
             })
     task_stored = store.load_task(task_id)
-    if task_stored is None or list_packets(store, task_id, include_inactive=True):
+    if task_stored is None:
         return
-    read_roots = tuple(task_stored.record.read_roots or ())
-    remote_target = (grant_for(store, task_id) or {}).get('remote_target')
-    if (read_roots or remote_target) and evidence is not None:
-        roots_ref = ids.mint('pkg') if ids is not None and hasattr(ids, 'mint') else f'pkg-{task_id}-roots'
-        roots_payload: dict = {'read_roots': list(read_roots)}
-        if isinstance(remote_target, dict) and remote_target:
-            roots_payload['remote_target'] = dict(remote_target)
-        roots_bytes = json.dumps(roots_payload, ensure_ascii=False, indent=2).encode('utf-8')
-        evidence.put(task_id, roots_ref, roots_bytes, kind='read_roots_manifest')
-        publish_packet(
-            store,
-            task_id=task_id,
-            port_type=PortType.PRODUCT_PACKAGE_SET,
-            producer_expert_id='host_import',
-            work_order_id='host-import',
-            artifacts=[{
-                'relative_path': 'read_roots.json',
-                'artifact_ref': roots_ref,
-                'sha256': hashlib.sha256(roots_bytes).hexdigest(),
-                'bytes': len(roots_bytes),
-            }],
-            capabilities=['packages_staged'],
-            summary_meta={'file_count': 1, 'artifact_count': 0},
-            slot_name='product_packages',
-            status=PACKET_ACCEPTED,
-            epoch=1,
+    existing_packets = list_packets(store, task_id, include_inactive=True)
+    if not existing_packets:
+        read_roots = tuple(task_stored.record.read_roots or ())
+        remote_target = (grant_for(store, task_id) or {}).get('remote_target')
+        if (read_roots or remote_target) and evidence is not None:
+            roots_ref = ids.mint('pkg') if ids is not None and hasattr(ids, 'mint') else f'pkg-{task_id}-roots'
+            roots_payload: dict = {'read_roots': list(read_roots)}
+            if isinstance(remote_target, dict) and remote_target:
+                roots_payload['remote_target'] = dict(remote_target)
+            _publish_json_packet(
+                store,
+                evidence,
+                ids,
+                task_id=task_id,
+                payload=roots_payload,
+                relative_path='read_roots.json',
+                evidence_kind='read_roots_manifest',
+                ref_prefix='pkg',
+                ref_override=roots_ref,
+                port_type=PortType.PRODUCT_PACKAGE_SET,
+                producer_expert_id='host_import',
+                work_order_id='host-import',
+                slot_name='product_packages',
+                capabilities=('packages_staged',),
+                summary_meta={'file_count': 1, 'artifact_count': 0},
+            )
+    already_profile_seeded = any(
+        pkt.work_order_id in (
+            'host-whitebox-seed',
+            'host-binary-seed',
+            'host-live-verify-seed',
+            'host-blind-triage-seed',
         )
+        for pkt in existing_packets
+    )
+    if resolved_profile and resolved_profile != 'full_closed_source_deploy' and not already_profile_seeded:
+        profile_seed = _seed_workflow_profile_ports(
+            store=store,
+            evidence=evidence,
+            ids=ids,
+            task=task_stored.record,
+            workflow_profile=resolved_profile,
+            manifest_body={'workflow_profile': resolved_profile},
+        )
+        if ids is not None and hasattr(ids, 'mint') and not store.list_work_orders(task_id):
+            seeded_ports = profile_seed['seeded_ports']
+            if (
+                resolved_profile == 'verifier_only_blind_triage'
+                and (
+                    PortType.STATIC_CANDIDATE_BUNDLE.value in seeded_ports
+                    or bool(list_packets(store, task_id, port_type=PortType.STATIC_CANDIDATE_BUNDLE, allow_provisional=False))
+                )
+                and _has_prober_runtime_env(store, task_id)
+            ):
+                maybe_auto_dispatch_dynamic_prober(store, ids, task_id)
+            elif (
+                resolved_profile == 'whitebox_source_audit'
+                and PortType.EXTRACTED_TREE.value in seeded_ports
+            ):
+                _create_bootstrap_work_order(
+                    store,
+                    ids,
+                    task_id=task_id,
+                    expert_id='api_extractor',
+                    goal='Extract HTTP/RPC routes, auth middleware chains, and handlers into RouteRegistry from whitebox source.',
+                    acceptance=('Deliver valid route_registry.csv and analysis_report.md backed by host observation evidence.',),
+                    targets=task_stored.record.read_roots,
+                    research_stage='dag:1:bootstrap',
+                    decision_reason='T=0 whitebox_source_audit bootstrap: ExtractedTree seeded directly from readable source.',
+                )
+            elif (
+                resolved_profile == 'native_binary_firmware'
+                and PortType.EXTRACTED_TREE.value in seeded_ports
+            ):
+                _create_bootstrap_work_order(
+                    store,
+                    ids,
+                    task_id=task_id,
+                    expert_id='vuln_mem_primitive',
+                    goal='Audit unpacked native binaries for memory corruption primitives and mitigations.',
+                    acceptance=('Deliver compliant static audit bundle for native binary memory primitives.',),
+                    targets=task_stored.record.read_roots,
+                    research_stage='dag:1:bootstrap',
+                    decision_reason='T=0 native_binary_firmware bootstrap: unpacked binary tree ready for primitive audit.',
+                )
+            elif (
+                resolved_profile == 'live_target_fast_verify'
+                and PortType.RUNTIME_ENV_STATE.value in seeded_ports
+                and CAP_HTTP_REACHABLE in _effective_runtime_capabilities(
+                    list_packets(store, task_id, allow_provisional=False)
+                )
+            ):
+                _create_bootstrap_work_order(
+                    store,
+                    ids,
+                    task_id=task_id,
+                    expert_id='surface_mapper',
+                    goal='Map live HTTP target functional domains and network-reachable entrypoints into RuntimeSurfaceMap.',
+                    acceptance=('Deliver surface_inventory.csv and analysis_report.md backed by host observation evidence.',),
+                    targets=task_stored.record.read_roots,
+                    research_stage='dag:1:bootstrap',
+                    decision_reason='T=0 live_target_fast_verify bootstrap: verified live HTTP target ready for surface mapping.',
+                )
 
 
 def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str | None:
@@ -450,8 +977,26 @@ def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str 
     reg = registration(store, task_id)
     if reg is not None and reg.get('bootstrap') is False:
         return None
+    reg_profile = ''
+    if isinstance(reg, dict):
+        raw_reg_wp = reg.get('workflow_profile') or (
+            reg.get('manifest', {}).get('workflow_profile')
+            if isinstance(reg.get('manifest'), dict)
+            else ''
+        )
+        if raw_reg_wp:
+            reg_profile = normalize_workflow_profile(str(raw_reg_wp))
+    if reg_profile in _NON_AUTO_EXTRACT_PROFILES:
+        return None
     bus_init_events = store.list_events(task_id, kinds=('dag_port_bus_initialized',))
-    if reg is None and not any(ev.get('auto_extract_after_deploy', True) for ev in bus_init_events):
+    if bus_init_events:
+        latest_bus = bus_init_events[-1]
+        if latest_bus.get('auto_extract_after_deploy') is False:
+            return None
+        bus_wp = latest_bus.get('workflow_profile')
+        if bus_wp and normalize_workflow_profile(str(bus_wp)) in _NON_AUTO_EXTRACT_PROFILES:
+            return None
+    elif reg is None:
         return None
     task_stored = store.load_task(task_id)
     if task_stored is None or task_stored.record.status != statuses.RUNNING:
@@ -459,6 +1004,8 @@ def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str 
     if execution_block_reason(store, task_id):
         return None
     if not _has_ready_runtime_env(store, task_id):
+        return None
+    if list_packets(store, task_id, port_type=PortType.EXTRACTED_TREE, allow_provisional=False):
         return None
 
     manifest_body = reg.get('manifest') if isinstance(reg, dict) and isinstance(reg.get('manifest'), dict) else {}
@@ -479,14 +1026,17 @@ def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str 
             return None
         if execution_block_reason(tx, task_id) or not _has_ready_runtime_env(tx, task_id):
             return None
+        if list_packets(tx, task_id, port_type=PortType.EXTRACTED_TREE, allow_provisional=False):
+            return None
         orders = [row.record for row in tx.list_work_orders(task_id)]
         if any(w.expert_id == 'extractor' and not w.exit_review_for for w in orders):
             return None
         epoch = current_dag_epoch(tx, task_id)
-        extractor_id = ids.mint('wo')
-        extractor_work = WorkOrder(
-            work_order_id=extractor_id,
+        return _create_bootstrap_work_order(
+            tx,
+            ids,
             task_id=task_id,
+            expert_id='extractor',
             goal=(
                 'Materialize read-only target backend code, configs, and dependencies '
                 'from the ready runtime environment or product packages into ExtractedTree.'
@@ -495,32 +1045,19 @@ def maybe_auto_dispatch_extractor_after_deploy(store, ids, task_id: str) -> str 
                 'Materialize a read-only extracted_tree directory and deliver valid '
                 'extraction_location.json backed by host observation evidence.',
             ),
-            expert_id='extractor',
-            status=statuses.PENDING,
             targets=fresh_task.record.read_roots,
-            operation='research',
-            priority=0,
             inputs=tuple(manifest_body.get('inputs', ())),
             research_stage=f'dag:{epoch}:auto_extract',
+            decision_reason='Deploy-first gate satisfied: auto-dispatching extractor after RuntimeEnvState readiness.',
         )
-        tx.create_work_order(extractor_work)
-        tx.append_decision(ids.mint('dec'), {
-            'by': 'kernel',
-            'task_id': task_id,
-            'disposition': 'accepted',
-            'work_order_id': extractor_id,
-            'profile_id': 'extractor',
-            'goal': extractor_work.goal,
-            'reason': 'Deploy-first gate satisfied: auto-dispatching extractor after RuntimeEnvState readiness.',
-        })
-        return extractor_id
 
 
 def is_streaming_dynamic_verification_enabled(store, task_id: str) -> bool:
     """Return True when event-driven streaming ``dynamic_prober`` auto-dispatch is active."""
     if store is None:
         return False
-    for ev in reversed(store.list_events(task_id)):
+    reg_events = list_task_events(store, task_id, kinds=('dag_task_registered', 'product_research_registered'))
+    for ev in reversed(reg_events):
         if isinstance(ev.get('streaming_dynamic_verification'), bool):
             return ev['streaming_dynamic_verification']
         manifest = ev.get('manifest')
@@ -528,7 +1065,14 @@ def is_streaming_dynamic_verification_enabled(store, task_id: str) -> bool:
             return manifest['streaming_dynamic_verification']
 
     reg = registration(store, task_id)
-    if isinstance(reg, dict) and reg.get('has_deployment') is True:
+    if isinstance(reg, dict) and (
+        reg.get('has_deployment') is True
+        or reg.get('workflow_profile') == 'verifier_only_blind_triage'
+    ):
+        return True
+
+    bus_events = list_task_events(store, task_id, kinds=('dag_port_bus_initialized',))
+    if bus_events and bus_events[-1].get('workflow_profile') == 'verifier_only_blind_triage':
         return True
 
     task_stored = store.load_task(task_id)
@@ -638,36 +1182,7 @@ def _is_non_cloneable_auto_verify_block(store, task_id: str, work) -> bool:
     return False
 
 
-_DISRUPTIVE_CANDIDATE_TOKENS = (
-    'supervisor',
-    'restart',
-    'reboot',
-    'vmoptions',
-    'jvm_arg',
-    'argv',
-    'lifecycle',
-    'daemon_reload',
-    'container_restart',
-)
-
-
-def _is_disruptive_candidate_entry(entry) -> bool:
-    """Return True if a candidate ledger entry indicates lifecycle/service-restart mutation."""
-    if entry is None:
-        return False
-    parts = [
-        str(getattr(entry, 'point_id', '') or ''),
-        str(getattr(entry, 'vuln_key', '') or ''),
-        str(getattr(entry, 'summary', '') or ''),
-    ]
-    conds = getattr(entry, 'exploitation_conditions', ()) or ()
-    if isinstance(conds, (list, tuple)):
-        parts.extend(str(c) for c in conds)
-    blocking = str(getattr(entry, 'blocking_condition', '') or '')
-    if blocking:
-        parts.append(blocking)
-    haystack = ' '.join(parts).lower()
-    return any(tok in haystack for tok in _DISRUPTIVE_CANDIDATE_TOKENS)
+_is_disruptive_candidate_entry = is_disruptive_candidate
 
 
 def maybe_auto_dispatch_dynamic_prober(
@@ -785,10 +1300,16 @@ def maybe_auto_dispatch_dynamic_prober(
                             if nk:
                                 exhausted_keys.add(nk)
 
+        from plumb.kernel.vuln_ledger import candidate_verification_priority_key
+
         entry_by_key = {e.vuln_key: e for e in unverified_tx}
         all_sorted_keys = sorted(
             dict.fromkeys(e.vuln_key for e in unverified_tx),
-            key=lambda k: (1 if _is_disruptive_candidate_entry(entry_by_key.get(k)) else 0, k),
+            key=lambda k: candidate_verification_priority_key(
+                entry_by_key.get(k),
+                k,
+                is_disruptive=_is_disruptive_candidate_entry(entry_by_key.get(k)),
+            ),
         )
         remaining_keys = [
             k for k in all_sorted_keys
@@ -938,25 +1459,22 @@ def seed_container_runtime_env(store, evidence, ids, task_id: str, deploy_result
         'status': 'ready',
         'capabilities': ['env_ready', 'http_reachable'],
     }
-    raw = (json.dumps(doc, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
-    blob_ref = ids.mint('envblob')
-    evidence.put(task_id, blob_ref, raw, kind='deployment_result')
     with store.transaction() as tx:
-        return publish_packet(
+        return _publish_json_packet(
             tx,
+            evidence,
+            ids,
             task_id=task_id,
+            payload=doc,
+            relative_path='deployment_result.json',
+            evidence_kind='deployment_result',
+            ref_prefix='envblob',
             port_type=PortType.RUNTIME_ENV_STATE,
             producer_expert_id='host_deployment',
             work_order_id='host-deployment',
-            artifacts=[{
-                'relative_path': 'deployment_result.json',
-                'artifact_ref': blob_ref,
-                'sha256': hashlib.sha256(raw).hexdigest(),
-            }],
-            capabilities=['env_ready', 'http_reachable'],
-            summary_meta={'server_address': address, 'login_verified': False},
             slot_name='runtime_env',
-            status=PACKET_ACCEPTED,
+            capabilities=('env_ready', 'http_reachable'),
+            summary_meta={'server_address': address, 'login_verified': False},
             epoch=current_dag_epoch(tx, task_id),
         )
 
@@ -1532,23 +2050,39 @@ def _active_zero_day_outputs(store, task_id: str, *, events=None) -> dict:
         else store.list_events(task_id, kinds=('zero_day_exported', 'zero_day_retracted'))
     )
     active: dict[str, dict] = {}
+    retracted: dict[str, dict] = {}
     output_root = ''
     for ev in events:
-        if ev.get('output_root'):
-            output_root = str(ev['output_root'])
+        body = (
+            ev['payload']
+            if isinstance(ev.get('payload'), dict) and not ev.get('directory_path') and not ev.get('findings')
+            else ev
+        )
+        if body.get('output_root') or ev.get('output_root'):
+            output_root = str(body.get('output_root') or ev.get('output_root'))
         kind = ev.get('kind')
         if kind == 'zero_day_exported':
-            for item in ev.get('findings') or ([ev] if ev.get('directory_path') else ()):
+            for item in body.get('findings') or ([body] if body.get('directory_path') else ()):
                 if isinstance(item, dict) and item.get('directory_path'):
-                    active[str(item['directory_path']).rstrip('/')] = dict(item)
+                    norm_dir = str(item['directory_path']).rstrip('/')
+                    active[norm_dir] = dict(item)
+                    retracted.pop(norm_dir, None)
         elif kind == 'zero_day_retracted':
-            raw_dir = str(ev.get('directory_path', '')).rstrip('/')
+            raw_dir = str(body.get('directory_path', '')).rstrip('/')
             active.pop(raw_dir, None)
+            if raw_dir:
+                retracted[raw_dir] = {
+                    'directory_path': raw_dir,
+                    'vul_name': str(body.get('vul_name') or ''),
+                    'retracted_path': str(body.get('retracted_path') or ''),
+                    'reason': str(body.get('reason') or ''),
+                }
     rows = list(active.values())
     return {
         'finding_count': len(rows),
         'output_root': output_root,
         'findings': rows,
+        'retracted': list(retracted.values()),
     }
 
 

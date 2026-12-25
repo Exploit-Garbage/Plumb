@@ -16,20 +16,34 @@ def record_text(record, task_id):
 
 
 def copy_record(text):
+    from plumb.cli.i18n import tr
+
     # OSC52 has no portable success receipt. Use a local clipboard provider whose
     # completed process acknowledges the write; remote terminals use explicit export.
     if os.environ.get('SSH_CONNECTION') or os.environ.get('SSH_TTY'):
-        raise ValueError('远程终端无法确认本机剪贴板；按 x 显式导出完整记录。')
+        raise ValueError(tr(
+            '远程终端无法确认本机剪贴板；按 x 显式导出完整记录。',
+            'Cannot confirm local clipboard over SSH; press x to export the full record.',
+        ))
     command = _clipboard_command()
     if command is None:
-        raise ValueError('当前环境没有可确认的剪贴板接口；按 x 显式导出完整记录。')
+        raise ValueError(tr(
+            '当前环境没有可确认的剪贴板接口；按 x 显式导出完整记录。',
+            'No verifiable clipboard backend found; press x to export the full record.',
+        ))
     try:
         result = subprocess.run(command, input=text.encode('utf-8'), stdout=subprocess.DEVNULL,
                                 stderr=subprocess.PIPE, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise ValueError('剪贴板未确认写入；按 x 显式导出完整记录。') from error
+        raise ValueError(tr(
+            '剪贴板未确认写入；按 x 显式导出完整记录。',
+            'Clipboard write unconfirmed; press x to export the full record.',
+        )) from error
     if result.returncode:
-        raise ValueError('剪贴板写入失败；按 x 显式导出完整记录。')
+        raise ValueError(tr(
+            '剪贴板写入失败；按 x 显式导出完整记录。',
+            'Clipboard write failed; press x to export the full record.',
+        ))
 
 
 def _clipboard_command():

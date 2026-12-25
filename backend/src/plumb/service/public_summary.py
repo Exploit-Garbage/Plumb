@@ -90,10 +90,14 @@ def _constrained_summary(store, task_id, task, blocking):
     ):
         return None
     snapshot = None
-    for event in store.list_events(task_id, kinds=('constrained_report_published', 'recovery')):
-        if event['kind'] == 'recovery' and event.get('resumed') is True:
+    for event in store.list_events(
+        task_id,
+        kinds=('constrained_report_published', 'recovery', 'task.resumed', 'task_resumed'),
+    ):
+        kind = event.get('kind')
+        if kind in ('task.resumed', 'task_resumed') or (kind == 'recovery' and event.get('resumed') is True):
             snapshot = None
-        elif event['kind'] == 'constrained_report_published':
+        elif kind == 'constrained_report_published':
             snapshot = event
     if snapshot is None:
         return None

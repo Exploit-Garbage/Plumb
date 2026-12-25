@@ -79,25 +79,41 @@ def _spine_stage(accepted_ports: set[str], environment: dict | None, research_wo
     return 'unobserved'
 
 
+def _has_own_pending_cleanup(cleanup_pending, task_id: str | None = None) -> bool:
+    """Return True only when THIS task owns unconfirmed cleanup (never for pure ``dependency_only=True``)."""
+    if not isinstance(cleanup_pending, dict):
+        return False
+    ops = cleanup_pending.get('operations') or ()
+    if task_id is not None and any(
+        isinstance(op, dict) and op.get('task_id') == task_id and op.get('cleanup_confirmed') is not True
+        for op in ops
+    ):
+        return True
+    if cleanup_pending.get('dependency_only'):
+        return False
+    if cleanup_pending.get('blocked') or cleanup_pending.get('session_ids'):
+        return True
+    for op in ops:
+        if not isinstance(op, dict):
+            continue
+        if task_id is not None and op.get('task_id') not in (None, task_id):
+            continue
+        if op.get('cleanup_confirmed') is not True:
+            return True
+    return False
+
+
 def _settlement_cleanup(store, task_id, *, execution=None, constrained=None, evidence=None) -> dict:
     has_inflight = any(
         row.record.task_id == task_id for row in store.list_inflight_sessions()
     ) if hasattr(store, 'list_inflight_sessions') else False
     cleanup_pending = (execution or {}).get('cleanup')
-    if isinstance(cleanup_pending, dict) and cleanup_pending.get('blocked'):
+    if _has_own_pending_cleanup(cleanup_pending, task_id):
         return {
             'status': 'unconfirmed',
             'cleanup_confirmed': False,
             'scope': 'recorded_execution_resources',
             'untracked_remote_applications': 'unknown',
-        }
-    if not has_inflight and isinstance(constrained, dict) and isinstance(constrained.get('cleanup'), dict):
-        cl = constrained['cleanup']
-        return {
-            'status': cl.get('status', 'unknown'),
-            'cleanup_confirmed': cl.get('cleanup_confirmed'),
-            'scope': cl.get('scope', 'recorded_execution_resources'),
-            'untracked_remote_applications': cl.get('untracked_remote_applications', 'unknown'),
         }
     if hasattr(store, '_repo'):
         from plumb.workflow.report_cleanup import recorded_cleanup
@@ -108,11 +124,33 @@ def _settlement_cleanup(store, task_id, *, execution=None, constrained=None, evi
         if has_inflight and confirmed is True:
             confirmed = None
             status = 'unknown'
+        if (
+            status == 'unknown'
+            and evidence is None
+            and not has_inflight
+            and isinstance(constrained, dict)
+            and isinstance(constrained.get('cleanup'), dict)
+        ):
+            c_cl = constrained['cleanup']
+            return {
+                'status': c_cl.get('status', 'unknown'),
+                'cleanup_confirmed': c_cl.get('cleanup_confirmed'),
+                'scope': c_cl.get('scope', 'recorded_execution_resources'),
+                'untracked_remote_applications': c_cl.get('untracked_remote_applications', 'unknown'),
+            }
         return {
             'status': status,
             'cleanup_confirmed': confirmed,
             'scope': cl['scope'],
             'untracked_remote_applications': cl['untracked_remote_applications'],
+        }
+    if not has_inflight and isinstance(constrained, dict) and isinstance(constrained.get('cleanup'), dict):
+        cl = constrained['cleanup']
+        return {
+            'status': cl.get('status', 'unknown'),
+            'cleanup_confirmed': cl.get('cleanup_confirmed'),
+            'scope': cl.get('scope', 'recorded_execution_resources'),
+            'untracked_remote_applications': cl.get('untracked_remote_applications', 'unknown'),
         }
     return {
         'status': 'unknown',
@@ -234,14 +272,24 @@ def build_task_observability(
             'status': w.status,
             'attempts': w.attempts,
         }
+    from plumb.kernel.store import list_task_events
     from plumb.kernel.work_replacement import replacements
 
     superseded = set(replacements(store, task_id)) if hasattr(store, '_repo') else set()
+    need_zd_events = not (isinstance(zero_day_outputs, dict) and isinstance(zero_day_outputs.get('retracted'), list))
+    obs_kinds = (
+        ('exploratory_wait_closed_on_goal_verified', 'zero_day_exported', 'zero_day_retracted')
+        if need_zd_events
+        else ('exploratory_wait_closed_on_goal_verified',)
+    )
+    obs_events = list_task_events(store, task_id, kinds=obs_kinds)
     closed_exploratory = {
         row['work_order_id']
-        for row in store.list_events(task_id, kinds=('exploratory_wait_closed_on_goal_verified',))
-        if isinstance(row, dict) and row.get('work_order_id')
-    } if hasattr(store, 'list_events') else set()
+        for row in obs_events
+        if isinstance(row, dict)
+        and row.get('kind') == 'exploratory_wait_closed_on_goal_verified'
+        and row.get('work_order_id')
+    }
     abnormal_cancelled_orders = [
         w.work_order_id
         for w in all_orders
@@ -274,9 +322,20 @@ def build_task_observability(
         1 for r in vuln_rows
         if r.get('state') in (STATE_NOT_REPRODUCED, STATE_REFUTED, STATE_WITHDRAWN)
     )
+    refuted_candidates = sum(
+        1 for r in vuln_rows if r.get('state') == STATE_REFUTED
+    )
     condition_blocked_candidates = sum(
         1 for r in vuln_rows if r.get('state') == STATE_CONDITION_BLOCKED
     )
+    if isinstance(zero_day_outputs, dict) and isinstance(zero_day_outputs.get('retracted'), list):
+        retracted_zero_days = len(zero_day_outputs['retracted'])
+    elif obs_events:
+        from plumb.workflow.dag_engine import _active_zero_day_outputs
+
+        retracted_zero_days = len(_active_zero_day_outputs(store, task_id, events=obs_events).get('retracted') or ())
+    else:
+        retracted_zero_days = 0
     agg_chain_pkts = [
         p for p in accepted_packets
         if p.port_type == PortType.AGGREGATED_CHAIN_SET.value
@@ -329,11 +388,13 @@ def build_task_observability(
             'static_candidates': len(vuln_rows),
             'pending_candidates': pending_candidates,
             'excluded_candidates': excluded_candidates,
+            'refuted_candidates': refuted_candidates,
             'condition_blocked_candidates': condition_blocked_candidates,
             'dynamic_confirmed': dynamic_confirmed,
             'attack_chains': attack_chains,
             'verified_pocs': verified_pocs,
             'zero_days_exported': _zero_days_exported_count(zero_day_outputs),
+            'retracted_zero_days': retracted_zero_days,
             'exhaustion_proven': exhaustion_proven,
         },
     }
@@ -463,9 +524,9 @@ def build_task_observability(
             ),
         })
 
-    cleanup_blocked = bool(
-        isinstance((execution or {}).get('cleanup'), dict)
-        and (execution or {}).get('cleanup', {}).get('blocked')
+    cleanup_blocked = (
+        _has_own_pending_cleanup((execution or {}).get('cleanup'), task_id)
+        or settlement['cleanup'].get('status') == 'unconfirmed'
     )
     unresolved_exec_failures = [
         f for f in exec_failures

@@ -1,5 +1,6 @@
 """Read-only diagnostics and consistent offline backup/restore of the rewrite store."""
 
+from contextlib import closing
 import json
 import shutil
 import sqlite3
@@ -15,15 +16,20 @@ from plumb.persistence.provider_cooldown import (
     COLLECTION as COOLDOWN_COLLECTION,
     quota_circuit_status,
 )
+from plumb.persistence.repository import sqlite_health_status
+from plumb.persistence.repository_schema import assert_writable_schema_supported
 from plumb.service.operations_restore import restored_dialogue_row
 
 
 def doctor(service):
     store = service._store
-    with store._repo._connect() as db:
+    with store._repo._connect(read_only=True) as db:
         integrity = db.execute('PRAGMA quick_check').fetchone()[0]
         schema = db.execute('PRAGMA user_version').fetchone()[0]
     inflight = [session.record.as_dict() for session in store.list_inflight_sessions()]
+    scheduling = getattr(getattr(service, '_kernel', None), 'scheduling', None)
+    max_limit = int(getattr(scheduling, 'max_inflight', 4) or 4)
+    sqlite_status = sqlite_health_status()
     tools = {name: _tool(executable) for name, executable in {
         'codex': getattr(service._kernel._executor, 'executable', 'codex'),
         'docker': 'docker', 'javap': 'javap', 'ssh': 'ssh'}.items()}
@@ -37,15 +43,21 @@ def doctor(service):
     for pid, _body, _rev in store._repo.list_collection(COOLDOWN_COLLECTION):
         if circuit := quota_circuit_status(store, pid, now):
             quota_circuits.append(circuit)
+    limitations = [
+        'No model, daemon, remote-node or executable probe was run.',
+        'ELF decompilation requires the externally provisioned licensed tool.',
+    ]
+    if sqlite_status['wal_reset_advisory']:
+        limitations.append(sqlite_status['wal_reset_advisory'])
     return {'database': str(store._repo.path), 'schema_version': schema, 'integrity': integrity,
-            'inflight': inflight, 'capacity': {'used': len(inflight), 'limit': 4}, 'tools': tools,
+            'sqlite': sqlite_status,
+            'inflight': inflight, 'capacity': {'used': len(inflight), 'limit': max_limit}, 'tools': tools,
             'static_tools': static, 'storage': storage, 'codex_home': codex_home,
             'provider_quota_circuits': quota_circuits,
             'resources': [body for _id, body, _rev in store._repo.list_collection('application_resources')
                           if not body['cleanup_confirmed']],
             'audit': [body for _id, body, _rev in store._repo.list_collection('operations_audit')],
-            'limitations': ['No model, daemon, remote-node or executable probe was run.',
-                            'ELF decompilation requires the externally provisioned licensed tool.'],
+            'limitations': limitations,
             'simulation': True}
 
 
@@ -151,9 +163,11 @@ def restore(service, backup_id, destination):
     manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
     if manifest['format'] != 'plumb-backup/v1':
         raise ValueError('Unsupported backup format; legacy databases are not migrated implicitly.')
-    destination.mkdir(parents=True, exist_ok=False)
-    database = destination / manifest['database']
-    _database_copy(source / manifest['database'], database)
+    name = manifest['database']
+    if not name or name == '..' or Path(name).name != name:
+        raise ValueError('Backup database must be a single file name.')
+    database = destination / name
+    _database_copy(source / name, database, restore_workspace=True)
     if (source / 'ids.sqlite').exists():
         _database_copy(source / 'ids.sqlite', database.with_suffix('.ids.sqlite'))
     _copy_tree(source / 'evidence', destination / 'evidence')
@@ -167,10 +181,17 @@ def restore(service, backup_id, destination):
     return result
 
 
-def _database_copy(source, destination):
-    with sqlite3.connect(f'{Path(source).resolve().as_uri()}?mode=ro', uri=True) as original:
-        with sqlite3.connect(destination) as copied:
-            original.backup(copied)
+def _database_copy(source, destination, *, restore_workspace=False):
+    with closing(sqlite3.connect(f'{Path(source).resolve().as_uri()}?mode=ro', uri=True)) as original:
+        if restore_workspace:
+            # Pin the checked snapshot through backup(). Refusing a newer backup must
+            # leave the requested destination available for a compatible restore.
+            original.execute('BEGIN')
+            assert_writable_schema_supported(original)
+            destination.parent.mkdir(parents=True, exist_ok=False)
+        with closing(sqlite3.connect(destination)) as copied:
+            with copied:
+                original.backup(copied)
 
 
 def _copy_tree(source, destination):
@@ -190,22 +211,25 @@ def _copy_tree(source, destination):
 def _freeze_restored(database):
     # The snapshot is historical state, never a new invocation. Preserve completed results while
     # freezing unfinished contracts; a copied queue cannot run merely by opening the new workspace.
-    with sqlite3.connect(database) as db:
-        rows = [(collection, key, json.loads(encoded)) for collection, key, encoded in
-                db.execute('SELECT collection,id,body FROM records').fetchall()]
-        products = {key: body['product_id'] for collection, key, body in rows
-                    if collection in ('tasks', 'conversations')}
-        for collection, key, body in rows:
-            updated = _restored_row(database, collection, body)
-            updated = restored_dialogue_row(database, collection, updated, products)
-            if updated != body:
-                db.execute('UPDATE records SET body=?,revision=revision+1 WHERE collection=? AND id=?',
-                           (json.dumps(updated), collection, key))
-            if collection == 'tasks' and body['status'] != statuses.COMPLETED:
-                decision = {'by': 'operator', 'task_id': key, 'disposition': 'stopped',
-                            'reason': 'Offline restore does not renew execution authority.'}
-                db.execute('INSERT OR IGNORE INTO records VALUES (?,?,1,?)',
-                           ('decisions', f'restore-{key}', json.dumps(decision)))
+    with closing(sqlite3.connect(database)) as db:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            assert_writable_schema_supported(db)
+            rows = [(collection, key, json.loads(encoded)) for collection, key, encoded in
+                    db.execute('SELECT collection,id,body FROM records').fetchall()]
+            products = {key: body['product_id'] for collection, key, body in rows
+                        if collection in ('tasks', 'conversations')}
+            for collection, key, body in rows:
+                updated = _restored_row(database, collection, body)
+                updated = restored_dialogue_row(database, collection, updated, products)
+                if updated != body:
+                    db.execute('UPDATE records SET body=?,revision=revision+1 WHERE collection=? AND id=?',
+                               (json.dumps(updated), collection, key))
+                if collection == 'tasks' and body['status'] != statuses.COMPLETED:
+                    decision = {'by': 'operator', 'task_id': key, 'disposition': 'stopped',
+                                'reason': 'Offline restore does not renew execution authority.'}
+                    db.execute('INSERT OR IGNORE INTO records (collection, id, revision, body) VALUES (?,?,1,?)',
+                               ('decisions', f'restore-{key}', json.dumps(decision)))
 
 
 def _restored_row(database, collection, body):

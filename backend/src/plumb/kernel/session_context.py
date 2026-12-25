@@ -54,8 +54,16 @@ def prepare_context(work, store, evidence, directory):
     if not shares_history(work, store):
         return port_preview
     index_context = prepare_product_material_index_context(work, store, directory, evidence=evidence)
+    from plumb.kernel.impact_basis import operator_notes
+    from plumb.kernel.store import list_task_events
+
+    _CONTEXT_EVENT_KINDS = (
+        'host_tool', 'product_research_registered', 'product_research_stage',
+        'goal_verification_result', 'goal_blocked', 'goal_no_action', 'recovery',
+    )
+    ctx_events = list_task_events(store, work.task_id, kinds=_CONTEXT_EVENT_KINDS)
     history = {'latest_deliveries': store.latest_deliveries_for_task(work.task_id),
-               'events': store.list_events(work.task_id), 'work_orders': store.list_work_orders(work.task_id)}
+               'events': ctx_events, 'work_orders': store.list_work_orders(work.task_id)}
     records = accepted_records(store, work.task_id, **history)
     query = ' '.join((work.goal, *work.acceptance, *work.targets))
     selected = select_records(records, query, expert_id=work.expert_id)
@@ -107,9 +115,12 @@ def shares_history(work, store):
         return False
     if work.research_stage.endswith(':challenge'):
         return False
+    from plumb.kernel.store import list_task_events
+
+    gv_events = list_task_events(store, work.task_id, kinds=('goal_verification_requested',))
     return not any(event.get('kind') == 'goal_verification_requested'
                    and event['work_order_id'] == work.work_order_id
-                   for event in store.list_events(work.task_id))
+                   for event in gv_events)
 
 
 def _write_history(root, records):
@@ -174,11 +185,18 @@ def _task_state(store, task_id, *, events=None, work_orders=None, latest_deliver
                        'acceptance': list(work.acceptance),
                        'depends_on': list(work.depends_on),
                        'latest_delivery': feedback})
+    from plumb.kernel.impact_basis import operator_notes
+    from plumb.kernel.store import list_task_events
+
+    if events is None:
+        _PROGRESS_KINDS = (
+            'product_research_registered', 'product_research_stage',
+            'goal_verification_result', 'goal_blocked', 'goal_no_action', 'recovery',
+        )
+        events = list_task_events(store, task_id, kinds=_PROGRESS_KINDS)
     return {'task_id': task_id, 'context_only': True, 'task_goal': task.goal,
             'goal_criteria': list(task.goal_criteria), 'work_orders': orders,
-            'operator_notes': [row['note'] for row in store.list_decisions(task_id)
-                               if row.get('by') == 'operator' and row.get('note')
-                               and row.get('audience') != 'lead'],
-            'progress': [row for row in (store.list_events(task_id) if events is None else events)
+            'operator_notes': operator_notes(store, task_id),
+            'progress': [row for row in events
                          if row.get('kind') in ('product_research_registered', 'product_research_stage',
                             'goal_verification_result', 'goal_blocked', 'goal_no_action', 'recovery')]}

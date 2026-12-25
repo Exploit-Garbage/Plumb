@@ -40,7 +40,7 @@ def local_correction(store, work):
 
 
 def _remote_requirement(store, requirement):
-    from plumb.workflow.prerequisites import current
+    from plumb.kernel.prerequisites import current
 
     request = store._repo.load(COLLECTION, requirement['request_id'])[0]
     if request['status'] != 'satisfied' or not current(store, request):
@@ -63,7 +63,7 @@ def local_work_available(store, task_id):
 
 
 def record_blockers(store, ids, task_id, rows, *, work_order_id=''):
-    prior = [event for event in store.list_events(task_id)
+    prior = [event for event in store.list_events(task_id, kinds=('lab_cleanup_admission_blocked',))
              if event.get('kind') == 'lab_cleanup_admission_blocked'
              and event.get('work_order_id', '') == work_order_id]
     if prior and prior[-1]['blocking_operations'] == rows:
@@ -86,8 +86,8 @@ def hold_node_candidate(store, ids, stored):
 
 
 def block_idle_task(store, ids, task_id, *, required=False, evidence=None):
-    from plumb.workflow.conductor.goal import block
     from plumb.kernel.dialogue_admission import input_wait_reason
+    from plumb.kernel.task_blocking import block_task as block
 
     if store.load_task(task_id).record.status != statuses.RUNNING:
         return ''

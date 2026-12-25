@@ -84,7 +84,7 @@ def pending_host_waits(store, task_id):
 
 
 def record_wait(store, ids, work, session_id, delivery_id, outcome):
-    from plumb.workflow.conductor.impact import work_basis
+    from plumb.kernel.impact_basis import work_basis
 
     store.append_event(ids.mint('evt'), {
         'kind': RECORDED, 'task_id': work.task_id, 'work_order_id': work.work_order_id,
@@ -152,14 +152,18 @@ def reconcile_host_waits(store, ids, task_id):
 
 
 def _current_decision(store, work, decision_id, session_id):
-    from plumb.workflow.conductor.impact import DECISION, validity_basis, work_basis
-    from plumb.workflow.conductor.plan_results import latest_plan
+    from plumb.kernel.impact_basis import (
+        DECISION,
+        impact_basis_for,
+        latest_plan,
+        validity_basis,
+        work_basis,
+    )
 
     plan = latest_plan(store, work.task_id)
     if (plan and plan['lead_session_id'] == session_id and decision_id == session_id
             and work.work_order_id in plan.get('reused_work_order_ids', ())):
         return True
-    from plumb.workflow.conductor.impact import impact_basis_for
 
     basis = impact_basis_for(work, validity_basis(store, work.task_id))
     decision = next((row for row in reversed(store.list_decisions(work.task_id, author='lead'))
@@ -173,7 +177,7 @@ def _current_decision(store, work, decision_id, session_id):
 
 def _release_allowed(store, work, request, *, inflight_work_ids=None):
     from plumb.kernel.execution import execution_block_reason
-    from plumb.workflow.conductor.impact import work_basis
+    from plumb.kernel.impact_basis import work_basis
 
     if (work.status != 'waiting' or execution_block_reason(store, work.task_id)
             or work_basis(work) != request['contract']

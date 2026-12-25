@@ -2,8 +2,11 @@
 
 import argparse
 import json
+import os
 from math import isfinite
 from pathlib import Path
+
+from plumb.contracts.workflow_profiles import WORKFLOW_PROFILE_CHOICES, normalize_workflow_profile
 
 
 COMMANDS = frozenset({
@@ -26,6 +29,9 @@ def add_research_parsers(sub):
                        help='Import an explicitly acquired source receipt; repeat for multiple receipts.')
     start.add_argument('--regime', choices=('A', 'B', 'C', 'DAG'), default='DAG')
     start.add_argument('--max-cycles', type=int, default=1)
+    start.add_argument('--profile', '--workflow-profile', dest='workflow_profile',
+                       choices=WORKFLOW_PROFILE_CHOICES, default=argparse.SUPPRESS,
+                       help='Workflow profile for research task execution.')
     start.add_argument('--deployment', help='JSON file containing the exact deployment contract.')
     start.add_argument('--authorize-execution', action='store_true',
                        help='Authorize only the supplied deployment and probe contract.')
@@ -59,6 +65,19 @@ def _add_knowledge_parsers(sub):
 
 def dispatch_research(service, args):
     if args.command == 'start-research':
+        raw_wp = getattr(args, 'workflow_profile', None)
+        if not raw_wp and (getattr(args, 'workspace', None) or os.environ.get('PLUMB_WORKSPACE')):
+            from plumb.config import resolve_workspace
+            from plumb.runtime_config import load_runtime_config
+
+            try:
+                cfg = load_runtime_config(resolve_workspace(getattr(args, 'workspace', None)))
+                raw_wp = cfg.research.get('workflow_profile') or None
+            except Exception:
+                raw_wp = None
+        if not raw_wp:
+            raw_wp = (os.environ.get('PLUMB_WORKFLOW_PROFILE') or '').strip() or None
+        workflow_profile = normalize_workflow_profile(raw_wp) if raw_wp else None
         return service.start_research(
             scope=args.scope, goal=args.goal, rounds=args.rounds, tokens=args.tokens,
             wall_clock_s=args.wall, cost_usd=args.cost, read_roots=tuple(args.read_root),
@@ -68,6 +87,7 @@ def dispatch_research(service, args):
             regime=args.regime, max_cycles=args.max_cycles,
             deployment=read_payload(args.deployment) if args.deployment else None,
             authorize_execution=args.authorize_execution,
+            **({'workflow_profile': workflow_profile} if workflow_profile else {}),
         )
     if args.command == 'scheduler-tick':
         return service.scheduler_tick()

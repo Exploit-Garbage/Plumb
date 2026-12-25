@@ -687,7 +687,10 @@ def _rework_payload_chars(feedback):
 
 
 def _exit_review_feedback(store, work):
-    rows = [row for row in store.list_events(work.task_id)
+    from plumb.kernel.store import list_task_events
+
+    settled_events = list_task_events(store, work.task_id, kinds=('expert_exit_review_settled',))
+    rows = [row for row in settled_events
             if row.get('kind') == 'expert_exit_review_settled'
             and row['work_order_id'] == work.work_order_id]
     if not rows:

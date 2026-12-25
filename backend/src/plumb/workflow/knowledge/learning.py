@@ -174,7 +174,11 @@ def _activate(repo, product_id, version, action, reason):
     prior = repo.load(ACTIVE, product_id)
     body = {'product_id': product_id, 'version': version, 'simulation': True}
     repo.save(ACTIVE, product_id, body, prior[1] if prior else 0)
-    sequence = len(repo.list_collection('learning_audit')) + 1
+    sequence = (
+        repo.count_collection('learning_audit')
+        if hasattr(repo, 'count_collection')
+        else len(repo.list_collection('learning_audit'))
+    ) + 1
     repo.save('learning_audit', f'release-{sequence}',
               {**body, 'action': action, 'reason': reason, 'previous': prior[0] if prior else None}, 0)
 

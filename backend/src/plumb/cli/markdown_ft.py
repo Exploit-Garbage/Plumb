@@ -8,9 +8,16 @@ Design invariants:
 4. Pure-stdlib fallback when optional [cli] extras (markdown-it-py / pygments / wcwidth) are absent.
 """
 
+import asyncio
+from collections import OrderedDict
+from contextlib import contextmanager
+import contextvars
+from functools import lru_cache
 import re
+import threading
 import unicodedata
 
+from plumb.cli.i18n import tr
 from plumb.cli.scrollback import display_text
 
 try:
@@ -100,6 +107,37 @@ def pad_cells(text: str, target_cells: int, *, align: str = 'left') -> str:
 def wrap_fragments(fragments: list[Fragment], width: int) -> list[FragmentLine]:
     """Word/character-wrap a single logical line of styled fragments to terminal column width."""
     limit = max(1, int(width))
+    # Fast O(N) path for single-line pure-ASCII fragments that already fit within width.
+    if fragments:
+        fast_len = 0
+        fast_ok = True
+        for _style, text in fragments:
+            if not text:
+                continue
+            if not text.isascii() or '\n' in text or '\t' in text or '\r' in text:
+                fast_ok = False
+                break
+            for ch in text:
+                if ord(ch) < 32 or ord(ch) == 127:
+                    fast_ok = False
+                    break
+            if not fast_ok:
+                break
+            fast_len += len(text)
+            if fast_len > limit:
+                fast_ok = False
+                break
+        if fast_ok:
+            merged: FragmentLine = []
+            for style, text in fragments:
+                if not text:
+                    continue
+                if merged and merged[-1][0] == style:
+                    merged[-1] = (style, merged[-1][1] + text)
+                else:
+                    merged.append((style, text))
+            return [merged]
+
     lines: list[FragmentLine] = [[]]
     col = 0
     for style, text in fragments:
@@ -140,24 +178,178 @@ def fragments_plain_text(lines: list[FragmentLine]) -> str:
 
 # ---- Syntax highlighting ----------------------------------------------------
 
-def _highlight_code_line(line: str, lang: str) -> FragmentLine:
-    if _pygments_lex is None or not lang:
-        return [('class:surface.code', line)]
+_MD_PARSER_SINGLETON = None
+_MD_PARSER_CLS = None
+
+
+def _get_markdown_parser():
+    global _MD_PARSER_SINGLETON, _MD_PARSER_CLS
+    if _MarkdownIt is None:
+        return None
+    if _MD_PARSER_SINGLETON is None or _MD_PARSER_CLS is not _MarkdownIt:
+        md = _MarkdownIt('commonmark')
+        try:
+            md.enable('strikethrough')
+        except Exception:
+            pass
+        _MD_PARSER_SINGLETON = md
+        _MD_PARSER_CLS = _MarkdownIt
+    return _MD_PARSER_SINGLETON
+
+
+@lru_cache(maxsize=64)
+def _cached_lexer(lang: str):
+    if _get_lexer_by_name is None or not lang:
+        return None
     try:
-        lexer = _get_lexer_by_name(lang, stripnl=False)
+        return _get_lexer_by_name(lang, stripnl=False)
     except Exception:
-        return [('class:surface.code', line)]
-    result: FragmentLine = []
-    for ttype, value in _pygments_lex(line, lexer):
-        clean = value.rstrip('\r\n')
-        if not clean:
+        return None
+
+
+_MD_CACHE_LOCK = threading.Lock()
+_MD_RENDER_CACHE: OrderedDict[tuple[int, str], list[FragmentLine]] = OrderedDict()
+_MD_RENDER_CACHE_MAX = 128
+_MD_RENDER_CACHE_MAX_CHARS = 262_144
+_CODE_BLOCK_CACHE: OrderedDict[tuple[str, str], list[FragmentLine]] = OrderedDict()
+_CODE_BLOCK_CACHE_MAX = 64
+_EVENT_LOOP_SYNC_HIGHLIGHT_MAX_LINES = 80
+_EVENT_LOOP_SYNC_HIGHLIGHT_MAX_CHARS = 3_000
+_EVENT_LOOP_SYNC_MARKDOWN_MAX_CHARS = 8_192
+_PREWARM_MIN_CHARS = 1_600
+_PREWARM_FENCE_MIN_LINES = 40
+_FRAME_PRERENDERED_MD: contextvars.ContextVar[dict[tuple[int, str], list[FragmentLine]] | None] = (
+    contextvars.ContextVar('_FRAME_PRERENDERED_MD', default=None)
+)
+
+
+@contextmanager
+def bind_prerendered_markdown(mapping: dict[tuple[int, str], list[FragmentLine]] | None):
+    """Bind frame-scoped worker-prerendered Markdown (including >262KB blocks) during scrollback flush."""
+    token = _FRAME_PRERENDERED_MD.set(mapping)
+    try:
+        yield
+    finally:
+        _FRAME_PRERENDERED_MD.reset(token)
+
+
+def _in_asyncio_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _clone_fragment_lines(lines: list[FragmentLine]) -> list[FragmentLine]:
+    return [list(line) for line in lines]
+
+
+def needs_async_markdown_prewarm(text: str, width: int = 80) -> bool:
+    """Return True when ``text`` is large enough that Pygments/Markdown should run on a worker thread."""
+    clean = display_text(text or '')
+    if not clean.strip():
+        return False
+    limit = max(8, int(width))
+    if len(clean) <= _MD_RENDER_CACHE_MAX_CHARS:
+        with _MD_CACHE_LOCK:
+            if (limit, clean) in _MD_RENDER_CACHE:
+                return False
+    if len(clean) > _PREWARM_MIN_CHARS:
+        return True
+    if ('```' in clean or '~~~' in clean) and clean.count('\n') > _PREWARM_FENCE_MIN_LINES:
+        return True
+    return False
+
+
+def prewarm_markdown_blocks(
+    items: list[str] | tuple[str, ...],
+    width: int = 80,
+) -> dict[tuple[int, str], list[FragmentLine]]:
+    """Pre-render heavy Markdown/Pygments blocks off the asyncio loop thread.
+
+    Returns a frame-local dictionary holding ALL rendered blocks (including payloads exceeding
+    ``_MD_RENDER_CACHE_MAX_CHARS`` or ``_MD_RENDER_CACHE_MAX``) while still populating the bounded
+    persistent LRU cache for normal-sized blocks.
+    """
+    limit = max(8, int(width))
+    out: dict[tuple[int, str], list[FragmentLine]] = {}
+    for raw in items:
+        clean = display_text(raw or '')
+        if not clean.strip():
+            continue
+        key = (limit, clean)
+        if key in out:
+            continue
+        if len(clean) <= _MD_RENDER_CACHE_MAX_CHARS:
+            with _MD_CACHE_LOCK:
+                cached = _MD_RENDER_CACHE.get(key)
+                if cached is not None:
+                    _MD_RENDER_CACHE.move_to_end(key)
+                    out[key] = _clone_fragment_lines(cached)
+                    continue
+        rendered = _render_markdown_lines_uncached(clean, limit)
+        out[key] = _clone_fragment_lines(rendered)
+        if len(clean) <= _MD_RENDER_CACHE_MAX_CHARS:
+            with _MD_CACHE_LOCK:
+                _MD_RENDER_CACHE[key] = _clone_fragment_lines(rendered)
+                _MD_RENDER_CACHE.move_to_end(key)
+                while len(_MD_RENDER_CACHE) > _MD_RENDER_CACHE_MAX:
+                    _MD_RENDER_CACHE.popitem(last=False)
+    return out
+
+
+def prewarm_markdown_cache(items: list[str] | tuple[str, ...], width: int = 80) -> None:
+    """Pre-render heavy Markdown/Pygments blocks off the asyncio loop thread into the bounded LRU."""
+    prewarm_markdown_blocks(items, width=width)
+
+
+def _highlight_code_block_lines(raw_lines: list[str], lang: str) -> list[FragmentLine]:
+    if _pygments_lex is None or not lang:
+        return [[('class:surface.code', display_text(line))] for line in raw_lines]
+    lexer = _cached_lexer(lang)
+    if lexer is None:
+        return [[('class:surface.code', display_text(line))] for line in raw_lines]
+    joined = '\n'.join(display_text(line) for line in raw_lines)
+    cache_key = (lang, joined)
+    if len(joined) <= _MD_RENDER_CACHE_MAX_CHARS:
+        with _MD_CACHE_LOCK:
+            cached = _CODE_BLOCK_CACHE.get(cache_key)
+            if cached is not None:
+                _CODE_BLOCK_CACHE.move_to_end(cache_key)
+                return _clone_fragment_lines(cached)
+    # Circuit breaker: never run heavy synchronous Pygments lexing directly on the asyncio loop thread.
+    if _in_asyncio_event_loop() and (
+        len(raw_lines) > _EVENT_LOOP_SYNC_HIGHLIGHT_MAX_LINES
+        or len(joined) > _EVENT_LOOP_SYNC_HIGHLIGHT_MAX_CHARS
+    ):
+        return [[('class:surface.code', display_text(line))] for line in raw_lines]
+    lines: list[FragmentLine] = [[]]
+    for ttype, value in _pygments_lex(joined, lexer):
+        if not value:
             continue
         style = _pyg_style(ttype)
-        if result and result[-1][0] == style:
-            result[-1] = (style, result[-1][1] + clean)
-        else:
-            result.append((style, clean))
-    return result or [('class:surface.code', '')]
+        parts = value.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+        for idx, chunk in enumerate(parts):
+            if idx > 0:
+                lines.append([])
+            if chunk:
+                cur = lines[-1]
+                if cur and cur[-1][0] == style:
+                    cur[-1] = (style, cur[-1][1] + chunk)
+                else:
+                    cur.append((style, chunk))
+    # Trim trailing empty line added by Pygments lexer newline normalization when exceeding raw_lines
+    while len(lines) > len(raw_lines) and not lines[-1]:
+        lines.pop()
+    result = [line or [('class:surface.code', '')] for line in lines]
+    if len(joined) <= _MD_RENDER_CACHE_MAX_CHARS:
+        with _MD_CACHE_LOCK:
+            _CODE_BLOCK_CACHE[cache_key] = _clone_fragment_lines(result)
+            _CODE_BLOCK_CACHE.move_to_end(cache_key)
+            while len(_CODE_BLOCK_CACHE) > _CODE_BLOCK_CACHE_MAX:
+                _CODE_BLOCK_CACHE.popitem(last=False)
+    return result
 
 
 def _pyg_style(ttype) -> str:
@@ -218,24 +410,18 @@ def _render_code_block(code: str, lang: str, width: int) -> list[FragmentLine]:
         ('class:surface.rule', '─' * top_fill),
     ]]
     raw_lines = code.rstrip('\n').splitlines() or ['']
-    for raw in raw_lines:
-        clean = display_text(raw)
-        highlighted = _highlight_code_line(clean, lang)
+    for highlighted in _highlight_code_block_lines(raw_lines, lang):
         wrapped = wrap_fragments(highlighted, limit)
         for wline in wrapped:
-            # Pad background tint cleanly across width? Keep pure content without trailing noise
-            # so multi-line selection has zero stray characters or broken lines.
             lines.append(wline)
     lines.append([('class:surface.rule', '─' * limit)])
     return lines
 
 
 def _render_with_markdown_it(text: str, width: int) -> list[FragmentLine]:
-    md = _MarkdownIt('commonmark')
-    try:
-        md.enable('strikethrough')
-    except Exception:
-        pass
+    md = _get_markdown_parser()
+    if md is None:
+        return []
     tokens = md.parse(text)
     lines: list[FragmentLine] = []
     idx = 0
@@ -312,10 +498,6 @@ def _render_with_markdown_it(text: str, width: int) -> list[FragmentLine]:
     return lines or [[]]
 
 
-def _extract_inline_plain(tok) -> str:
-    return display_text(tok.content or '')
-
-
 def _render_inline_children(tok, base_style: str) -> FragmentLine:
     children = tok.children or ()
     if not children:
@@ -343,9 +525,9 @@ def _render_inline_children(tok, base_style: str) -> FragmentLine:
         elif ct == 'code_inline':
             out.append(('class:md.code.inline', display_text(child.content)))
         elif ct == 'image':
-            alt = display_text(child.content or '') or '图片'
+            alt = display_text(child.content or '') or tr('图片', 'image')
             src = display_text(child.attrGet('src') or '')
-            out.append(('class:md.link', f'[图片: {alt}]'))
+            out.append(('class:md.link', tr(f'[图片: {alt}]', f'[Image: {alt}]')))
             if src:
                 out.append(('class:text.muted', f' ({src})'))
         elif ct in ('softbreak', 'hardbreak'):
@@ -419,15 +601,79 @@ def _render_stdlib_fallback(text: str, width: int) -> list[FragmentLine]:
     return lines or [[]]
 
 
+def _render_markdown_lines_uncached(clean: str, limit: int) -> list[FragmentLine]:
+    if _MarkdownIt is not None:
+        return _render_with_markdown_it(clean, limit)
+    return _render_stdlib_fallback(clean, limit)
+
+
+def _render_fast_plain_lines(clean: str, limit: int) -> list[FragmentLine]:
+    """O(N) non-blocking plain-text fallback when an uncached >8KB block hits the asyncio loop."""
+    lines: list[FragmentLine] = []
+    in_fence = False
+    fence_char = ''
+    step = max(8, int(limit))
+    for raw_line in clean.splitlines():
+        stripped = raw_line.strip()
+        if not in_fence and (stripped.startswith('```') or stripped.startswith('~~~')):
+            in_fence = True
+            fence_char = stripped[:3]
+            lang = stripped[3:].strip()
+            rule = f'── {lang} ' + '─' * max(2, step - len(lang) - 5) if lang else '─' * step
+            lines.append([('class:text.subtle', clip_cells(rule, step))])
+            continue
+        if in_fence and stripped.startswith(fence_char) and stripped.strip(fence_char[0]) == '':
+            in_fence = False
+            fence_char = ''
+            lines.append([('class:text.subtle', '─' * step)])
+            continue
+        style = 'class:surface.code' if in_fence else 'class:text.primary'
+        if not raw_line:
+            lines.append([])
+            continue
+        if raw_line.isascii():
+            for pos in range(0, len(raw_line), step):
+                lines.append([(style, raw_line[pos:pos + step])])
+        else:
+            lines.extend(wrap_fragments([(style, raw_line)], step))
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines or [[]]
+
+
 def render_markdown_lines(text: str, width: int = 80) -> list[FragmentLine]:
     """Render Markdown directly into styled FormattedText lines without Rich->ANSI roundtrips."""
     clean = display_text(text or '')
     if not clean.strip():
         return [[]]
     limit = max(8, int(width))
-    if _MarkdownIt is not None:
-        return _render_with_markdown_it(clean, limit)
-    return _render_stdlib_fallback(clean, limit)
+    key = (limit, clean)
+    frame_map = _FRAME_PRERENDERED_MD.get()
+    if frame_map is not None:
+        prerendered = frame_map.get(key)
+        if prerendered is not None:
+            return _clone_fragment_lines(prerendered)
+    if len(clean) <= _MD_RENDER_CACHE_MAX_CHARS:
+        with _MD_CACHE_LOCK:
+            cached = _MD_RENDER_CACHE.get(key)
+            if cached is not None:
+                _MD_RENDER_CACHE.move_to_end(key)
+                return _clone_fragment_lines(cached)
+    if _in_asyncio_event_loop() and len(clean) > _EVENT_LOOP_SYNC_MARKDOWN_MAX_CHARS:
+        return _render_fast_plain_lines(clean, limit)
+    rendered = _render_markdown_lines_uncached(clean, limit)
+    # Only cache when not running under the event-loop sync-highlight fallback for huge code blocks.
+    if len(clean) <= _MD_RENDER_CACHE_MAX_CHARS and not (
+        _in_asyncio_event_loop()
+        and ('```' in clean or '~~~' in clean)
+        and (len(clean) > _EVENT_LOOP_SYNC_HIGHLIGHT_MAX_CHARS or clean.count('\n') > _EVENT_LOOP_SYNC_HIGHLIGHT_MAX_LINES)
+    ):
+        with _MD_CACHE_LOCK:
+            _MD_RENDER_CACHE[key] = _clone_fragment_lines(rendered)
+            _MD_RENDER_CACHE.move_to_end(key)
+            while len(_MD_RENDER_CACHE) > _MD_RENDER_CACHE_MAX:
+                _MD_RENDER_CACHE.popitem(last=False)
+    return rendered
 
 
 def render_markdown_fragments(text: str, width: int = 80) -> list[Fragment]:

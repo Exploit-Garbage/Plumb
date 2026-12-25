@@ -1,6 +1,7 @@
 """Task-bound host tools. Credentials never enter the model's workspace or arguments."""
 
 import json
+import stat
 import time
 from contextlib import contextmanager
 from dataclasses import replace
@@ -91,6 +92,51 @@ class HostTools:
                     pass
         return dict(in_mem) if isinstance(in_mem, dict) else {}
 
+    def _verified_tools_for_node(self, task_id, node_id):
+        _ = task_id
+        configured = self._trusted_tools_for_node(node_id)
+        if not configured:
+            return []
+        open_transport = getattr(self.lab, '_open_transport', None)
+        resolve_node = getattr(self.config, 'compute_node', None)
+        if not callable(open_transport) or not callable(resolve_node):
+            return sorted(configured.keys())
+        try:
+            node = resolve_node(node_id)
+        except Exception:
+            return sorted(configured.keys())
+        if node is None:
+            return sorted(configured.keys())
+        verified: list[str] = []
+        transport_opened = False
+        try:
+            with open_transport(node) as transport:
+                transport_opened = True
+                for name, spec in sorted(configured.items()):
+                    tool_path = spec.get('path') if isinstance(spec, dict) else None
+                    if not isinstance(tool_path, str) or not tool_path.startswith('/'):
+                        continue
+                    try:
+                        res = transport.inspect(tool_path)
+                    except Exception:
+                        # Isolate per-tool probe failure so earlier confirmed-missing tools never become available.
+                        continue
+                    if isinstance(res, dict):
+                        if res.get('status') not in (None, 'succeeded'):
+                            continue
+                        insp = res.get('inspection')
+                        mode = insp.get('mode') if isinstance(insp, dict) else res.get('mode')
+                    else:
+                        mode = getattr(res, 'st_mode', None)
+                    if isinstance(mode, int) and not stat.S_ISREG(mode):
+                        continue
+                    verified.append(name)
+        except Exception:
+            if not transport_opened:
+                # Offline/mocked unit-test node where live transport is not openable: keep configured keys
+                return sorted(configured.keys())
+        return verified
+
     def validate_start(self, goal, *, lab_observation=None):
         if lab_observation is not None:
             from plumb.service.observation_binding import validate_binding
@@ -158,7 +204,7 @@ class HostTools:
             grant.update(
                 environment_workflow=True,
                 deployment_policy=policy_from_config(self.config.research.get('deployment')),
-                configured_preparation_tools=sorted(self._trusted_tools_for_node(node['node_id']).keys()),
+                configured_preparation_tools=self._verified_tools_for_node(task_id, node['node_id']),
             )
         if target is not None:
             grant['remote_target'] = target

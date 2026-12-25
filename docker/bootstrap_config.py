@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Turnkey workspace config & SSH host-key bootstrap for the Plumb control-plane container.
 
-Users only need to provide:
-  - Model endpoint & key: PLUMB_MODEL_BASE_URL, PLUMB_MODEL_API_KEY (+ optional PLUMB_MODEL_NAME)
-  - Lab host & auth:      PLUMB_LAB_HOST, PLUMB_LAB_PASSWORD (or PLUMB_LAB_KEY_FILE)
-                          (+ optional PLUMB_LAB_USER, PLUMB_LAB_PORT, PLUMB_LAB_PRODUCT_DIR,
-                           PLUMB_LAB_REMOTE_ROOT)
-
-Generates or updates <PLUMB_WORKSPACE>/plumb.json cleanly without echoing secrets, and
-performs Trust-On-First-Use (TOFU) SSH host-key pinning persisted under
-<PLUMB_WORKSPACE>/.ssh/known_hosts so Paramiko's RejectPolicy works out of the box across
-ephemeral `docker run --rm` invocations while still enforcing real host-key verification.
+Supports:
+  - Cloud / local / LAN model endpoints (PLUMB_MODEL_BASE_URL, optional PLUMB_MODEL_API_KEY,
+    PLUMB_MODEL_NAME, PLUMB_MODEL_PROTOCOL, PLUMB_MODEL_ALLOW_INSECURE_HTTP)
+  - Optional workflow profile (PLUMB_WORKFLOW_PROFILE)
+  - Local-only / Ollama quickstarts (no SSH host/password required)
+  - Docker lab sandboxes (PLUMB_LAB_TRANSPORT=docker, optional PLUMB_LAB_CONTAINER)
+  - External SSH lab VMs (PLUMB_LAB_HOST + PLUMB_LAB_PASSWORD / PLUMB_LAB_KEY_FILE / mounted ~/.ssh key)
 """
 
 from __future__ import annotations
@@ -21,16 +18,42 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 TEMPLATE_PATH = pathlib.Path("/app/plumb.example.json")
 ROOT_SSH_DIR = pathlib.Path("/root/.ssh")
 ROOT_KNOWN_HOSTS = ROOT_SSH_DIR / "known_hosts"
 PLACEHOLDER_HOSTS = {"", "192.0.2.10", "192.0.2.1", "example.com", "YOUR_LAB_HOST"}
+WORKFLOW_PROFILE_ALIASES = {
+    "full_deep_audit": "full_closed_source_deploy",
+    "web_blackbox_fast": "live_target_fast_verify",
+}
 
 
 def _env(name: str, default: str = "") -> str:
     return (os.environ.get(name) or default).strip()
+
+
+def _parse_int_env(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+        return value if value >= minimum else default
+    except ValueError:
+        return default
+
+
+def _infer_protocol(base_url: str, model_name: str = "") -> str:
+    low = (base_url or "").strip().lower()
+    low_model = (model_name or "").strip().lower()
+    if "anthropic" in low or (low_model.startswith("claude") and "openai" not in low):
+        return "anthropic_messages"
+    if any(marker in low for marker in ("deepseek", "ollama", "vllm", "lmstudio", "sglang", ":11434", ":8000", ":1234")):
+        return "chat_completions"
+    return "responses"
 
 
 def _known_host_present(known_hosts: pathlib.Path, host: str, port: int) -> bool:
@@ -46,36 +69,52 @@ def _known_host_present(known_hosts: pathlib.Path, host: str, port: int) -> bool
     return res.returncode == 0
 
 
-def _can_write_root_known_hosts() -> bool:
-    if ROOT_KNOWN_HOSTS.exists():
-        return os.access(ROOT_KNOWN_HOSTS, os.W_OK)
-    return os.access(ROOT_SSH_DIR, os.W_OK)
+def _root_ssh_dir() -> pathlib.Path:
+    return pathlib.Path(os.environ.get("HOME") or "/root") / ".ssh"
+
+
+def _can_write_root_known_hosts(ssh_dir: pathlib.Path, known_hosts: pathlib.Path) -> bool:
+    if known_hosts.exists():
+        return os.access(known_hosts, os.W_OK)
+    return os.access(ssh_dir, os.W_OK)
 
 
 def _sync_known_hosts(ws: pathlib.Path, cfg: dict) -> None:
-    """Restore persisted workspace known_hosts and TOFU-pin any new configured lab nodes."""
-    ROOT_SSH_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(ROOT_SSH_DIR, 0o700)
+    """Restore persisted workspace known_hosts and TOFU-pin any new configured SSH lab nodes."""
+    ssh_dir = _root_ssh_dir()
+    known_hosts = ssh_dir / "known_hosts"
+    try:
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(ssh_dir, 0o700)
+    except OSError:
+        pass
 
     ws_ssh_dir = ws / ".ssh"
     ws_known_hosts = ws_ssh_dir / "known_hosts"
 
-    # If operator mounted /root/.ssh/known_hosts read-only, respect it untouched.
-    root_writable = _can_write_root_known_hosts()
-    if root_writable and ws_known_hosts.is_file() and not ROOT_KNOWN_HOSTS.exists():
-        shutil.copy2(ws_known_hosts, ROOT_KNOWN_HOSTS)
-        os.chmod(ROOT_KNOWN_HOSTS, 0o600)
+    root_writable = _can_write_root_known_hosts(ssh_dir, known_hosts)
+    if root_writable and ws_known_hosts.is_file() and not known_hosts.exists():
+        try:
+            shutil.copy2(ws_known_hosts, known_hosts)
+            os.chmod(known_hosts, 0o600)
+        except OSError:
+            pass
 
     if _env("PLUMB_LAB_AUTO_KEYSCAN", "1") == "0":
         return
 
-    nodes = (cfg.get("compute") or {}).get("nodes") or {}
+    compute = cfg.get("compute") or {}
+    if not compute.get("default"):
+        return
+    nodes = compute.get("nodes") or {}
     if not isinstance(nodes, dict):
         return
 
     added_lines: list[str] = []
     for node in nodes.values():
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or node.get("transport", "ssh") != "ssh":
+            continue
+        if not node.get("authorized"):
             continue
         host = str(node.get("host") or "").strip()
         if not host or host in PLACEHOLDER_HOSTS:
@@ -84,15 +123,17 @@ def _sync_known_hosts(ws: pathlib.Path, cfg: dict) -> None:
             port = int(node.get("port") or 22)
         except (TypeError, ValueError):
             port = 22
-        if _known_host_present(ROOT_KNOWN_HOSTS, host, port):
+        if _known_host_present(known_hosts, host, port):
             continue
         if _known_host_present(ws_known_hosts, host, port):
             if root_writable:
-                shutil.copy2(ws_known_hosts, ROOT_KNOWN_HOSTS)
-                os.chmod(ROOT_KNOWN_HOSTS, 0o600)
+                try:
+                    shutil.copy2(ws_known_hosts, known_hosts)
+                    os.chmod(known_hosts, 0o600)
+                except OSError:
+                    pass
             continue
 
-        # Trust-On-First-Use scan; fail softly so offline/CI checks still succeed.
         try:
             res = subprocess.run(
                 ["ssh-keyscan", "-T", "5", "-p", str(port), host],
@@ -119,44 +160,66 @@ def _sync_known_hosts(ws: pathlib.Path, cfg: dict) -> None:
             fh.write(blob)
         os.chmod(ws_known_hosts, 0o600)
         if root_writable:
-            with ROOT_KNOWN_HOSTS.open("a", encoding="utf-8") as fh:
-                fh.write(blob)
-            os.chmod(ROOT_KNOWN_HOSTS, 0o600)
+            try:
+                with known_hosts.open("a", encoding="utf-8") as fh:
+                    fh.write(blob)
+                os.chmod(known_hosts, 0o600)
+            except OSError:
+                pass
 
 
-def main() -> int:
+def main(template_path: pathlib.Path | None = None) -> int:
     ws = pathlib.Path(_env("PLUMB_WORKSPACE", "/workspace"))
     ws.mkdir(parents=True, exist_ok=True)
     cfg_path = ws / "plumb.json"
+    tpl_path = template_path or TEMPLATE_PATH
 
     force_init = "--init-only" in sys.argv
     if cfg_path.is_file():
         cfg = json.loads(cfg_path.read_text("utf-8"))
         created = False
     else:
-        cfg = json.loads(TEMPLATE_PATH.read_text("utf-8"))
+        cfg = json.loads(tpl_path.read_text("utf-8"))
         created = True
 
     changed = created
 
-    # 1. Model provider configuration (endpoint + model + env-referenced API key)
+    # Clean empty template placeholder password so local-only / keyless runs never trip Secret("")
+    tpl_lab = ((cfg.get("compute") or {}).get("nodes") or {}).get("lab")
+    if isinstance(tpl_lab, dict) and tpl_lab.get("auth") == {"password": ""}:
+        tpl_lab.pop("auth", None)
+        changed = True
+
+    # 1. Model provider configuration
     base_url = _env("PLUMB_MODEL_BASE_URL")
     model_name = _env("PLUMB_MODEL_NAME")
-    if base_url or model_name:
+    allow_http_raw = _env("PLUMB_MODEL_ALLOW_INSECURE_HTTP").lower()
+    if base_url or model_name or allow_http_raw:
         models = cfg.setdefault("models", {})
         providers = models.setdefault("providers", {})
         providers.setdefault("official", {})
         custom = providers.setdefault("custom", {})
-        custom["protocol"] = _env("PLUMB_MODEL_PROTOCOL", "responses")
+        explicit_proto = _env("PLUMB_MODEL_PROTOCOL")
+        if explicit_proto:
+            custom["protocol"] = explicit_proto
+        elif base_url:
+            inferred = _infer_protocol(base_url, model_name)
+            custom["protocol"] = inferred if inferred != "responses" else (custom.get("protocol") or "responses")
+        else:
+            custom["protocol"] = custom.get("protocol") or "responses"
         if base_url:
             custom["base_url"] = base_url
+        if allow_http_raw in ("1", "true", "yes"):
+            custom["allow_insecure_http"] = True
+        elif allow_http_raw in ("0", "false", "no"):
+            custom["allow_insecure_http"] = False
         if model_name:
             custom["model"] = model_name
         elif not custom.get("model") or custom.get("model") == "YOUR_MODEL_NAME":
             custom["model"] = "deepseek-chat" if "deepseek" in base_url.lower() else "gpt-5.3-codex"
         custom["api_key_env"] = "PLUMB_MODEL_API_KEY"
         custom["api_key"] = {"env": "PLUMB_MODEL_API_KEY"}
-        custom.setdefault("max_inflight", int(_env("PLUMB_MODEL_MAX_INFLIGHT", "8")))
+        custom.setdefault("max_inflight", _parse_int_env("PLUMB_MODEL_MAX_INFLIGHT", 8))
         models["default"] = "custom"
         models.setdefault(
             "app_server",
@@ -164,17 +227,28 @@ def main() -> int:
         )
         changed = True
 
-    # 2. Authorized external SSH lab node configuration (host + password or key file)
+    # 2. Optional workflow profile
+    workflow_profile = _env("PLUMB_WORKFLOW_PROFILE")
+    if workflow_profile:
+        workflow_profile = WORKFLOW_PROFILE_ALIASES.get(workflow_profile, workflow_profile)
+        cfg.setdefault("research", {})["workflow_profile"] = workflow_profile
+        changed = True
+
+    # 3. Optional lab node configuration (docker container OR external SSH VM; skipped for local-only quickstarts)
+    lab_transport = _env("PLUMB_LAB_TRANSPORT").lower()
     lab_host = _env("PLUMB_LAB_HOST")
-    lab_password = os.environ.get("PLUMB_LAB_PASSWORD")
+    lab_container = _env("PLUMB_LAB_CONTAINER")
+    lab_password = _env("PLUMB_LAB_PASSWORD")
     lab_key_file = _env("PLUMB_LAB_KEY_FILE")
-    if lab_host or lab_password is not None or lab_key_file:
+    lab_volume = _env("PLUMB_LAB_HOST_VOLUME_ROOT")
+
+    is_docker_lab = lab_transport == "docker" or (bool(lab_container) and lab_transport != "ssh")
+    has_ssh_lab = not is_docker_lab and bool(lab_host and lab_host not in PLACEHOLDER_HOSTS)
+
+    if is_docker_lab or has_ssh_lab:
         compute = cfg.setdefault("compute", {})
         nodes = compute.setdefault("nodes", {})
         lab = nodes.setdefault("lab", {})
-        if lab_host:
-            lab["host"] = lab_host
-        lab["port"] = int(_env("PLUMB_LAB_PORT", str(lab.get("port") or 22)))
         lab["user"] = _env("PLUMB_LAB_USER", str(lab.get("user") or "root"))
         lab.setdefault("python", "python3")
         lab["remote_root"] = _env("PLUMB_LAB_REMOTE_ROOT", str(lab.get("remote_root") or "/opt/plumb-lab"))
@@ -182,12 +256,33 @@ def main() -> int:
         lab["dedicated"] = True
         lab["authorized"] = True
         lab["allow_setup"] = True
-        if lab_key_file:
-            lab["auth"] = {"identity_file": lab_key_file}
-        elif lab_password is not None:
-            lab["auth"] = {"password": lab_password}
-        compute["default"] = "lab"
 
+        if is_docker_lab:
+            container_name = (
+                lab_container
+                or (lab_host if lab_host and lab_host not in PLACEHOLDER_HOSTS else "")
+                or str(lab.get("container") or "")
+                or "plumb-local-lab"
+            )
+            lab["transport"] = "docker"
+            lab["container"] = container_name
+            lab["host"] = container_name
+            lab.pop("auth", None)
+            if lab_volume:
+                lab["host_volume_root"] = lab_volume
+        else:
+            lab.pop("transport", None)
+            lab.pop("container", None)
+            lab["host"] = lab_host
+            lab["port"] = _parse_int_env("PLUMB_LAB_PORT", int(lab.get("port") or 22))
+            if lab_key_file:
+                lab["auth"] = {"identity_file": lab_key_file}
+            elif lab_password:
+                lab["auth"] = {"password": lab_password}
+            else:
+                lab.pop("auth", None)
+
+        compute["default"] = "lab"
         research = cfg.setdefault("research", {})
         research["default_node"] = "lab"
         research["environment_preparation"] = "auto"
@@ -197,17 +292,27 @@ def main() -> int:
         changed = True
 
     if changed:
-        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.chmod(cfg_path, 0o600)
+        payload = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=".plumb-json-", dir=str(ws))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, cfg_path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
-    # 3. Restore persisted /workspace/.ssh/known_hosts and TOFU-pin new lab host keys
     _sync_known_hosts(ws, cfg)
 
     if force_init:
         action = "Initialized" if created else "Updated"
         print(f"{action} {cfg_path}")
-        if not base_url and not lab_host:
-            print("Set PLUMB_MODEL_BASE_URL, PLUMB_MODEL_NAME, PLUMB_MODEL_API_KEY, PLUMB_LAB_HOST, and PLUMB_LAB_PASSWORD (or edit /workspace/plumb.json).")
+        if not base_url and not is_docker_lab and not has_ssh_lab:
+            print("Set PLUMB_MODEL_BASE_URL and PLUMB_MODEL_NAME (plus optional PLUMB_LAB_TRANSPORT=docker or PLUMB_LAB_HOST).")
     return 0
 
 

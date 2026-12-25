@@ -17,7 +17,7 @@ def dispatch_block_reason(store, work):
     from plumb.kernel.external_input import block_reason
     from plumb.kernel.runtime_prerequisites import block_reason as runtime_gap_reason
     from plumb.kernel.work_dependencies import dependency_block_reason
-    from plumb.workflow.prerequisites import consumer_block_reason, has_prepared_material
+    from plumb.kernel.prerequisites import consumer_block_reason, has_prepared_material
 
     if classification_dispatch_allowed(store, work) or local_format_continuation_pending(store, work):
         return ''

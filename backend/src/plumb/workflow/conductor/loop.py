@@ -25,7 +25,7 @@ from plumb.persistence.provider_cooldown import (
 from plumb.persistence.task_owner import task_owner
 from plumb.kernel.research_contract import enabled
 from plumb.kernel.host_waits import resolve_plan_waits
-from plumb.workflow.conductor.impact import dispatch_guard, current_inputs, hard_wait
+from plumb.workflow.conductor.impact import dispatch_guard, current_inputs, hard_wait, hard_wait_strict
 from plumb.workflow.conductor.lead_execution import complete_lead
 
 from plumb.contracts.plan import Plan
@@ -36,14 +36,14 @@ from plumb.kernel.delivery_record import archived_raw_events
 from plumb.kernel.ledger import BudgetLedger
 from plumb.kernel.execution import execution_block_reason, finish_stopped_task
 from plumb.kernel.records import Session, WorkOrder
-from plumb.kernel.store import Stored
+from plumb.kernel.store import Stored, list_task_events
 from plumb.workflow.conductor.material_index import (
     lead_material_index_plan_problem, publish_lead_material_index,
     static_baseline_gap, block_material_gap, dispatch_material_batch,
 )
 from plumb.kernel.exit_review import settle_exit_reviews
 from plumb.kernel.scheduling import refresh_dependencies
-from plumb.kernel.admission import record_demand
+from plumb.kernel.admission import clear_lead_demand, record_demand
 from plumb.kernel.agents import prepare_agent
 from plumb.kernel.runtime_failures import retry_state, claim_retry
 from plumb.kernel.provider_cooldown import record_success
@@ -68,7 +68,7 @@ from plumb.workflow.environment import ensure_preparation, gate_environment, con
 from plumb.contracts.environment import (
     ENVIRONMENT_EXPERTS, environment_for, has_unplanned_environment, work_purpose,
 )
-from plumb.kernel.effective_tags import is_environment_changing
+from plumb.kernel.effective_tags import is_environment_changing, runtime_environment_sensitive
 from plumb.kernel.environment_dispatch import dispatch_ready
 from plumb.kernel.format_recovery import local_format_continuation_pending
 from plumb.persistence.leader_inputs import list_leader_inputs
@@ -78,7 +78,11 @@ from plumb.workflow.conductor.external_input import resolution_problem, apply_re
 from plumb.workflow.conductor.repair_resolution import (
     repair_resolution_problem, apply_repair_resolutions, unassociated_repair_reason,
 )
-from plumb.kernel.runtime_prerequisites import apply_gap_assignments, gap_assignment_problem
+from plumb.kernel.runtime_prerequisites import (
+    apply_gap_assignments,
+    gap_assignment_problem,
+    routeable_gaps,
+)
 from plumb.workflow.conductor.plan_correction import (
     MAX_PLAN_CORRECTIONS, correction_pending, claim_correction, record_correction,
     correction_block_reason, record_plan_problem, release_running_correction,
@@ -918,8 +922,13 @@ class ConductorLoop:
                               materialized_by_index=materialized_by_index)
         apply_responsibilities(store, self._ids, task_id, session_id, plan, verdicts, materialized,
                                materialized_by_index=materialized_by_index)
-        self._settle_plan_status(store, task_id, session_id, plan, verdicts, review_only)
-        return self._finish_plan(store, task_id, session_id, plan, original_plan, verdicts,
+        settled_verdicts = verdicts
+        if (materialized or reused) and not plan.action_errors:
+            rejected_verdicts = [v for v in verdicts if v.disposition == gate.REJECTED]
+            if rejected_verdicts and all(self._is_benign_redundant_verdict(v) for v in rejected_verdicts):
+                settled_verdicts = [v for v in verdicts if v.disposition != gate.REJECTED]
+        self._settle_plan_status(store, task_id, session_id, plan, settled_verdicts, review_only)
+        return self._finish_plan(store, task_id, session_id, plan, original_plan, settled_verdicts,
             note_count, environment_generation, input_ids, review_only, observed_results,
             materialized, reused, materialized_by_index, product_index)
 
@@ -951,10 +960,18 @@ class ConductorLoop:
             environment_generation, input_ids, review_only, observed_results, materialized, reused,
             materialized_by_index=materialized_by_index)
         resolve_plan_waits(store, self._ids, task_id, session_id, reused, review_only=review_only)
+        if not review_only and plan.input_assessments:
+            self._maybe_publish_shared_product_notes(store, task_id, session_id, plan.input_assessments)
+
+        errors_for_correction = (
+            ()
+            if not any(v.disposition == gate.REJECTED for v in verdicts) and not plan.action_errors
+            else rejection_errors(plan, verdicts, original_plan=original_plan)
+        )
         rejection = record_correction(store, task_id, session_id, verdicts,
                                       observed_results or {}, note_count,
             input_ids=input_ids, review_only=review_only,
-            errors=rejection_errors(plan, verdicts, original_plan=original_plan))
+            errors=errors_for_correction)
         return PlanRoundResult(
             lead_session_id=session_id, verdicts=tuple(verdicts), materialized=tuple(materialized),
             reused=tuple(reused), narrative=plan.progress_narrative,
@@ -1120,6 +1137,7 @@ class ConductorLoop:
                                 f'Duplicate deployment_engineer in the same plan: input_resolutions already '
                                 f'wakes {dup_wo} for the same target. Reuse {dup_wo} instead of spawning '
                                 'a second deployment_engineer work order (or omit replacement_of).',
+                                benign_redundant=True,
                             )
                         )
                         continue
@@ -1156,8 +1174,15 @@ class ConductorLoop:
 
     def _auto_fast_lane_blocked(self, store, task_id: str) -> bool:
         if enabled(store, task_id):
-            return hard_wait(store, task_id)
-        return bool(execution_block_reason(store, task_id) or input_wait_reason(store, task_id))
+            return hard_wait_strict(store, task_id)
+        if execution_block_reason(store, task_id):
+            return True
+        plan = latest_plan(store, task_id) or {}
+        return (
+            bool(pending_messages(store, task_id))
+            or len(operator_notes(store, task_id)) > plan.get('operator_note_count', 0)
+            or any(row['status'] == 'queued' for row in list_leader_inputs(store, task_id))
+        )
 
     def _dispatch_auto_fast_lane(self, task_id: str, inputs=frozenset()) -> bool:
         """Dispatch kernel-materialized auto_verify / auto_extract work with zero Lead round-trip."""
@@ -1214,7 +1239,7 @@ class ConductorLoop:
                 # while kernel-minted streaming auto-verify / auto-extract work bypasses Lead wait.
                 before_plan_inputs = None
                 admission_guard = lambda store, work: (
-                    (not hard_wait(store, work.task_id) and self._is_kernel_auto_work(work))
+                    (not hard_wait_strict(store, work.task_id) and self._is_kernel_auto_work(work))
                     or dispatch_guard(store, work, now=self._kernel._clock.now())
                 )
             outcome = dispatch_material_batch(
@@ -1321,8 +1346,10 @@ class ConductorLoop:
                 if not outcome.completed:
                     self._kernel.wait_for_activity(task_id)
                 continue
-            if plan_needed and self._can_auto_requeue_without_lead(task_id, changed_inputs):
+            auto_coalesced = plan_needed and self._can_auto_requeue_without_lead(task_id, changed_inputs)
+            if auto_coalesced:
                 plan_needed = False
+            coalesced_inputs = changed_inputs if auto_coalesced else frozenset()
             if plan_needed:
                 plan = self.plan_round(task_id)
                 if plan.waiting:
@@ -1345,12 +1372,12 @@ class ConductorLoop:
                         self._reroute_plan_needed.discard(task_id)
                         plan_needed = True
                     continue
-            elif not suppress_env_plan:
+            elif not suppress_env_plan and not auto_coalesced:
                 inputs = current_inputs
             outcome = self.dispatch_batch(task_id, admission_guard=lambda store, work:
-                (not input_wait_reason(store, task_id)
-                 and (self._is_kernel_auto_work(work) or local_format_continuation_pending(store, work)))
-                or (not (self._planning_input_snapshot(store, task_id) - inputs)
+                (not self._auto_fast_lane_blocked(store, task_id) and self._is_kernel_auto_work(work))
+                or (not input_wait_reason(store, task_id) and local_format_continuation_pending(store, work))
+                or (not ((self._planning_input_snapshot(store, task_id) - inputs) - coalesced_inputs)
                     and not correction_pending(store, task_id)))
             post_changed = self._planning_input_snapshot(self._store, task_id) - inputs
             post_suppress = self._is_routine_active_environment_delta(task_id, post_changed, inputs)
@@ -1626,6 +1653,7 @@ class ConductorLoop:
         self._kernel.lease_session(session_id, store=store)
         prepare_agent(store, self._ids, session_id, CONDUCTOR_EXPERT_ID)
         consume_retry(store, task_id, session_id, review_only=review_only)
+        clear_lead_demand(store, task_id)
         return session_id
 
     def _lead_input_snapshot(self, task_id, session, review_only=False, *, store=None):
@@ -1646,6 +1674,7 @@ class ConductorLoop:
         if fresh.record.status == statuses.SESSION_RUNNING:
             store.save_session(Stored(fresh.record.with_status(status).released(), fresh.revision))
             finish_agent(store, session_id)
+        clear_lead_demand(store, fresh.record.task_id)
 
     # ---- gate outcomes → persisted facts -----------------------------------
     def _apply_verdicts(self, store, task_id, verdicts, research_inputs=(),
@@ -1889,13 +1918,7 @@ class ConductorLoop:
             observed_gen = 0
         if current_gen <= observed_gen:
             return False
-        try:
-            progress_events = self._store.list_events(task_id, kinds=('environment_progress',))
-        except TypeError:
-            progress_events = [
-                row for row in self._store.list_events(task_id)
-                if row.get('kind') == 'environment_progress'
-            ]
+        progress_events = list_task_events(self._store, task_id, kinds=('environment_progress',))
         delta_events = [
             row for row in progress_events
             if row.get('kind') == 'environment_progress'
@@ -1907,16 +1930,162 @@ class ConductorLoop:
             return False
         return all(row.get('work_order_id') in live_env_work_ids for row in delta_events)
 
+    @staticmethod
+    def _is_benign_redundant_verdict(verdict) -> bool:
+        return bool(getattr(verdict, 'benign_redundant', False))
+
+    def _maybe_publish_shared_product_notes(self, store, task_id: str, session_id: str, assessments) -> None:
+        """Broadcast Lead-vetted ('accepted' / 'partial') operator supplements onto SHARED_PRODUCT_NOTES.
+
+        Strictly marks ``source='operator_advisory'`` so downstream specialists receive the lead/hint
+        immediately while L0 mechanical gates never treat operator advice as proof or self-certification.
+        """
+        import hashlib
+        import json
+        from plumb.contracts.io_registry import PortType
+        from plumb.kernel.port_bus import PACKET_ACCEPTED, publish_packet
+        from plumb.kernel.port_publication import current_dag_epoch, has_port_bus
+
+        if not hasattr(store, '_repo') or not has_port_bus(store, task_id):
+            return
+        accepted_ids = {
+            str(row.get('input_id') or '')
+            for row in (assessments or ())
+            if isinstance(row, dict) and row.get('disposition') in ('accepted', 'partial')
+        }
+        if not accepted_ids:
+            return
+        all_inputs = list_leader_inputs(store, task_id)
+        vetted_notes: list[dict] = []
+        for row in all_inputs:
+            iid = str(row.get('input_id') or '')
+            prior_asm = row.get('assessment') if isinstance(row.get('assessment'), dict) else {}
+            disp = prior_asm.get('disposition') or row.get('disposition')
+            if iid in accepted_ids or disp in ('accepted', 'partial'):
+                matched_asm = next((a for a in assessments if a.get('input_id') == iid), None)
+                eff_disp = (matched_asm or {}).get('disposition') or disp or 'accepted'
+                vetted_notes.append({
+                    'input_id': iid,
+                    'disposition': eff_disp,
+                    'text': str(row.get('text') or row.get('note') or ''),
+                    'lead_guidance': str(
+                        (matched_asm or {}).get('next_step')
+                        or prior_asm.get('next_step')
+                        or row.get('next_step')
+                        or ''
+                    ),
+                })
+        if not vetted_notes:
+            return
+        doc = {
+            'schema': 'shared-product-notes/v1',
+            'source': 'operator_advisory',
+            'trust_policy': 'advisory_lead_only_never_self_certification',
+            'notes': vetted_notes,
+        }
+        artifacts: list[dict] = []
+        evidence = getattr(self._kernel, '_evidence', None)
+        if evidence is not None:
+            blob = json.dumps(doc, ensure_ascii=False, indent=2).encode('utf-8')
+            ref = self._ids.mint('notes')
+            evidence.put(task_id, ref, blob, kind='shared_product_notes')
+            artifacts.append({
+                'relative_path': 'shared_product_notes.json',
+                'artifact_ref': ref,
+                'sha256': hashlib.sha256(blob).hexdigest(),
+            })
+        publish_packet(
+            store,
+            task_id=task_id,
+            port_type=PortType.SHARED_PRODUCT_NOTES,
+            producer_expert_id='conductor',
+            work_order_id=f'host:operator_notes:{session_id}',
+            session_id=session_id,
+            artifacts=artifacts,
+            summary_meta={
+                'source': 'operator_advisory',
+                'note_count': len(vetted_notes),
+                'input_ids': [n['input_id'] for n in vetted_notes],
+            },
+            slot_name='shared_notes',
+            status=PACKET_ACCEPTED,
+            epoch=current_dag_epoch(store, task_id),
+        )
+
     def _can_auto_requeue_without_lead(self, task_id: str, changed_inputs: frozenset) -> bool:
-        """Avoid waking Frontier Lead for non-terminal auto-cancelled retries with no new PortPackets."""
-        if (changed_inputs or retry_requested(self._store, task_id)
-                or has_unplanned_notes(self._store, task_id)
-                or correction_pending(self._store, task_id)):
+        """Coalesce clean static ``vuln_*`` wave completions up to ``_lead_every`` while queued work remains."""
+        from plumb.workflow.dag_engine import _has_prober_runtime_env
+
+        tx = self._store
+        if (retry_requested(tx, task_id)
+                or has_unplanned_notes(tx, task_id)
+                or input_wait_reason(tx, task_id)
+                or pending_messages(tx, task_id)
+                or any(row['status'] == 'queued' for row in list_leader_inputs(tx, task_id))
+                or correction_pending(tx, task_id)
+                or bool(routeable_gaps(tx, task_id))):
             return False
-        if latest_plan(self._store, task_id) is None or not self._has_pending(task_id):
+        if latest_plan(tx, task_id) is None or not self._has_pending(task_id):
             return False
-        results = work_results(self._store, task_id)
-        return any(row.get('transient_cancelled') for row in results.values())
+
+        now = self._kernel._clock.now()
+        lead_every = max(1, int(getattr(self, '_lead_every', DEFAULT_LEAD_EVERY) or DEFAULT_LEAD_EVERY))
+        prober_env_ok = _has_prober_runtime_env(tx, task_id)
+
+        def _pending_order_requeueable(work) -> bool:
+            if not dispatch_ready(tx, work):
+                return False
+            if (runtime_environment_sensitive(work) or work.expert_id == 'dynamic_prober') and not prober_env_ok:
+                return False
+            return bool(dispatch_guard(tx, work, now=now))
+
+        if not changed_inputs:
+            results = work_results(tx, task_id)
+            if not any(row.get('transient_cancelled') for row in results.values()):
+                return False
+            if not any(_pending_order_requeueable(row.record) for row in tx.list_pending_work_orders(task_id)):
+                if hasattr(self, '_coalesced_wave_counts'):
+                    self._coalesced_wave_counts.pop(task_id, None)
+                return False
+            if not hasattr(self, '_coalesced_wave_counts'):
+                self._coalesced_wave_counts: dict[str, int] = {}
+            count = self._coalesced_wave_counts.get(task_id, 0) + 1
+            if count >= max(2, lead_every):
+                self._coalesced_wave_counts[task_id] = 0
+                return False
+            self._coalesced_wave_counts[task_id] = count
+            return True
+
+        # Wave coalescing: if changed_inputs are strictly completed static vuln_* results,
+        # positive candidates are already picked up by streaming :auto_verify, and ready
+        # admitted PENDING static vuln_* work orders still wait for slots, coalesce up to _lead_every!
+        if lead_every <= 1 or not all(item and item[0] == 'result' for item in changed_inputs):
+            return False
+        for item in changed_inputs:
+            wo_id = item[1] if len(item) > 1 else ''
+            stored_wo = tx.load_work_order(wo_id) if wo_id else None
+            if stored_wo is None:
+                return False
+            w = stored_wo.record
+            if not str(w.expert_id or '').startswith('vuln_') or w.status != statuses.COMPLETED:
+                return False
+        has_ready_pending_static = any(
+            str(row.record.expert_id or '').startswith('vuln_')
+            and _pending_order_requeueable(row.record)
+            for row in tx.list_pending_work_orders(task_id)
+        )
+        if not has_ready_pending_static:
+            if hasattr(self, '_coalesced_wave_counts'):
+                self._coalesced_wave_counts.pop(task_id, None)
+            return False
+        if not hasattr(self, '_coalesced_wave_counts'):
+            self._coalesced_wave_counts = {}
+        count = self._coalesced_wave_counts.get(task_id, 0) + 1
+        if count >= lead_every:
+            self._coalesced_wave_counts[task_id] = 0
+            return False
+        self._coalesced_wave_counts[task_id] = count
+        return True
 
     def _has_pending(self, task_id: str) -> bool:
         refresh_dependencies(self._store, task_id)

@@ -31,7 +31,7 @@ class DeploymentManager:
         })
 
     def contract(self, task_id):
-        return next((row['contract'] for row in self.store.list_events(task_id)
+        return next((row['contract'] for row in self.store.list_events(task_id, kinds=('application_authorized',))
                      if row.get('kind') == 'application_authorized'), None)
 
     def _retired_remote(self, task_id):

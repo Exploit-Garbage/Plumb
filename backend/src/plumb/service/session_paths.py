@@ -35,13 +35,14 @@ def resolve_session_path(root, name, allowed_roots=(), denied_paths=(), *, alias
     if '..' in supplied.parts:
         raise ValueError('Session paths must be relative and cannot contain .. components.')
     logical = local_name(root, name) if aliases else name
-    source = (root / logical).resolve()
+    resolved_root = Path(root).resolve()
+    source = (resolved_root / logical).resolve()
     if any(source.is_relative_to(Path(path).resolve()) for path in denied_paths):
         raise ValueError('This path is excluded by the task read policy.')
-    if source.is_relative_to(root):
+    if source.is_relative_to(resolved_root):
         return logical, source
     first = Path(logical).parts[0] if Path(logical).parts else ''
-    mount = (root / first).resolve()
+    mount = (resolved_root / first).resolve()
     authorized = {Path(path).resolve() for path in allowed_roots}
     if first in ('docs', 'common') and mount in authorized and source.is_relative_to(mount):
         return logical, source

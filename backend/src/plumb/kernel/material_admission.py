@@ -36,7 +36,7 @@ def proposal_material_problem(store, task_id, proposal, *, immutable_inputs=Fals
     from plumb.contracts.io_registry import PortType
     from plumb.kernel.port_bus import list_packets
     from plumb.kernel.port_publication import has_port_bus
-    from plumb.workflow.prerequisites import requirement_problem
+    from plumb.kernel.prerequisites import requirement_problem
     from plumb.kernel.research_contract import enabled
 
     kind = proposal.production_kind
@@ -100,7 +100,7 @@ def capability_problem(store, work):
 def bind_prepared_inputs(store, work):
     if assigned_evidence_review(store, work) or work.research_stage == PHASE:
         return work
-    from plumb.workflow.prerequisites import consumer_inputs
+    from plumb.kernel.prerequisites import consumer_inputs
 
     # Supplemental receipts are readable dependencies, never additions to the frozen
     # source/product originals used by research citation and exit-gate checks.

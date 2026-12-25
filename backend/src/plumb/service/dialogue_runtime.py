@@ -8,8 +8,10 @@ from pathlib import Path
 from plumb.contracts.dialogue import dialogue_schema, dialogue_tool, validate_dialogue_output
 from plumb.contracts.executor import SessionRequest, SessionResult, UsageRecord
 from plumb.contracts.provider_error import (
+    ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
     QUOTA_MIN_PROBE_WINDOW_S,
     _flatten_error_text,
+    is_context_window_exceeded,
     is_quota_exhausted,
     parse_quota_reset_timestamp,
     quota_exhausted_failure,
@@ -25,7 +27,7 @@ from plumb.kernel.provider_cooldown import record_cooldown, record_quota_exhaust
 from plumb.kernel.session_workspace import prepare_session_workspace
 from plumb.kernel.taskpack_builder import find_expert_entry, read_must_read
 from plumb.persistence.dialogue_runtime import (
-    DialogueRuntime, bind_thread, cancelled, claim_runtime, settle_runtime, stream_frames,
+    DialogueRuntime, bind_thread, cancelled, claim_runtime, retire_thread, settle_runtime, stream_frames,
 )
 from plumb.service.dialogue_context import dialogue_context, dialogue_prompt
 from plumb.service.dialogue_assessment import assessment_callback, assessed_inputs
@@ -60,7 +62,7 @@ def run_dialogue(service, turn, context):
         result = result or SessionResult(turn['task_id'], None, UsageRecord(), stop_reason='executor_error')
         outcome = {'status': 'failed', 'reason': str(error), 'cleanup_confirmed': cleanup}
     try:
-        _archive(service, runtime, receipts, result, raw_stdout=raw_stdout)
+        _archive(service, runtime, receipts, result, raw_stdout=raw_stdout, provider_error=provider_error)
     except Exception as error:
         outcome = _persistence_failure(outcome, '归档', error)
     if provider_error is not None:
@@ -148,12 +150,22 @@ def _with_reply_text(runtime, receipts, result, outcome):
     return {**outcome, 'response_format': response_format, 'reply_text': text}
 
 
-def _archive(service, runtime, receipts, result, *, raw_stdout=None):
+def _archive(service, runtime, receipts, result, *, raw_stdout=None, provider_error=None):
     raw = '\n'.join(result.raw_events) if raw_stdout is None else raw_stdout
     _put(service, runtime, 'events', gzip.compress(raw.encode('utf-8'), mtime=0), 'dialogue_events_gzip')
     final = {'output': result.output, 'final_text': result.final_text,
              'output_error': result.output_error, 'stop_reason': result.stop_reason}
     _put(service, runtime, 'final', json.dumps(final, ensure_ascii=False).encode(), 'dialogue_final')
+    if provider_error is not None and is_context_window_exceeded(
+        str(provider_error), getattr(provider_error, 'diagnostics', None),
+    ):
+        retire_thread(
+            service._store,
+            runtime,
+            reason=ERROR_KIND_CONTEXT_WINDOW_EXCEEDED,
+            retired_thread_id=result.thread_id,
+        )
+        return
     bind_thread(service._store, runtime, {'thread_id': result.thread_id})
 
 

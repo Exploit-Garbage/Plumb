@@ -3,9 +3,11 @@
 from plumb.kernel import statuses
 from plumb.service.conversations import _require_binding_idle
 from plumb.contracts.research_target import remote_location
+from plumb.contracts.workflow_profiles import normalize_workflow_profile
 
 GRANT_FIELDS = frozenset({'scope', 'read_roots', 'artifacts', 'deployment',
-                          'authorize_execution', 'regime', 'max_cycles', 'budget', 'lab_observation'})
+                          'authorize_execution', 'regime', 'max_cycles', 'budget',
+                          'lab_observation', 'workflow_profile'})
 
 
 def action_settings(service, settings):
@@ -13,11 +15,18 @@ def action_settings(service, settings):
         host = service._host_tools
         research = host.config.research if host is not None else {}
         # Runtime deployment is an environment policy, not an artifact execution contract.
-        settings = {key: research[key] for key in ('scope', 'read_roots', 'lab_observation') if key in research}
+        settings = {
+            key: research[key]
+            for key in ('scope', 'read_roots', 'lab_observation', 'workflow_profile')
+            if key in research
+        }
     if not isinstance(settings, dict) or set(settings) - GRANT_FIELDS:
         raise ValueError('Research settings contain unknown authorization fields.')
     if not settings.get('scope'):
         return None
+    raw_wp = settings.get('workflow_profile')
+    if raw_wp is not None and str(raw_wp).strip():
+        settings = {**settings, 'workflow_profile': normalize_workflow_profile(str(raw_wp))}
     return settings
 
 
@@ -85,6 +94,13 @@ def _is_explicit_goal_mode(claim):
     return claim.get('goal_mode') is not False and bool(claim.get('goal_criteria'))
 
 
+def _resolve_settings_workflow_profile(settings) -> str | None:
+    import os
+
+    raw = settings.get('workflow_profile', '') if isinstance(settings, dict) else getattr(settings, 'workflow_profile', '')
+    return (str(raw or '').strip() or (os.environ.get('PLUMB_WORKFLOW_PROFILE') or '').strip() or None)
+
+
 def _ensure_dag_port_bus(service, task_id, settings):
     """Initialize dag_epochs and seed PortBus for conversation-started goal/adaptive tasks."""
     from plumb.workflow.dag_engine import ensure_task_port_bus
@@ -102,7 +118,14 @@ def _ensure_dag_port_bus(service, task_id, settings):
         kernel = getattr(service, '_kernel', None)
         evidence = getattr(kernel, '_evidence', None) if kernel is not None else None
     ids = getattr(service, '_ids', None)
-    ensure_task_port_bus(store, evidence, ids, task_id, max_epochs=max_epochs)
+    ensure_task_port_bus(
+        store,
+        evidence,
+        ids,
+        task_id,
+        max_epochs=max_epochs,
+        workflow_profile=_resolve_settings_workflow_profile(settings),
+    )
 
 
 def _start(service, claim, settings):
@@ -114,17 +137,23 @@ def _start(service, claim, settings):
     use_goal_mode = _is_explicit_goal_mode(claim)
     criteria = (tuple(claim.get('goal_criteria') or ()) or (claim['text'],)) if use_goal_mode else ()
     artifacts = settings.get('artifacts', ())
+    wp = _resolve_settings_workflow_profile(settings)
     if use_goal_mode and (artifacts or settings.get('deployment')):
         raise ValueError('Goal acceptance cannot be mixed with a fixed artifact deployment contract.')
     if use_goal_mode:
         result = service.start_goal(**authorization, acceptance=criteria,
-                                    _material_max_epochs=settings.get('max_cycles', 1))
+                                    _material_max_epochs=settings.get('max_cycles', 1),
+                                    workflow_profile=wp)
         _ensure_dag_port_bus(service, result['task_id'], settings)
         return result
     if not artifacts:
-        result = service.start(**authorization, _material_max_epochs=settings.get('max_cycles', 1))
+        result = service.start(**authorization, _material_max_epochs=settings.get('max_cycles', 1),
+                               workflow_profile=wp)
         _ensure_dag_port_bus(service, result['task_id'], settings)
         return result
-    return service.start_research(**authorization, artifacts=artifacts,
+    return service.start_research(
+        **authorization, artifacts=artifacts,
         regime=settings.get('regime', 'B'), max_cycles=settings.get('max_cycles', 1),
-        deployment=settings.get('deployment'), authorize_execution=settings.get('authorize_execution', False))
+        deployment=settings.get('deployment'), authorize_execution=settings.get('authorize_execution', False),
+        **({'workflow_profile': wp} if wp else {}),
+    )

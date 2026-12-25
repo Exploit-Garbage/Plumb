@@ -1,11 +1,13 @@
 """Pure projections for run-state indication; rendering never changes task verdicts."""
 
+from plumb.cli.i18n import is_en, tr
 from plumb.cli.markdown_ft import cell_width
 from plumb.cli.terminal_render import status_label
 
 FRAMES = ('⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏')
 ACTIVE_STATES = ('running', 'pausing', 'cancelling')
 SETTLED_MARKS = {'completed': '✓ 已完成', 'failed': '✗ 执行失败', 'cancelled': '■ 已停止'}
+SETTLED_MARKS_EN = {'completed': '✓ Completed', 'failed': '✗ Failed', 'cancelled': '■ Stopped'}
 PAUSED_MARK = '⏸ 已暂停'
 _MINUTE, _HOUR = 60, 3600
 
@@ -35,8 +37,9 @@ def activity_prefix(status, now, changed_at=None, *, active=True):
         elapsed = f' · {elapsed_text(changed_at, now)}' if changed_at is not None else ''
         return f'{frame_at(now)} {status_label(status)}{elapsed}'
     if status == 'paused':
-        return PAUSED_MARK
-    return SETTLED_MARKS.get(status, status_label(status))
+        return tr(PAUSED_MARK, '⏸ Paused')
+    marks = SETTLED_MARKS_EN if is_en() else SETTLED_MARKS
+    return marks.get(status, status_label(status))
 
 
 def row_width(text):

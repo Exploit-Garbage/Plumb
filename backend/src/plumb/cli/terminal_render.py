@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass, field, replace
 import threading
+from plumb.cli.i18n import is_en, tr
 from plumb.cli.leader_inputs import leader_input_text
 from plumb.cli.streaming_text import body_fragments, fragments, object_start, without_fence
 from plumb.contracts.ui_stream import NATIVE_TEXT_FORMATS
@@ -28,9 +29,23 @@ STATUS_LABELS = {
     'cleanup_pending': '清理待确认',
     'host_control': '等待内部协调条件解除',
 }
+STATUS_LABELS_EN = {
+    'running': 'Running', 'pending': 'Pending', 'completed': 'Completed', 'blocked': 'Blocked',
+    'pausing': 'Pausing & Cleaning Up', 'paused': 'Paused', 'cancelling': 'Stopping & Cleaning Up',
+    'cancelled': 'Stopped', 'failed': 'Failed', 'draft': 'New Session', 'idle': 'Ready',
+    'waiting': 'Waiting on Prerequisites', 'planned': 'Planned', 'ready': 'Ready', 'static_only': 'Static Only',
+    'reviewing': 'Awaiting Independent Review', 'format_repair': 'Awaiting Format Repair', 'format_blocked': 'Format Blocked',
+    'format_repair_running': 'Repairing Format',
+    'replaced': 'Superseded', 'observed': 'Observed', 'unobserved': 'Unobserved',
+    'stage_recorded': 'Stage Recorded (Report Pending)',
+    'cleanup_pending': 'Cleanup Unconfirmed',
+    'host_control': 'Awaiting Host Coordination',
+}
 
 
 def status_label(status):
+    if is_en():
+        return STATUS_LABELS_EN.get(status, status or 'Ready')
     return STATUS_LABELS.get(status, status or '等待输入')
 
 
@@ -38,7 +53,14 @@ def runtime_text(frame):
     text = frame.get('text', '')
     if frame.get('kind') != 'status' or frame.get('item_id') or frame.get('item'):
         return text
-    # A model turn receipt says nothing about the task's delivery or goal verdict.
+    if is_en():
+        labels_en = {
+            'inProgress': 'Model is replying.',
+            'completed': 'Model reply turn finished; delivery & Goal verdicts come from task reports.',
+            'failed': 'Model execution failed.',
+            'interrupted': 'Model turn interrupted.',
+        }
+        return labels_en.get(text, text)
     labels = {'inProgress': '本轮模型正在回复。',
               'completed': '本轮模型回复已结束；交付与目标验收以任务报告为准。',
               'failed': '本轮模型执行失败。', 'interrupted': '本轮模型已中断。'}
@@ -47,10 +69,25 @@ def runtime_text(frame):
 
 def agent_name(agent):
     label = agent.get('label')
-    return label if label and label != agent['expert_id'] else expert_title(agent['expert_id'])
+    if label and label != agent['expert_id']:
+        if not is_en() or all(ord(ch) < 0x4E00 or ord(ch) > 0x9FFF for ch in str(label)):
+            return label
+    return expert_title(agent['expert_id'])
 
 
 def expert_title(identifier):
+    if is_en():
+        names_en = {
+            'conductor': 'Plumb', 'predeploy_planner': 'Setup Planner',
+            'deployment_engineer': 'Lab Deployer', 'env_doctor': 'Env Doctor',
+            'surface_mapper': 'Surface Mapper', 'extractor': 'Extractor',
+            'api_extractor': 'API Mapper', 'arch_analyst': 'Arch Analyst',
+            'dynamic_prober': 'Live Prober', 'review_reanalyst': 'Independent Reviewer',
+            'vuln_sqli': 'SQLi Analyst', 'auth_auditor': 'Auth Auditor',
+            'cred_config_hunter': 'Cred & Config Analyst', 'sca_analyst': 'SCA Analyst',
+        }
+        name = names_en.get(identifier)
+        return f'{name} ({identifier})' if name and identifier != 'conductor' else name or identifier
     names = {'conductor': 'Plumb', 'predeploy_planner': '材料与安装规划专家',
              'deployment_engineer': '部署专家', 'env_doctor': '环境诊断专家',
              'surface_mapper': '攻击面专家', 'extractor': '材料提取专家',
@@ -63,14 +100,22 @@ def expert_title(identifier):
 
 
 def short_expert_title(identifier):
-    return 'Leader' if identifier in ('', 'Plumb', 'conductor') else expert_title(identifier).split('（', 1)[0]
+    if identifier in ('', 'Plumb', 'conductor'):
+        return 'Leader'
+    title = expert_title(identifier)
+    return title.split(' (', 1)[0] if is_en() else title.split('（', 1)[0]
 
 
 def agent_description(agent):
-    role = {'lead': '编排', 'expert': '研究专家', 'experiment': '实验专家'}[agent['role']]
+    role_map = {'lead': tr('编排', 'Orchestration'), 'expert': tr('研究专家', 'Research Specialist'), 'experiment': tr('实验专家', 'Experimental Specialist')}
+    role = role_map[agent['role']]
     lane = agent['lane']
-    scope = f'独立工单 {lane}' if lane != agent['expert_id'] else '任务内专家'
-    conversation = '已有连续会话' if agent['thread_id'] else '未建立连续会话'
+    scope = (
+        tr(f'独立工单 {lane}', f'WorkOrder {lane}')
+        if lane != agent['expert_id']
+        else tr('任务内专家', 'Task specialist')
+    )
+    conversation = tr('已有连续会话', 'persistent thread') if agent['thread_id'] else tr('未建立连续会话', 'no persistent thread')
     return ' · '.join((agent_name(agent), role, status_label(agent['status']), scope, conversation))
 
 
@@ -87,6 +132,19 @@ _SPINE_STAGE_LABELS = {
     'poc_verified': 'PoC 已验证',
     'report_reviewed': '正式报告已复核',
 }
+_SPINE_STAGE_LABELS_EN = {
+    'unobserved': 'Not Started',
+    'deploying': 'Deploying Lab',
+    'deployment_ready': 'Lab Ready (Pending Extraction)',
+    'extracted': 'Materials Extracted',
+    'restored': 'Source Restored',
+    'routes_mapped': 'Routes Mapped',
+    'static_audited': 'Static Audit Ready',
+    'dynamically_probed': 'Live Probing Ready',
+    'chained': 'Attack Chains Built',
+    'poc_verified': 'PoC Verified',
+    'report_reviewed': 'Formal Report Reviewed',
+}
 _TERMINAL_CLASS_LABELS = {
     'goal_achieved': '目标已通过独立验收',
     'completed_unverified': '任务结束（目标未独立验收）',
@@ -99,16 +157,30 @@ _TERMINAL_CLASS_LABELS = {
     'cancelled': '已停止',
     'running': '运行中',
 }
+_TERMINAL_CLASS_LABELS_EN = {
+    'goal_achieved': 'Goal Independently Verified',
+    'completed_unverified': 'Completed (Goal Unverified)',
+    'blocked_exhausted': 'Blocked (Research Spine Exhausted, No Verified Chain)',
+    'blocked_unexhausted': 'Blocked (Unresolved Blockers Remain)',
+    'waiting_external': 'Waiting on External Input',
+    'model_output_fault': 'Blocked on Upstream Model Output Fault (Empty/Malformed JSON)',
+    'internal_fault': 'Blocked on Control Plane / Execution Fault',
+    'paused': 'Paused',
+    'cancelled': 'Stopped',
+    'running': 'Running',
+}
 
 
 def health_summary_lines(state) -> list[str]:
     """Pure read-only rendering of 3D progress, 4-way settlement, and health warnings (F03/F04/F07/F08)."""
+    en = is_en()
     lines: list[str] = []
     health = state.get('health')
     if isinstance(health, dict) and health.get('terminal_classification'):
         tclass = health['terminal_classification']
         if tclass != 'running':
-            lines.append('运行定性：' + _TERMINAL_CLASS_LABELS.get(tclass, tclass))
+            tmap = _TERMINAL_CLASS_LABELS_EN if en else _TERMINAL_CLASS_LABELS
+            lines.append(tr('运行定性：', 'Classification: ') + tmap.get(tclass, tclass))
     axes = state.get('progress_axes')
     if isinstance(axes, dict):
         act = axes.get('activity') or {}
@@ -116,82 +188,122 @@ def health_summary_lines(state) -> list[str]:
         gl = axes.get('goal') or {}
         lab = act.get('lab_operations') or {}
         lab_str = (
-            f'；实验操作 {lab["total"]}（成功 {lab.get("succeeded", 0)} · '
-            f'失败 {lab.get("failed", 0)} · 取消 {lab.get("cancelled", 0)}）'
+            tr(
+                f'；实验操作 {lab["total"]}（成功 {lab.get("succeeded", 0)} · '
+                f'失败 {lab.get("failed", 0)} · 取消 {lab.get("cancelled", 0)}）',
+                f'; lab ops {lab["total"]} (ok {lab.get("succeeded", 0)} · '
+                f'fail {lab.get("failed", 0)} · cancel {lab.get("cancelled", 0)})',
+            )
             if lab.get('total') else ''
         )
-        stage_label = _SPINE_STAGE_LABELS.get(wrk.get('spine_stage', ''), wrk.get('spine_stage', '未知'))
+        smap = _SPINE_STAGE_LABELS_EN if en else _SPINE_STAGE_LABELS
+        stage_label = smap.get(wrk.get('spine_stage', ''), wrk.get('spine_stage', tr('未知', 'unknown')))
         waiting_zero = wrk.get('waiting_unexecuted_work_orders') or []
-        wait_str = f' · 未执行等待 {len(waiting_zero)}（{", ".join(waiting_zero[:3])}）' if waiting_zero else ''
+        wait_str = (
+            tr(
+                f' · 未执行等待 {len(waiting_zero)}（{", ".join(waiting_zero[:3])}）',
+                f' · waiting unexecuted {len(waiting_zero)} ({", ".join(waiting_zero[:3])})',
+            )
+            if waiting_zero else ''
+        )
         exh = gl.get('exhaustion_proven')
         exh_str = (
-            ' · 穷尽证明=是' if exh is True else ' · 穷尽证明=否' if exh is False else ''
+            tr(' · 穷尽证明=是', ' · exhaustion_proven=yes') if exh is True
+            else tr(' · 穷尽证明=否', ' · exhaustion_proven=no') if exh is False
+            else ''
         )
         if 'pending_candidates' in gl or 'attack_chains' in gl:
-            goal_str = (
+            goal_str = tr(
                 f'待查候选 {gl.get("pending_candidates", gl.get("static_candidates", 0))}'
                 f'（已排除 {gl.get("excluded_candidates", 0)} · 条件受阻 {gl.get("condition_blocked_candidates", 0)}，'
                 f'累计 {gl.get("static_candidates", 0)}）'
                 f' / 原语验证 {gl.get("dynamic_confirmed", 0)}'
                 f' / 攻击链 {gl.get("attack_chains", 0)}'
                 f' / 已固化PoC {gl.get("verified_pocs", 0)}'
-                f' / 0day交付 {gl.get("zero_days_exported", 0)}{exh_str}'
+                f' / 0day交付 {gl.get("zero_days_exported", 0)}{exh_str}',
+                f'pending {gl.get("pending_candidates", gl.get("static_candidates", 0))} '
+                f'(excl {gl.get("excluded_candidates", 0)} · cond-blk {gl.get("condition_blocked_candidates", 0)}, '
+                f'total {gl.get("static_candidates", 0)})'
+                f' / primitives {gl.get("dynamic_confirmed", 0)}'
+                f' / chains {gl.get("attack_chains", 0)}'
+                f' / verified PoCs {gl.get("verified_pocs", 0)}'
+                f' / 0-day exported {gl.get("zero_days_exported", 0)}{exh_str}',
             )
         else:
-            goal_str = (
+            goal_str = tr(
                 f'候选 {gl.get("static_candidates", 0)} / 原语验证 {gl.get("dynamic_confirmed", 0)} '
-                f'/ 0day交付 {gl.get("zero_days_exported", 0)}{exh_str}'
+                f'/ 0day交付 {gl.get("zero_days_exported", 0)}{exh_str}',
+                f'candidates {gl.get("static_candidates", 0)} / primitives {gl.get("dynamic_confirmed", 0)} '
+                f'/ 0-day exported {gl.get("zero_days_exported", 0)}{exh_str}',
             )
-        lines.append(
+        lines.append(tr(
             f'三维进度：系统活动 Lead {act.get("lead_sessions", 0)} / 研究专家 {act.get("research_sessions", 0)} '
             f'/ 报告复核 {act.get("report_review_sessions", 0)}{lab_str}'
             f' ｜ 工作进度 {stage_label} · 已执行非环境研究 {wrk.get("executed_research_work_orders", 0)} 项{wait_str}'
-            f' ｜ 目标进度 {goal_str}'
-        )
+            f' ｜ 目标进度 {goal_str}',
+            f'3D Progress: Activity Lead {act.get("lead_sessions", 0)} / Specialists {act.get("research_sessions", 0)} '
+            f'/ Report Review {act.get("report_review_sessions", 0)}{lab_str}'
+            f' | Work {stage_label} · {wrk.get("executed_research_work_orders", 0)} research orders executed{wait_str}'
+            f' | Goal {goal_str}',
+        ))
     settlement = state.get('settlement')
     if isinstance(settlement, dict):
         og = settlement.get('original_goal') or {}
         fr = settlement.get('formal_report') or {}
         bs = settlement.get('blocked_snapshot') or {}
         cl = settlement.get('cleanup') or {}
-        og_str = '已通过独立验收' if og.get('verified') else '未通过验收'
+        og_str = tr('已通过独立验收', 'Independently Verified') if og.get('verified') else tr('未通过验收', 'Not Verified')
         fr_map = {
-            'reviewed': '已通过独审',
-            'present_unreviewed': '已提交待独审',
-            'stale': '已过期（需重新复核）',
-            'absent': '无',
+            'reviewed': tr('已通过独审', 'Reviewed'),
+            'present_unreviewed': tr('已提交待独审', 'Submitted (Unreviewed)'),
+            'stale': tr('已过期（需重新复核）', 'Stale (Needs Re-review)'),
+            'absent': tr('无', 'Absent'),
         }
         fr_label = fr_map.get(fr.get('status', 'absent'), str(fr.get('status')))
         fr_str = f'{fr_label} {fr["delivery_id"]}' if fr.get('delivery_id') else fr_label
         if bs.get('delivery_id') and bs.get('current', True):
-            bs_str = f'已接纳 {bs["delivery_id"]}（非研究结论，acceptance_effect=none）'
+            bs_str = tr(
+                f'已接纳 {bs["delivery_id"]}（仅记录受阻现场，非研究结论）',
+                f'Accepted {bs["delivery_id"]} (blocked snapshot only, not a finding)',
+            )
         elif bs.get('delivery_id'):
             bs_dir = f' -> {bs["output_directory"]}' if bs.get('output_directory') else ''
-            bs_str = f'历史快照 {bs["delivery_id"]}（已过期，非研究结论）{bs_dir}'
+            bs_str = tr(
+                f'历史快照 {bs["delivery_id"]}（已过期，非研究结论）{bs_dir}',
+                f'Historical snapshot {bs["delivery_id"]} (stale, not a finding){bs_dir}',
+            )
         else:
-            bs_str = '无'
-        cl_map = {'confirmed': '已登记回执确认', 'unconfirmed': '存在未确认项', 'unknown': '未知/无记录'}
+            bs_str = tr('无', 'None')
+        cl_map = {
+            'confirmed': tr('已登记回执确认', 'Confirmed'),
+            'unconfirmed': tr('存在未确认项', 'Unconfirmed'),
+            'unknown': tr('未知/无记录', 'Unknown / No Records'),
+        }
         cl_str = cl_map.get(cl.get('status', 'unknown'), str(cl.get('status')))
-        lines.append(
+        lines.append(tr(
             f'四维结算：原 Goal {og_str} · 正式报告 {fr_str} · 受限快照 {bs_str} '
-            f'· 资源清理 {cl_str}（未跟踪远端应用：{cl.get("untracked_remote_applications", "unknown")}）'
-        )
+            f'· 资源清理 {cl_str}（未跟踪远端应用：{cl.get("untracked_remote_applications", "unknown")}）',
+            f'4-Way Settlement: Goal {og_str} · Formal Report {fr_str} · Blocked Snapshot {bs_str} '
+            f'· Cleanup {cl_str} (untracked remote apps: {cl.get("untracked_remote_applications", "unknown")})',
+        ))
     hist_faults = state.get('historical_planning_faults') or (
         (state.get('research_summary') or {}).get('historical_planning_faults')
         if isinstance(state.get('research_summary'), dict) else None
     )
     if hist_faults:
         latest = hist_faults[-1]
-        lines.append(
+        lines.append(tr(
             f'历史规划故障（已解除）：{latest.get("session_id") or "lead"} · '
-            f'{latest.get("failure_kind", "planning_rejected")}（共 {len(hist_faults)} 条，不构成当前阻塞）'
-        )
+            f'{latest.get("failure_kind", "planning_rejected")}（共 {len(hist_faults)} 条，不构成当前阻塞）',
+            f'Historical planning fault (resolved): {latest.get("session_id") or "lead"} · '
+            f'{latest.get("failure_kind", "planning_rejected")} ({len(hist_faults)} total, not blocking)',
+        ))
     if isinstance(health, dict) and health.get('warnings'):
         warn_texts = [
-            f'[{"告警" if w.get("severity") in ("warn", "error") else "提示"}] {w.get("message", "")}'
+            f'[{tr("告警", "WARN") if w.get("severity") in ("warn", "error") else tr("提示", "INFO")}] {w.get("message", "")}'
             for w in health['warnings']
         ]
-        lines.append('运行健康：' + ' · '.join(warn_texts))
+        lines.append(tr('运行健康：', 'Health: ') + ' · '.join(warn_texts))
     return lines
 
 
@@ -216,9 +328,9 @@ def pause_text(state):
     pause = state.get('pause')
     if not pause:
         return ''
-    text = '暂停来源：' + pause['reason']
+    text = tr('暂停来源：', 'Pause source: ') + pause['reason']
     if pause.get('error_type'):
-        text += ' 异常类型：' + pause['error_type']
+        text += tr(' 异常类型：', ' error type: ') + pause['error_type']
     return text
 
 
@@ -226,16 +338,23 @@ def concurrency_text(state):
     scheduling = state.get('scheduling')
     if scheduling is None:
         return ''
-    text = (f'本任务在途 {scheduling["active_task"]}/{scheduling["max_inflight_per_task"]}'
-            f' · 全局 {scheduling["active_total"]}/{scheduling["max_inflight"]}')
+    text = tr(
+        f'本任务在途 {scheduling["active_task"]}/{scheduling["max_inflight_per_task"]}'
+        f' · 全局 {scheduling["active_total"]}/{scheduling["max_inflight"]}',
+        f'Task active {scheduling["active_task"]}/{scheduling["max_inflight_per_task"]}'
+        f' · Global {scheduling["active_total"]}/{scheduling["max_inflight"]}',
+    )
     if scheduling.get('provider_max_inflight') is not None:
-        text += f' · 服务商 {scheduling["active_provider"]}/{scheduling["provider_max_inflight"]}'
+        text += tr(
+            f' · 服务商 {scheduling["active_provider"]}/{scheduling["provider_max_inflight"]}',
+            f' · Provider {scheduling["active_provider"]}/{scheduling["provider_max_inflight"]}',
+        )
     if scheduling['reviewing_count']:
-        text += f' · 待验收 {scheduling["reviewing_count"]}'
+        text += tr(f' · 待验收 {scheduling["reviewing_count"]}', f' · Reviewing {scheduling["reviewing_count"]}')
     if scheduling.get('rework_count'):
-        text += f' · 返工 {scheduling["rework_count"]}'
+        text += tr(f' · 返工 {scheduling["rework_count"]}', f' · Rework {scheduling["rework_count"]}')
     if scheduling.get('format_repair_count'):
-        text += f' · 格式修复 {scheduling["format_repair_count"]}'
+        text += tr(f' · 格式修复 {scheduling["format_repair_count"]}', f' · Format Repair {scheduling["format_repair_count"]}')
     reasons = dict.fromkeys(row['reason'] for row in scheduling.get('waiting', ())
                             if row['kind'] in ('resource', 'capacity') and row.get('reason'))
     if reasons:
@@ -247,14 +366,17 @@ def report_text(report):
     from plumb.cli.research_start import timing_text
     from plumb.cli.constrained_display import constrained_lines
 
-    lines = [f'任务 {report["task_id"]} · {status_label(display_status(report))}']
+    lines = [tr(
+        f'任务 {report["task_id"]} · {status_label(display_status(report))}',
+        f'Task {report["task_id"]} · {status_label(display_status(report))}',
+    )]
     lines.extend(health_summary_lines(report))
     lines.extend(_delivery_sections(report, details=True))
     if planning := planning_text(report):
         lines.append(planning)
     summary = report.get('research_summary', {})
     if summary.get('objective'):
-        lines.append('研究目标：' + summary['objective'])
+        lines.append(tr('研究目标：', 'Objective: ') + summary['objective'])
     if timing := timing_text(summary.get('research_start')):
         lines.append(timing)
     lines.extend(_execution_issues(report, details=True))
@@ -268,20 +390,26 @@ def report_text(report):
         lines.append(zd)
     lines.extend(leader_input_text(row, details=True) for row in report.get('leader_inputs', ()))
     if report['status'] == 'running':
-        lines.append('本轮调用已返回，任务尚未进入最终完成状态。')
+        lines.append(tr(
+            '本轮调用已返回，任务尚未进入最终完成状态。',
+            'Current invocation returned; task has not reached a terminal state yet.',
+        ))
     goal = report.get('goal')
     if goal:
-        lines.append('目标验收：' + ('已通过独立验收。' if goal['verified'] else '尚未通过。'))
+        lines.append(
+            tr('目标验收：', 'Goal verification: ')
+            + (tr('已通过独立验收。', 'Independently verified.') if goal['verified'] else tr('尚未通过。', 'Not verified yet.'))
+        )
         if checks := goal_check_text(goal):
             lines.append(checks)
         if goal.get('feedback') and goal['feedback'] != report.get('stop_reason'):
             lines.append(goal['feedback'])
     pending = (goal or report).get('open_criteria', ())
     if pending:
-        lines.append('仍需处理：\n' + '\n'.join(f'- {row["criterion_id"]}' for row in pending))
+        lines.append(tr('仍需处理：\n', 'Open criteria:\n') + '\n'.join(f'- {row["criterion_id"]}' for row in pending))
     lines.append(usage_text(report.get('usage')))
     if report.get('stop_reason'):
-        lines.append('停止原因：' + report['stop_reason'])
+        lines.append(tr('停止原因：', 'Stop reason: ') + report['stop_reason'])
     return '\n\n'.join(lines)
 
 
@@ -296,7 +424,10 @@ def conversation_reply(report):
         for row in report.get('stage_deliveries', ())
     )
     if not summary.get('results') and not has_positive_stage:
-        lines.insert(0, '当前尚无已接纳并附证据引用的研究结论。')
+        lines.insert(0, tr(
+            '当前尚无已接纳并附证据引用的研究结论。',
+            'No accepted evidenced research findings yet.',
+        ))
     lines.extend(health_summary_lines(report))
     from plumb.cli.constrained_display import constrained_lines
 
@@ -315,14 +446,17 @@ def conversation_reply(report):
             or (report['status'] in ('pausing', 'cancelling') and report.get('cleanup_pending'))
         )
             and report['stop_reason'] not in summary.get('unresolved', [])):
-        lines.append('当前阻塞：' + public_excerpt(report['stop_reason']))
+        lines.append(tr('当前阻塞：', 'Current blocker: ') + public_excerpt(report['stop_reason']))
     goal = report.get('goal')
     if goal and goal['verified']:
-        lines.append('原始目标已通过独立验收。')
+        lines.append(tr('原始目标已通过独立验收。', 'Original Goal independently verified.'))
     elif goal:
-        lines.append('原始目标尚未通过独立验收。')
+        lines.append(tr('原始目标尚未通过独立验收。', 'Original Goal not yet independently verified.'))
     else:
-        lines.append('任务状态：' + status_label(display_status(report)) + '；未提供独立目标验收结论。')
+        lines.append(tr(
+            '任务状态：' + status_label(display_status(report)) + '；未提供独立目标验收结论。',
+            'Task status: ' + status_label(display_status(report)) + '; no independent Goal verdict recorded.',
+        ))
     lines.append(_next_step(report))
     return '\n\n'.join(lines)
 
@@ -337,19 +471,31 @@ def _delivery_sections(report, *, details=False):
 
 def _next_step(report):
     if cleanup := report.get('cleanup_pending'):
-        return (
+        return tr(
             '下一步：' + cleanup['recovery']
-            + ' 确认实验机状态后输入 /continue 重新核对清理回执并继续剩余闭环；输入 /report 查看未确认操作与已落盘产物路径。'
+            + ' 确认实验机状态后输入 /continue 重新核对清理回执并继续剩余闭环；输入 /report 查看未确认操作与已落盘产物路径。',
+            'Next step: ' + cleanup['recovery']
+            + ' Verify lab host reachability then run /continue to reconcile cleanup; run /report for unconfirmed ops & artifact paths.',
         )
-    steps = {'paused': '研究已暂停。输入 /continue 可从当前记录继续研究。',
-             'blocked': '研究遇到阻塞，尚未完成。先解决上述阻塞，再继续未完成的研究。',
-             'failed': '本轮执行失败，研究尚未完成。先处理执行失败，再继续未完成的研究。',
-             'running': '本轮调用已返回，任务尚未进入最终完成状态。后续仍需处理未完成事项。',
-             'cancelled': '研究已停止，未完成事项保留在记录中。',
-             'pausing': '研究已挂起并等待清理回执确认；确认实验机可达后输入 /continue 核对清理并继续。',
-             'cancelling': '研究正在停止并等待清理回执确认；确认实验机可达后输入 /continue 核对清理。',
-             'completed': '本轮研究已结束，可查看报告中的证据与验收记录。'}
-    return '下一步：' + steps.get(report['status'], '查看当前记录，按未完成事项继续研究。') + ' 输入 /report 查看完整报告。'
+    steps_zh = {'paused': '研究已暂停。输入 /continue 可从当前记录继续研究。',
+                'blocked': '研究遇到阻塞，尚未完成。先解决上述阻塞，再继续未完成的研究。',
+                'failed': '本轮执行失败，研究尚未完成。先处理执行失败，再继续未完成的研究。',
+                'running': '本轮调用已返回，任务尚未进入最终完成状态。后续仍需处理未完成事项。',
+                'cancelled': '研究已停止，未完成事项保留在记录中。',
+                'pausing': '研究已挂起并等待清理回执确认；确认实验机可达后输入 /continue 核对清理并继续。',
+                'cancelling': '研究正在停止并等待清理回执确认；确认实验机可达后输入 /continue 核对清理。',
+                'completed': '本轮研究已结束，可查看报告中的证据与验收记录。'}
+    steps_en = {'paused': 'Research paused. Run /continue to resume from current records.',
+                'blocked': 'Research blocked and incomplete. Resolve blockers above before resuming.',
+                'failed': 'Run failed and research is incomplete. Address execution errors before resuming.',
+                'running': 'Current invocation returned; task is not terminal yet.',
+                'cancelled': 'Research stopped; unfinished items remain recorded.',
+                'pausing': 'Research pausing pending cleanup receipts; run /continue once lab host is reachable.',
+                'cancelling': 'Research stopping pending cleanup receipts; run /continue once lab host is reachable.',
+                'completed': 'Research finished; inspect evidence and verification records in /report.'}
+    steps = steps_en if is_en() else steps_zh
+    default_step = tr('查看当前记录，按未完成事项继续研究。', 'Review current records and continue open work.')
+    return tr('下一步：', 'Next step: ') + steps.get(report['status'], default_step) + tr(' 输入 /report 查看完整报告。', ' Run /report for full details.')
 
 
 def _execution_issues(report, *, details=False):
@@ -358,21 +504,29 @@ def _execution_issues(report, *, details=False):
         failures = [row for row in failures if row['retry_state'] not in ('resolved', 'superseded')]
     if not failures:
         return []
-    states = {'waiting': '已安排延迟重试', 'ready': '等待重新启动', 'running': '正在重试',
-              'exhausted': '自动故障重试已耗尽', 'blocked': '需要处理执行故障',
-              'cleanup_pending': '执行清理尚未确认', 'resolved': '已恢复',
-              'superseded': '已有后续故障记录'}
+    states_zh = {'waiting': '已安排延迟重试', 'ready': '等待重新启动', 'running': '正在重试',
+                 'exhausted': '自动故障重试已耗尽', 'blocked': '需要处理执行故障',
+                 'cleanup_pending': '执行清理尚未确认', 'resolved': '已恢复',
+                 'superseded': '已有后续故障记录'}
+    states_en = {'waiting': 'Backoff retry scheduled', 'ready': 'Ready to restart', 'running': 'Retrying',
+                 'exhausted': 'Automatic retries exhausted', 'blocked': 'Execution fault requires attention',
+                 'cleanup_pending': 'Cleanup unconfirmed', 'resolved': 'Recovered',
+                 'superseded': 'Superseded by newer fault'}
+    states = states_en if is_en() else states_zh
     rows = []
     for failure in failures:
         owner = expert_title(failure['expert_id']) if details else short_expert_title(failure['expert_id'])
-        phase = '初始化握手' if failure['phase'] == 'initialize' else failure['phase']
+        phase = tr('初始化握手', 'initialize handshake') if failure['phase'] == 'initialize' else failure['phase']
         if failure.get('error_kind') == 'provider_rate_limit':
-            phase = '服务商限流'
+            phase = tr('服务商限流', 'provider rate limit')
         state = states.get(failure['retry_state'], failure['retry_state'])
         identity = f' · {failure["session_id"]}' if details else ''
         reason = failure['reason'] if details else public_excerpt(failure['reason'])
-        rows.append(f'- {owner}{identity} · {phase}：{state}。\n  原因：{reason}')
-    return ['执行故障与恢复：\n\n' + '\n'.join(rows)]
+        rows.append(tr(
+            f'- {owner}{identity} · {phase}：{state}。\n  原因：{reason}',
+            f'- {owner}{identity} · {phase}: {state}.\n  Reason: {reason}',
+        ))
+    return [tr('执行故障与恢复：\n\n', 'Execution faults & recovery:\n\n') + '\n'.join(rows)]
 
 
 def _research_results(summary, *, details=False, include_outstanding=True):
@@ -395,51 +549,88 @@ def _research_results(summary, *, details=False, include_outstanding=True):
                 key=lambda pair: (_OBS_PRIORITY.get(pair[1][0].get('expert_id', ''), 10), pair[0]),
             )
             shown = [item for _idx, item in ranked_obs[:5]]
-        rows = [f'- {text if details else public_excerpt(text)}\n  来源：{_result_source(row, details)}；证据：'
-                + '、'.join(row['evidence_ids'] if details else row['evidence_ids'][:3]) for row, text in shown]
-        lines.append('已接纳的研究记录：\n\n' + '\n'.join(rows))
+        sep = tr('、', ', ')
+        rows = [
+            tr(
+                f'- {text if details else public_excerpt(text)}\n  来源：{_result_source(row, details)}；证据：',
+                f'- {text if details else public_excerpt(text)}\n  Source: {_result_source(row, details)}; Evidence: ',
+            ) + sep.join(row['evidence_ids'] if details else row['evidence_ids'][:3])
+            for row, text in shown
+        ]
+        lines.append(tr('已接纳的研究记录：\n\n', 'Accepted research findings:\n\n') + '\n'.join(rows))
         if len(observations) > len(shown):
-            lines.append(f'其余 {len(observations) - len(shown)} 条研究记录和引用保留在 /report 完整视图。')
+            lines.append(tr(
+                f'其余 {len(observations) - len(shown)} 条研究记录和引用保留在 /report 完整视图。',
+                f'{len(observations) - len(shown)} additional finding(s) available in full /report.',
+            ))
     activity = summary.get('execution_progress', [])
     if activity:
         shown = activity if details else activity[-3:]
-        rows = ['- ' + row['text'] + '；证据：' + row['evidence_id']
-                + ('\n  ' + '；'.join(row['details']) if row['details'] else '') for row in shown]
-        lines.append('已记录的执行进展（不代表研究结论或材料就绪）：\n\n' + '\n'.join(rows))
+        sep = tr('；', '; ')
+        rows = [
+            '- ' + row['text'] + tr('；证据：', '; evidence: ') + row['evidence_id']
+            + ('\n  ' + sep.join(row['details']) if row['details'] else '')
+            for row in shown
+        ]
+        lines.append(tr(
+            '已记录的执行进展（不代表研究结论或材料就绪）：\n\n',
+            'Recorded execution progress (not findings or readiness proof):\n\n',
+        ) + '\n'.join(rows))
     environment = summary.get('environment')
     if environment:
-        from plumb.cli.terminal_progress import STAGES
+        from plumb.cli.terminal_progress import stage_name
 
-        stage = STAGES.get(environment['stage'], environment['stage'])
-        lines.append(f'环境进度：{stage} · {status_label(environment["status"])}。')
+        stage = stage_name(environment['stage'])
+        lines.append(tr(
+            f'环境进度：{stage} · {status_label(environment["status"])}。',
+            f'Environment: {stage} · {status_label(environment["status"])}.',
+        ))
         if deployment := environment.get('deployment'):
             lines.append(_deployment_text(deployment))
         if 'service_ready' in environment:
-            material = '材料已可读' if environment['material_ready'] else '材料可用于研究尚未确认'
-            service = ('实际就绪验证通过' if environment['service_ready'] else
-                       '服务未就绪，动态研究等待实际验证')
+            material = tr('材料已可读', 'Materials readable') if environment['material_ready'] else tr('材料可用于研究尚未确认', 'Material readiness unconfirmed')
+            service = (
+                tr('实际就绪验证通过', 'live readiness verified')
+                if environment['service_ready']
+                else tr('服务未就绪，动态研究等待实际验证', 'service not ready; dynamic research awaits live verification')
+            )
             if environment.get('lead_managed'):
-                service = '所报服务检查已通过' if environment['service_ready'] else '尚无通过的服务就绪验证'
-            lines.append(f'{material}；{service}。')
+                service = (
+                    tr('所报服务检查已通过', 'reported service check passed')
+                    if environment['service_ready']
+                    else tr('尚无通过的服务就绪验证', 'no passing readiness verification yet')
+                )
+            lines.append(tr(f'{material}；{service}。', f'{material}; {service}.'))
         verification = environment.get('verification', {})
         if verification.get('error'):
             reason = verification['error'] if details else public_excerpt(verification['error'])
-            lines.append('本次就绪检查未通过：' + reason + '\n证据：'
-                         + '、'.join(verification['evidence_ids']))
+            lines.append(
+                tr('本次就绪检查未通过：', 'Readiness check failed: ') + reason
+                + tr('\n证据：', '\nEvidence: ') + tr('、', ', ').join(verification['evidence_ids'])
+            )
     if include_outstanding:
         lines.extend(_outstanding_summary(summary, details))
     return lines
 
 
 def _deployment_text(deployment):
-    carriers = {'container': 'Docker 容器', 'qemu_vm': 'QEMU 虚拟机',
-                'dedicated_vm': '独立虚拟机', 'isolated_rootfs': '隔离根文件系统'}
+    carriers_zh = {'container': 'Docker 容器', 'qemu_vm': 'QEMU 虚拟机',
+                   'dedicated_vm': '独立虚拟机', 'isolated_rootfs': '隔离根文件系统'}
+    carriers_en = {'container': 'Docker container', 'qemu_vm': 'QEMU VM',
+                   'dedicated_vm': 'Dedicated VM', 'isolated_rootfs': 'Isolated rootfs'}
+    carriers = carriers_en if is_en() else carriers_zh
     selected = deployment.get('selected_carrier')
-    mode = carriers.get(selected, selected) if selected else '待选择隔离载体'
+    mode = carriers.get(selected, selected) if selected else tr('待选择隔离载体', 'carrier TBD')
     if deployment.get('orchestration') == 'lead':
-        return '工作顺序由 Lead 按目标编排。' + (f'已记录载体：{mode}。' if selected else '')
-    order = '部署验证通过后开展研究' if deployment['research_order'] == 'deployment_first' else '静态研究可并行'
-    return f'部署方案：{mode}；{order}。'
+        return tr('工作顺序由 Lead 按目标编排。', 'Execution order orchestrated by Lead.') + (
+            tr(f'已记录载体：{mode}。', f' Recorded carrier: {mode}.') if selected else ''
+        )
+    order = (
+        tr('部署验证通过后开展研究', 'research starts after deployment verification')
+        if deployment['research_order'] == 'deployment_first'
+        else tr('静态研究可并行', 'static research runs in parallel')
+    )
+    return tr(f'部署方案：{mode}；{order}。', f'Deployment: {mode}; {order}.')
 
 
 def _result_source(row, details):
@@ -451,24 +642,39 @@ def _outstanding_summary(summary, details):
     lines = []
     counts = summary.get('work_order_counts', {})
     if counts:
-        states = '、'.join(f'{status_label(display_work_status(status, summary.get("task_status")))} {count}'
-                         for status, count in counts.items())
-        lines.append(f'工单共 {sum(counts.values())} 项：{states}。')
+        sep = tr('、', ', ')
+        states = sep.join(f'{status_label(display_work_status(status, summary.get("task_status")))} {count}'
+                          for status, count in counts.items())
+        lines.append(tr(f'工单共 {sum(counts.values())} 项：{states}。', f'Work orders ({sum(counts.values())} total): {states}.'))
     history = summary.get('historical_reviews', [])
     if history:
-        lines.append(f'另有 {len(history)} 项历史审核，原结论保留在完整报告。')
+        lines.append(tr(
+            f'另有 {len(history)} 项历史审核，原结论保留在完整报告。',
+            f'{len(history)} historical review(s) preserved in full report.',
+        ))
         if details:
-            lines.append('历史审核：\n\n' + '\n'.join(
-                f'- {row["work_order_id"]} · {status_label(row["status"])} · '
-                f'对应 {row["source_work_order_id"]} 第 {row["source_attempt"]} 次提交；'
-                f'当前为第 {row["current_source_attempt"]} 次提交。\n  原因：{row["reason"]}'
-                + (f'；纠正复核：{row["superseded_by"]}' if row['superseded_by'] else '') for row in history))
+            lines.append(tr('历史审核：\n\n', 'Historical reviews:\n\n') + '\n'.join(
+                tr(
+                    f'- {row["work_order_id"]} · {status_label(row["status"])} · '
+                    f'对应 {row["source_work_order_id"]} 第 {row["source_attempt"]} 次提交；'
+                    f'当前为第 {row["current_source_attempt"]} 次提交。\n  原因：{row["reason"]}'
+                    + (f'；纠正复核：{row["superseded_by"]}' if row['superseded_by'] else ''),
+                    f'- {row["work_order_id"]} · {status_label(row["status"])} · '
+                    f'for {row["source_work_order_id"]} attempt {row["source_attempt"]} '
+                    f'(current attempt {row["current_source_attempt"]}).\n  Reason: {row["reason"]}'
+                    + (f'; superseded by: {row["superseded_by"]}' if row['superseded_by'] else ''),
+                )
+                for row in history
+            ))
     unresolved = list(dict.fromkeys(summary.get('unresolved', [])))
     if unresolved:
         shown_unres = unresolved if details else unresolved[-6:]
-        lines.append('尚待解决：\n\n' + '\n'.join('- ' + public_excerpt(text) for text in shown_unres))
+        lines.append(tr('尚待解决：\n\n', 'Unresolved items:\n\n') + '\n'.join('- ' + public_excerpt(text) for text in shown_unres))
         if len(shown_unres) < len(unresolved):
-            lines.append(f'另有 {len(unresolved) - len(shown_unres)} 条历史静态覆盖缺口已折叠；输入 /report 查看全量清单。')
+            lines.append(tr(
+                f'另有 {len(unresolved) - len(shown_unres)} 条历史静态覆盖缺口已折叠；输入 /report 查看全量清单。',
+                f'{len(unresolved) - len(shown_unres)} earlier static coverage gap(s) folded; run /report for full list.',
+            ))
     outstanding = summary.get('outstanding', [])
     if details:
         shown = outstanding
@@ -485,41 +691,65 @@ def _outstanding_summary(summary, details):
         )
         shown = [item for _idx, item in ranked_out[:5]]
     if shown:
-        lines.append('未完成工单：\n\n' + '\n'.join('- ' + _outstanding_text(row) for row in shown))
+        lines.append(tr('未完成工单：\n\n', 'Outstanding work orders:\n\n') + '\n'.join('- ' + _outstanding_text(row) for row in shown))
     if len(shown) < len(outstanding):
-        lines.append(f'另有 {len(outstanding) - len(shown)} 项未完成工单；输入 /report 查看完整清单。')
+        lines.append(tr(
+            f'另有 {len(outstanding) - len(shown)} 项未完成工单；输入 /report 查看完整清单。',
+            f'{len(outstanding) - len(shown)} more outstanding work order(s); run /report for full list.',
+        ))
     return lines
 
 
 def _outstanding_text(row):
-    from plumb.cli.terminal_progress import STAGES
+    from plumb.cli.terminal_progress import stage_name
 
-    stage = STAGES.get(row['stage'], '研究')
+    stage = stage_name(row['stage'])
     reason = row.get('wait_reason') or status_label(row.get('phase', row['status']))
     upstream = row.get('upstream_work_order_ids', [])
-    details = (' 上游：' + '、'.join(upstream) + '。') if upstream else ''
+    sep = tr('、', ', ')
+    details = (tr(' 上游：', ' Upstream: ') + sep.join(upstream) + tr('。', '.')) if upstream else ''
     if row.get('delivery_reason') and row['delivery_reason'] != reason:
-        label = ' 历史交付诊断（非当前状态）：' if row.get('delivery_historical') else ' 原交付诊断：'
-        details += label + row['delivery_reason'] + '。'
+        label = (
+            tr(' 历史交付诊断（非当前状态）：', ' Historical delivery diagnostic: ')
+            if row.get('delivery_historical')
+            else tr(' 原交付诊断：', ' Delivery diagnostic: ')
+        )
+        details += label + row['delivery_reason'] + tr('。', '.')
     for refusal in row.get('host_refusals', []):
-        details += f' 未执行动作：{refusal["reason"]}（{refusal["refusal_id"]}）。'
+        details += tr(
+            f' 未执行动作：{refusal["reason"]}（{refusal["refusal_id"]}）。',
+            f' Refused action: {refusal["reason"]} ({refusal["refusal_id"]}).',
+        )
     for prerequisite in row.get('prerequisites', []):
-        producer = prerequisite.get('producer_work_order_id') or '尚无可执行生产者'
+        producer = prerequisite.get('producer_work_order_id') or tr('尚无可执行生产者', 'no producer yet')
         condition = prerequisite.get('resume_condition') or prerequisite.get('blocker_code') or ''
-        details += f' 前置请求 {prerequisite["request_id"]}：{producer}；{condition}。'
-    # Saved reports from before the work-ID projection still render with their original labels.
+        details += tr(
+            f' 前置请求 {prerequisite["request_id"]}：{producer}；{condition}。',
+            f' Prerequisite {prerequisite["request_id"]}: {producer}; {condition}.',
+        )
     prefix = f'{row["work_order_id"]} · ' if row.get('work_order_id') else ''
-    return f'{prefix}{stage}：{expert_title(row["expert_id"])}，{reason}。{details}'
+    return tr(
+        f'{prefix}{stage}：{expert_title(row["expert_id"])}，{reason}。{details}',
+        f'{prefix}{stage}: {expert_title(row["expert_id"])}, {reason}.{details}',
+    )
 
 
 def public_excerpt(text, limit=480):
-    return text if len(text) <= limit else text[:limit].rstrip() + '…（节选，全文见详情或报告）'
+    return (
+        text
+        if len(text) <= limit
+        else text[:limit].rstrip() + tr('…（节选，全文见详情或报告）', '… (excerpt; see details or /report)')
+    )
 
 
 def public_message(text, *, streaming=False):
     """Keep machine deliveries out of the conversation without inventing accepted conclusions."""
     parts = public_fragments(text, streaming=streaming)
-    fallback = '正在生成回复…' if streaming else '已收到回复，完整内容保留在证据记录。'
+    fallback = (
+        tr('正在生成回复…', 'Generating reply…')
+        if streaming
+        else tr('已收到回复，完整内容保留在证据记录。', 'Reply received; full content preserved in evidence.')
+    )
     return '\n\n'.join(value for path, value in parts if path[0] != 'next_work_orders') or fallback
 
 
@@ -553,18 +783,27 @@ def public_fragments(text, *, streaming=False):
             return [(('prefix',), trimmed)]
         prefix = without_fence(trimmed[:start])
         parts = [(('prefix',), prefix)] if prefix else []
-        return parts + [(('format',), '已收到专家回复，交付格式仍待检查。原文保留在证据记录。')]
+        return parts + [(('format',), tr(
+            '已收到专家回复，交付格式仍待检查。原文保留在证据记录。',
+            'Specialist reply received; delivery format awaiting validation (raw text preserved in evidence).',
+        ))]
     prefix = without_fence(original[:start])
     parts = [(('prefix',), prefix)] if prefix else []
     try:
         _check_public_fields(body)
     except ValueError:
-        return parts + [(('format',), '已收到专家回复，交付格式仍待检查。原文保留在证据记录。')]
+        return parts + [(('format',), tr(
+            '已收到专家回复，交付格式仍待检查。原文保留在证据记录。',
+            'Specialist reply received; delivery format awaiting validation (raw text preserved in evidence).',
+        ))]
     if not any(key in body for key in ('progress_narrative', 'next_work_orders', 'work_order_id')):
         return [(('prefix',), original)]
     parts.extend(body_fragments(body))
     if 'work_order_id' in body:
-        parts.append((('submission',), '专家已提交研究结果，是否接纳由交付门禁判定。'))
+        parts.append((('submission',), tr(
+            '专家已提交研究结果，是否接纳由交付门禁判定。',
+            'Specialist submitted research output; acceptance is determined by the delivery gate.',
+        )))
     suffix = without_fence(original[end:])
     if suffix:
         parts.append((('suffix',), suffix))
@@ -611,6 +850,8 @@ class ChatEntry:
     turn_id: str | None = None
     stream_outcome: str | None = None
     stream_channel: str | None = None
+    partial_reply_text: str | None = None
+    error_reason: str | None = None
     version: int = field(default=0, compare=False)
 
 
@@ -621,6 +862,8 @@ class Transcript:
     def __init__(self):
         self.entries = {}
         self.revision = 0
+        self.tool_revision = 0
+        self.historical_resume = False
         self._notices = 0
         self._lock = threading.RLock()
         self._visible_cache_key = None
@@ -631,26 +874,93 @@ class Transcript:
         self._last_cap = self.MAX_ENTRIES
         self._seen_stream_seqs: dict[tuple[str, int], None] = {}
         self._keys_by_session: dict[str, set[str]] = {}
+        self._agent_revisions: dict[str, int] = {}
+        self._active_tools_by_session: dict[str, dict[str, ChatEntry]] = {}
+
+    def _index_active_tool(self, key: str, entry: ChatEntry | None, *, session_id: str | None = None) -> None:
+        sid = (entry.session_id if entry is not None else None) or session_id
+        if not sid and ':' in key:
+            sid = key.split(':', 1)[0]
+        if entry is not None and entry.kind == 'tool' and entry.streaming and sid:
+            bucket = self._active_tools_by_session.setdefault(sid, {})
+            prev = bucket.pop(key, None)
+            bucket[key] = entry
+            if (
+                prev is None
+                or prev.command != entry.command
+                or prev.item != entry.item
+                or prev.status != entry.status
+            ):
+                self.tool_revision += 1
+            return
+        removed_any = False
+        if sid:
+            bucket = self._active_tools_by_session.get(sid)
+            if bucket is not None and key in bucket:
+                bucket.pop(key, None)
+                removed_any = True
+                if not bucket:
+                    self._active_tools_by_session.pop(sid, None)
+        else:
+            for cand_sid in list(self._active_tools_by_session):
+                bucket = self._active_tools_by_session[cand_sid]
+                if key in bucket:
+                    bucket.pop(key, None)
+                    removed_any = True
+                    if not bucket:
+                        self._active_tools_by_session.pop(cand_sid, None)
+        if removed_any:
+            self.tool_revision += 1
 
     def _put_entry(self, key: str, entry: ChatEntry) -> None:
         old = self.entries.get(key)
-        if old is not None and old.session_id and old.session_id != entry.session_id:
-            bucket = self._keys_by_session.get(old.session_id)
-            if bucket is not None:
-                bucket.discard(key)
+        if old is not None:
+            if old.session_id and old.session_id != entry.session_id:
+                bucket = self._keys_by_session.get(old.session_id)
+                if bucket is not None:
+                    bucket.discard(key)
+                self._index_active_tool(key, None, session_id=old.session_id)
+            if old.agent_id and old.agent_id != entry.agent_id:
+                self._agent_revisions[old.agent_id] = self._agent_revisions.get(old.agent_id, 0) + 1
         self.entries[key] = entry
         if entry.session_id:
             self._keys_by_session.setdefault(entry.session_id, set()).add(key)
+        if entry.agent_id:
+            self._agent_revisions[entry.agent_id] = self._agent_revisions.get(entry.agent_id, 0) + 1
+        self._index_active_tool(key, entry, session_id=old.session_id if old is not None else None)
 
     def _pop_entry(self, key: str):
         removed = self.entries.pop(key, None)
-        if removed is not None and removed.session_id:
-            bucket = self._keys_by_session.get(removed.session_id)
-            if bucket is not None:
-                bucket.discard(key)
-                if not bucket:
-                    self._keys_by_session.pop(removed.session_id, None)
+        if removed is not None:
+            if removed.session_id:
+                bucket = self._keys_by_session.get(removed.session_id)
+                if bucket is not None:
+                    bucket.discard(key)
+                    if not bucket:
+                        self._keys_by_session.pop(removed.session_id, None)
+            if removed.agent_id:
+                self._agent_revisions[removed.agent_id] = self._agent_revisions.get(removed.agent_id, 0) + 1
+            self._index_active_tool(key, None, session_id=removed.session_id)
         return removed
+
+    def agent_revision(self, agent_id: str | None) -> int:
+        if not agent_id:
+            return 0
+        with self._lock:
+            return self._agent_revisions.get(agent_id, 0)
+
+    def latest_active_tool_for_session(self, session_id: str | None) -> ChatEntry | None:
+        if not session_id:
+            return None
+        with self._lock:
+            bucket = self._active_tools_by_session.get(session_id)
+            if not bucket:
+                return None
+            # Break timestamp ties deterministically in favor of the most recently indexed tool.
+            return max(
+                enumerate(bucket.values()),
+                key=lambda pair: (pair[1].created_at or 0, pair[0]),
+            )[1]
 
     def get_entry(self, key):
         with self._lock:
@@ -669,7 +979,9 @@ class Transcript:
                           message.get('created_at', 0), message.get('agent_id'),
                           kind=message.get('kind', 'message'), status=message.get('status', ''),
                           audience=message.get('audience'), reply_status=message.get('reply_status'),
-                          content_format=message.get('content_format'), response_format=message.get('response_format'))
+                          content_format=message.get('content_format'), response_format=message.get('response_format'),
+                          partial_reply_text=message.get('partial_reply_text'),
+                          error_reason=message.get('error_reason'))
         with self._lock:
             self._merge_final_reply(entry)
             previous = self.entries.get(entry.key)
@@ -816,15 +1128,40 @@ class Transcript:
         if (frame['kind'] != 'status' or frame.get('item_id') or frame.get('item')
                 or outcome not in ('completed', 'failed', 'interrupted')):
             return
-        session_keys = tuple(self._keys_by_session.get(frame.get('session_id')) or ())
+        frame_sid = frame.get('session_id')
+        frame_turn = frame.get('turn_id')
+        session_keys = tuple(self._keys_by_session.get(frame_sid) or ())
         for key in session_keys:
             entry = self.entries.get(key)
             if entry is None or entry.stream_outcome == 'not_in_final':
                 continue
+            if entry.session_id != frame_sid:
+                continue
+            if entry.kind == 'tool':
+                # Settle orphaned streaming tool entries when turn finishes/fails/interrupts
+                # so they leave _active_tools_by_session and never become immortal against MAX_ENTRIES eviction.
+                turn_matches = (
+                    frame_turn is None
+                    or entry.turn_id is None
+                    or entry.turn_id == frame_turn
+                )
+                if entry.streaming and turn_matches:
+                    next_status = (
+                        outcome
+                        if entry.status in ('', 'started', 'delta', 'updated', 'inProgress')
+                        else entry.status
+                    )
+                    self._put_entry(key, replace(
+                        entry,
+                        streaming=False,
+                        status=next_status,
+                        stream_outcome=entry.stream_outcome or ('turn_completed' if outcome == 'completed' else outcome),
+                        version=entry.version + 1,
+                    ))
+                continue
             native_answer = (entry.response_format in NATIVE_TEXT_FORMATS and entry.reply_id
                              and entry.message_phase not in ('commentary', 'partial_answer'))
-            if (entry.session_id == frame['session_id'] and entry.turn_id == frame.get('turn_id')
-                    and (entry.streaming or native_answer) and entry.kind != 'tool'):
+            if entry.turn_id == frame_turn and (entry.streaming or native_answer):
                 self._put_entry(key, replace(
                     entry,
                     streaming=False,
@@ -954,33 +1291,50 @@ def _main_entry(entry):
 
 def tool_name(item):
     name = item.get('tool') or item.get('name') or item['type']
-    labels = {'plumb_lab_material': '读取安装包', 'plumb_lab_read': '读取远程文件',
-              'plumb_lab_inspect': '检查远程目录', 'plumb_lab_run': '执行 SSH 命令',
-              'plumb_lab_prepare': '准备运行环境', 'plumb_lab_upload': '上传研究材料',
-              'plumb_lab_verify': '检查服务就绪', 'plumb_environment_record': '记录环境进度',
-              'plumb_docs_read': '读取安装资料', 'dynamicToolCall': '工具调用',
-              'plumb_observations': '检索已有观测',
-              'plumb_session_read': '读取本会话材料',
-              'plumb_artifact_submit': '暂存交付文件', 'plumb_prerequisite_request': '申请前置准备',
-              'plumb_prerequisite_execute': '执行前置准备',
-              'plumb_dialogue_assess': '评估消息意图',
-              'commandExecution': '执行命令', 'fileChange': '更新文件'}
+    labels_zh = {
+        'plumb_lab_material': '读取安装包', 'plumb_lab_read': '读取远程文件',
+        'plumb_lab_inspect': '检查远程目录', 'plumb_lab_run': '执行 SSH 命令',
+        'plumb_lab_prepare': '准备运行环境', 'plumb_lab_upload': '上传研究材料',
+        'plumb_lab_verify': '检查服务就绪', 'plumb_environment_record': '记录环境进度',
+        'plumb_docs_read': '读取安装资料', 'dynamicToolCall': '工具调用',
+        'plumb_observations': '检索已有观测',
+        'plumb_session_read': '读取本会话材料',
+        'plumb_artifact_submit': '暂存交付文件', 'plumb_prerequisite_request': '申请前置准备',
+        'plumb_prerequisite_execute': '执行前置准备',
+        'plumb_dialogue_assess': '评估消息意图',
+        'commandExecution': '执行命令', 'fileChange': '更新文件',
+    }
+    labels_en = {
+        'plumb_lab_material': 'Read archive material', 'plumb_lab_read': 'Read remote file',
+        'plumb_lab_inspect': 'Inspect remote dir', 'plumb_lab_run': 'Run lab command',
+        'plumb_lab_prepare': 'Prepare lab runtime', 'plumb_lab_upload': 'Upload material',
+        'plumb_lab_verify': 'Verify service readiness', 'plumb_environment_record': 'Record env progress',
+        'plumb_docs_read': 'Read setup docs', 'dynamicToolCall': 'Tool call',
+        'plumb_observations': 'Query observations',
+        'plumb_session_read': 'Read session material',
+        'plumb_artifact_submit': 'Stage delivery file', 'plumb_prerequisite_request': 'Request prerequisite',
+        'plumb_prerequisite_execute': 'Execute prerequisite',
+        'plumb_dialogue_assess': 'Assess operator intent',
+        'commandExecution': 'Execute command', 'fileChange': 'Update file',
+    }
+    labels = labels_en if is_en() else labels_zh
     title = labels.get(name, name)
     args = item.get('arguments')
     if isinstance(args, dict) and name in ('plumb_lab_material', 'plumb_lab_read', 'plumb_lab_inspect'):
         path = args.get('member') or args.get('path') or ''
         if isinstance(path, str) and path:
-            title += '：' + path.rstrip('/').rsplit('/', 1)[-1]
+            title += tr('：', ': ') + path.rstrip('/').rsplit('/', 1)[-1]
     return title
 
 
 def tool_action(entry):
     if entry.item:
         return tool_name(entry.item)
-    command = entry.command.splitlines()[0] if entry.command else '工具调用'
+    fallback = tr('工具调用', 'Tool call')
+    command = entry.command.splitlines()[0] if entry.command else fallback
     if command.startswith('lab '):
         return tool_name({'type': 'dynamicToolCall', 'tool': 'plumb_lab_' + command.split()[1]})
-    return '工具调用' if command == 'dynamicToolCall' else command
+    return fallback if command == 'dynamicToolCall' else command
 
 
 def entry_title(entry):
@@ -988,6 +1342,15 @@ def entry_title(entry):
         target = f' → {entry.agent_id}' if entry.agent_id else ''
         if entry.audience == 'lead':
             target = ''
+        if is_en():
+            badge = {'queued': ' · queued', 'delivered': ' · delivered',
+                     'assessed': ' · assessed', 'recorded': ' · recorded',
+                     'cancelled': ' · cancelled'}.get(entry.status, '')
+            if entry.reply_status:
+                badge = {'queued': ' · queued', 'answering': ' · replying', 'waiting': ' · waiting on Leader',
+                         'answered': ' · answered', 'failed': ' · reply failed', 'dismissed': ' · skipped',
+                         'needs_clarification': ' · needs clarification'}.get(entry.reply_status, '')
+            return 'You' + target + badge
         badge = {'queued': ' · 已排队', 'delivered': ' · 已投递',
                  'assessed': ' · 已评估', 'recorded': ' · 仅记录',
                  'cancelled': ' · 未处理，已取消'}.get(entry.status, '')
@@ -997,41 +1360,38 @@ def entry_title(entry):
                      'needs_clarification': ' · 等待补充'}.get(entry.reply_status, '')
         return '你' + target + badge
     if entry.role == 'system':
-        return '系统'
+        return tr('系统', 'System')
     if entry.kind == 'summary':
-        return '研究总结'
+        return tr('研究总结', 'Research Summary')
     if entry.kind in ('status', 'error') and not expert_entry(entry):
-        return '研究状态'
+        return tr('研究状态', 'Research Status')
     title = short_expert_title(entry.label)
     if expert_entry(entry) and entry.agent_id:
         title += f' · {entry.agent_id}'
     if entry.stream_outcome == 'not_in_final':
-        return title + ' · 未归并的过程正文'
+        return title + tr(' · 未归并的过程正文', ' · unmerged process text')
     if entry.stream_outcome in ('failed', 'interrupted'):
-        return title + ' · 本轮未完成的已观察正文'
+        return title + tr(' · 本轮未完成的已观察正文', ' · partial observed text')
     if entry.stream_outcome == 'turn_completed':
-        return title + ' · 本轮已结束的过程正文'
-    return title + (' · 正在回复' if entry.streaming and entry.kind == 'message' else '')
+        return title + tr(' · 本轮已结束的过程正文', ' · finished turn text')
+    return title + (tr(' · 正在回复', ' · replying') if entry.streaming and entry.kind == 'message' else '')
 
 
 def tool_text(entry, expanded=False):
     failed = tool_failed(entry)
-    state = '执行失败' if failed else ('执行中' if entry.streaming else '工具已返回')
+    state = (
+        tr('执行失败', 'Failed')
+        if failed
+        else (tr('执行中', 'Running') if entry.streaming else tr('工具已返回', 'Tool Returned'))
+    )
     title = tool_action(entry)
     if not expanded:
-        return f'› {state} · {title}\n  在专家过程中选中此项，按 Enter 展开完整记录'
+        return tr(
+            f'› {state} · {title}\n  在专家过程中选中此项，按 Enter 展开完整记录',
+            f'› {state} · {title}\n  Select in specialist timeline and press Enter for full record',
+        )
     result = '\n\n' + entry.text if entry.text else ''
     if entry.item is not None:
         result += '\n\n' + json.dumps(entry.item, ensure_ascii=False, indent=2)
-    code = f'\n\n退出码：{entry.exit_code}' if entry.exit_code is not None else ''
+    code = tr(f'\n\n退出码：{entry.exit_code}', f'\n\nExit code: {entry.exit_code}') if entry.exit_code is not None else ''
     return entry.command + result + code
-
-
-def plain_entries(entries, *, expanded=False):
-    blocks = []
-    for entry in entries:
-        body = tool_text(entry, expanded) if entry.kind == 'tool' else entry.text
-        if entry.role == 'assistant' and entry.kind == 'message' and entry.content_format != 'plain_text':
-            body = public_message(body, streaming=entry.streaming)
-        blocks.append(entry_title(entry) + '\n' + body)
-    return '\n\n'.join(blocks)

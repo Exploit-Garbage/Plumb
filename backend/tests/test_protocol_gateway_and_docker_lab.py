@@ -753,6 +753,27 @@ class LoopbackProtocolGatewayTest(unittest.TestCase):
                 local_cfg = load_runtime_config(bws_local, environ={})
                 self.assertIsNone(local_cfg.compute_node())
 
+            # Also verify CI smoke test pattern (PLUMB_LAB_HOST=192.0.2.10 + PLUMB_LAB_PASSWORD=smoke-only)
+            bws_ci = Path(btmp) / 'ci-smoke-ws'
+            with mock.patch.dict(os.environ, {
+                'HOME': str(bhome),
+                'PLUMB_WORKSPACE': str(bws_ci),
+                'PLUMB_MODEL_BASE_URL': 'https://api.deepseek.com',
+                'PLUMB_MODEL_NAME': 'deepseek-chat',
+                'PLUMB_MODEL_API_KEY': 'smoke-dummy-key',
+                'PLUMB_LAB_TRANSPORT': '',
+                'PLUMB_LAB_HOST': '192.0.2.10',
+                'PLUMB_LAB_PASSWORD': 'smoke-only',
+                'PLUMB_LAB_AUTO_KEYSCAN': '0',
+            }, clear=False):
+                self.assertEqual(boot_mod.main(template_path=repo_root / 'plumb.example.json'), 0)
+                c = json.loads((bws_ci / 'plumb.json').read_text('utf-8'))
+                self.assertEqual(c['models']['default'], 'custom')
+                self.assertEqual(c['models']['providers']['custom']['base_url'], 'https://api.deepseek.com')
+                self.assertEqual(c['compute']['default'], 'lab')
+                self.assertEqual(c['compute']['nodes']['lab']['host'], '192.0.2.10')
+                self.assertIs(c['compute']['nodes']['lab']['authorized'], True)
+
 
 class DockerLabAndHygieneRedlineTest(unittest.TestCase):
     def test_docker_lab_transport_fast_exit_user_flag_utf8_paging_receipts_and_symlinks(self):

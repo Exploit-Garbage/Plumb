@@ -25,6 +25,7 @@ TEMPLATE_PATH = pathlib.Path("/app/plumb.example.json")
 ROOT_SSH_DIR = pathlib.Path("/root/.ssh")
 ROOT_KNOWN_HOSTS = ROOT_SSH_DIR / "known_hosts"
 PLACEHOLDER_HOSTS = {"", "192.0.2.10", "192.0.2.1", "example.com", "YOUR_LAB_HOST"}
+UNSET_HOST_PLACEHOLDERS = {"", "example.com", "YOUR_LAB_HOST"}
 WORKFLOW_PROFILE_ALIASES = {
     "full_deep_audit": "full_closed_source_deploy",
     "web_blackbox_fast": "live_target_fast_verify",
@@ -243,7 +244,7 @@ def main(template_path: pathlib.Path | None = None) -> int:
     lab_volume = _env("PLUMB_LAB_HOST_VOLUME_ROOT")
 
     is_docker_lab = lab_transport == "docker" or (bool(lab_container) and lab_transport != "ssh")
-    has_ssh_lab = not is_docker_lab and bool(lab_host and lab_host not in PLACEHOLDER_HOSTS)
+    has_ssh_lab = not is_docker_lab and bool(lab_host and lab_host not in UNSET_HOST_PLACEHOLDERS)
 
     if is_docker_lab or has_ssh_lab:
         compute = cfg.setdefault("compute", {})

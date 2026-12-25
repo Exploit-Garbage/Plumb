@@ -159,10 +159,38 @@ def _resolve(resolve, host, port):
     return rows
 
 
+def _ssl_context():
+    context = ssl.create_default_context()
+    if context.get_ca_certs():
+        return context
+    candidates = []
+    try:
+        import certifi
+        candidates.append(certifi.where())
+    except Exception:
+        pass
+    candidates.extend((
+        '/etc/ssl/cert.pem',
+        '/private/etc/ssl/cert.pem',
+        '/etc/ssl/certs/ca-certificates.crt',
+        '/etc/pki/tls/certs/ca-bundle.crt',
+        '/opt/homebrew/etc/openssl@3/cert.pem',
+        '/usr/local/etc/openssl@3/cert.pem',
+    ))
+    for path in candidates:
+        try:
+            context.load_verify_locations(cafile=path)
+            if context.get_ca_certs():
+                return context
+        except OSError:
+            continue
+    return context
+
+
 class _PinnedHTTPS(http.client.HTTPSConnection):
     def __init__(self, target):
         super().__init__(target.host, target.port, timeout=SOCKET_TIMEOUT,
-                         context=ssl.create_default_context())
+                         context=_ssl_context())
         self.address = target.address
         self.stage = 'connection'
         self._socket_lock, self._aborted = threading.Lock(), False

@@ -128,6 +128,28 @@ class LabOutputBoundsTest(unittest.TestCase):
             lab_ssh.MAX_CAPTURED_HEAD_CHARS + lab_ssh.MAX_CAPTURED_TAIL_CHARS + 512,
         )
 
+    def test_documentation_ssl_context_loads_fallback_ca_bundle_when_default_store_empty(self):
+        from plumb.adapters import documentation
+
+        class _FakeEmptyContext:
+            def __init__(self):
+                self._certs = []
+                self.loaded_paths = []
+
+            def get_ca_certs(self):
+                return list(self._certs)
+
+            def load_verify_locations(self, cafile=None):
+                self.loaded_paths.append(cafile)
+                self._certs.append({'subject': cafile})
+
+        fake_ctx = _FakeEmptyContext()
+        with patch.object(documentation.ssl, 'create_default_context', return_value=fake_ctx):
+            ctx = documentation._ssl_context()
+        self.assertIs(ctx, fake_ctx)
+        self.assertGreaterEqual(len(ctx.get_ca_certs()), 1)
+        self.assertGreaterEqual(len(fake_ctx.loaded_paths), 1)
+
 
 if __name__ == '__main__':
     unittest.main()

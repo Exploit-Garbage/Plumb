@@ -145,8 +145,13 @@ def _forward_request(handler, observer, metric):
             metric['request_rejected'] = True
         handler.send_error(400, 'Only the configured Responses endpoint is supported.')
         return
-    connection_type = http.client.HTTPSConnection if source.scheme == 'https' else http.client.HTTPConnection
-    connection = connection_type(source.hostname, source.port, timeout=30)
+    if source.scheme == 'https':
+        from plumb.adapters.documentation import _ssl_context
+        connection = http.client.HTTPSConnection(
+            source.hostname, source.port, timeout=30, context=_ssl_context()
+        )
+    else:
+        connection = http.client.HTTPConnection(source.hostname, source.port, timeout=30)
     headers = {key: value for key, value in handler.headers.items()
                if key.lower() not in ('host', 'connection', 'transfer-encoding')}
     try:

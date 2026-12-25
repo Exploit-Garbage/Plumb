@@ -21,6 +21,15 @@ case ":${PYTHONPATH:-}:" in
   *) PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$PYTHON_PATH" ;;
 esac
 export PYTHONPATH
+if [ -z "${SSL_CERT_FILE:-}" ]; then
+    for _ca in /etc/ssl/cert.pem /private/etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /opt/homebrew/etc/openssl@3/cert.pem; do
+        if [ -r "$_ca" ]; then
+            SSL_CERT_FILE="$_ca"
+            export SSL_CERT_FILE
+            break
+        fi
+    done
+fi
 if [ "$(uname -s)" = Darwin ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
     exec arch -arm64 "$PLUMB_PYTHON" -m plumb.cli.main "$@"
 fi
